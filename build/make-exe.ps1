@@ -3,7 +3,13 @@
 # 前置：python + pyinstaller（本机已验证 6.21.0 + Python 3.14 + tkinter）
 # 产物：release\AttachLink-<版本>\AttachLinkSetup.exe（单文件，内嵌全部载荷）
 # 语义：版本号唯一来源 = src\AttachLink.bas 的 ATTACHLINK_VERSION 常量
+# 测试包（预研阶段用）：加 -TestKit，额外把「测试记录」工具打进安装器（一键安装结束后自动开始记录），
+#   产物改到 release\AttachLink-<版本>-test\，并多带安装包根目录用的 Stop-and-Pack.cmd 与 TEST-README.txt。
+#   测试包不要跑 make-manifest.ps1、不要发 Release。正式发布包不带这个开关，行为与之前一致。
 # =====================================================================
+param(
+    [switch]$TestKit
+)
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
@@ -40,6 +46,23 @@ Copy-Item (Join-Path $root 'build\install-elevated.ps1')   "$stage\build\" -Forc
 Copy-Item (Join-Path $root 'packaging\run-elevated.ps1')      "$stage\" -Force
 Copy-Item (Join-Path $root 'packaging\elevated-capture.ps1') "$stage\" -Force
 [IO.File]::WriteAllText("$stage\VERSION.txt", $ver, [Text.UTF8Encoding]::new($false))
+# 测试包：记录工具（清单与 packaging\setup_actions.py 的 TESTKIT_FILES 前三项一致）
+$testkitData = @()
+if ($TestKit) {
+    New-Item -ItemType Directory -Force -Path "$stage\testkit" | Out-Null
+    foreach ($n in 'AttachLinkTestRecorder.ps1', 'start-recording.cmd', 'stop-and-pack.cmd') {
+        $srcT = Join-Path $root ('packaging\testkit\recorder\' + $n)
+        if (-not (Test-Path -LiteralPath $srcT)) { throw "未找到 $srcT" }
+        Copy-Item -LiteralPath $srcT -Destination (Join-Path "$stage\testkit" $n) -Force
+    }
+    [IO.File]::WriteAllText("$stage\testkit\TESTKIT_ON", 'test build ' + (Get-Date).ToString('yyyy-MM-dd HH:mm'), [Text.UTF8Encoding]::new($false))
+    $testkitData = @(
+        , @("$stage\testkit\AttachLinkTestRecorder.ps1", "payload\testkit")
+        , @("$stage\testkit\start-recording.cmd", "payload\testkit")
+        , @("$stage\testkit\stop-and-pack.cmd", "payload\testkit")
+        , @("$stage\testkit\TESTKIT_ON", "payload\testkit")
+    )
+}
 Write-Host "payload 就绪：$stage"
 
 # pyinstaller（CLI 直调，免维护 spec 文件；--add-data 的 Windows 分隔符为分号；spec 定向到专用临时目录，不落到仓库根/CWD）
@@ -47,6 +70,7 @@ $work = Join-Path $root 'build\exe-build'
 $out  = Join-Path $root 'build\exe-dist'
 $specDir = Join-Path $env:TEMP 'AttachLink_exe_spec'
 $releaseDir = Join-Path $root "release\AttachLink-$ver"
+if ($TestKit) { $releaseDir = $releaseDir + '-test' }
 if (Test-Path $work)  { Remove-Item $work -Recurse -Force }
 if (Test-Path $out)   { Remove-Item $out -Recurse -Force }
 if (Test-Path $specDir) { Remove-Item $specDir -Recurse -Force }
@@ -67,6 +91,7 @@ $addData = @(
 $argList = @('-m', 'PyInstaller', '--noconfirm', '--clean', "--workpath", $work, "--distpath", $out,
     '--specpath', $specDir,
     '--onefile', '--noconsole', '--name', 'AttachLinkSetup')
+if ($TestKit) { $addData += $testkitData }
 foreach ($ad in $addData) { $argList += @('--add-data', "$($ad[0]);$($ad[1])") }
 $argList += (Join-Path $root 'packaging\setup_gui.py')
 & python @argList
@@ -80,5 +105,10 @@ foreach ($straySpec in @((Join-Path $root 'AttachLinkSetup.spec'), (Join-Path ([
 New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
 Copy-Item (Join-Path $out 'AttachLinkSetup.exe') "$releaseDir\AttachLinkSetup.exe" -Force
 Copy-Item (Join-Path $root 'README.md') "$releaseDir\README.md" -Force
+if ($TestKit) {
+    # 安装包根目录用的两个文件：Stop-and-Pack.cmd 按定位文件找到安装器放好的记录工具；TEST-README.txt 是给测试同事的说明
+    Copy-Item (Join-Path $root 'packaging\testkit\Stop-and-Pack.cmd') "$releaseDir\Stop-and-Pack.cmd" -Force
+    Copy-Item (Join-Path $root 'packaging\testkit\TEST-README.txt') "$releaseDir\TEST-README.txt" -Force
+}
 Write-Host "构建完成：$releaseDir\AttachLinkSetup.exe"
 Write-Host "自检：AttachLinkSetup.exe /selfcheck（应列出全部 OK）"

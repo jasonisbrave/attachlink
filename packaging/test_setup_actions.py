@@ -790,6 +790,199 @@ check(hasattr(sg, "save_gui_log_snapshot"), "setup_gui：模块级辅助函数 s
 
 
 
+# ---------------- 测试包配套：测试记录工具（只带 payload\testkit\TESTKIT_ON 的测试包才有） ----------------
+# 全部打桩：候选目录与定位文件指到临时目录（不碰真实桌面），_run_ps_file 不启动 PowerShell。
+
+def _make_test_payload(root, marker=True, drop=None):
+    """只造测试记录相关的文件（健康检查脚本、watchdog.ps1、xlam 在正式包的必需清单里也有，这里一并造出）"""
+    files = ["testkit\\AttachLinkTestRecorder.ps1", "testkit\\start-recording.cmd", "testkit\\stop-and-pack.cmd",
+             "scripts\\healthcheck.ps1", "scripts\\watchdog.ps1", "dist\\AttachLink.xlam"]
+    if marker:
+        files.append("testkit\\TESTKIT_ON")
+    for rel in files:
+        if rel == drop:
+            continue
+        path = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("x")
+
+def _patch_testkit(payload, cands, locator, run_result=None):
+    """把 payload_dir / testkit_candidates / testkit_locator / _run_ps_file / log_file_path 指到临时对象；返回 calls 列表"""
+    calls = []
+    def fake_run(script, *extra, timeout=90):
+        calls.append((script, extra))
+        if run_result is not None:
+            return run_result
+        return (0, "RECORDER_STARTED\n") if "Start" in extra else (0, "RECORDER_STOPPED\n")
+    return {
+        "payload_dir": lambda: payload, "testkit_candidates": lambda: list(cands), "testkit_locator": lambda: locator,
+        "_run_ps_file": fake_run, "log_file_path": lambda: os.path.join(os.path.dirname(locator), "no-such-setup.log"),
+    }, calls
+
+def _apply_patch(mapping):
+    saved = {k: getattr(sa, k) for k in mapping}
+    for k, v in mapping.items():
+        setattr(sa, k, v)
+    return saved
+
+def _restore(saved):
+    for k, v in saved.items():
+        setattr(sa, k, v)
+
+with tempfile.TemporaryDirectory() as d:
+    saved = {k: getattr(sa, k) for k in ("payload_dir", "testkit_candidates", "testkit_locator", "_run_ps_file", "log_file_path")}
+    try:
+        # 非测试包：没有标记 → 不启用，两个钩子什么都不做
+        os.makedirs(os.path.join(d, "plain"))
+        _make_test_payload(os.path.join(d, "plain"), marker=False)
+        sa.payload_dir = lambda: os.path.join(d, "plain")
+        check(sa.testkit_enabled() is False and sa.testkit_payload_files() == [], "testkit：没有 TESTKIT_ON 标记 → 不启用（正式发布包）")
+        boom_calls = []
+        sa._run_ps_file = lambda *a, **k: boom_calls.append(a) or (0, "RECORDER_STARTED")
+        check(sa.testkit_start(Q()) == "" and sa.testkit_stop(Q()) == "" and not boom_calls, "testkit：非测试包 testkit_start / testkit_stop 返回空串且不运行任何进程")
+        # 测试包：标记在 → 六个内嵌文件都算必需；自检据此判断
+        tp = os.path.join(d, "testkit")
+        _make_test_payload(tp)
+        sa.payload_dir = lambda: tp
+        check(sa.testkit_enabled() is True and len(sa.testkit_payload_files()) == 6
+              and "testkit\\AttachLinkTestRecorder.ps1" in sa.testkit_payload_files()
+              and "dist\\AttachLink.xlam" in sa.testkit_payload_files(), "testkit：标记在 → 启用，必需清单 6 项（工具 3 项 + 迷你安装包 3 项）")
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_full = sa.selfcheck()   # 只有这 6 个文件、没有正式包的其余载荷 → 仍应为 3（缺 VERSION.txt 等）
+        check(rc_full == 3, "testkit：selfcheck 的正式包必需清单不受影响（缺 VERSION.txt 等 → 3）")
+        for n in ["VERSION.txt", "dist\\AttachLink.WatchdogLauncher.exe", "dist\\AttachLink.Watchdog.exe", "scripts\\setup.ps1",
+                  "build\\install.ps1", "build\\install-elevated.ps1", "run-elevated.ps1", "elevated-capture.ps1"]:
+            path = os.path.join(tp, n)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("9.9.9" if n == "VERSION.txt" else "x")
+        with contextlib.redirect_stdout(io.StringIO()) as buf_on:
+            rc_on = sa.selfcheck()
+        check(rc_on == 0 and "测试包" in buf_on.getvalue() and "testkit\\AttachLinkTestRecorder.ps1" in buf_on.getvalue(),
+              "testkit：测试包载荷齐全 → selfcheck 0，输出列出 testkit 文件并注明是测试包")
+        os.remove(os.path.join(tp, "testkit", "stop-and-pack.cmd"))
+        with contextlib.redirect_stdout(io.StringIO()) as buf_miss_tk:
+            rc_miss = sa.selfcheck()
+        check(rc_miss == 3 and "缺失" in buf_miss_tk.getvalue() and "testkit\\stop-and-pack.cmd" in buf_miss_tk.getvalue(),
+              "testkit：测试包缺 testkit\\stop-and-pack.cmd → selfcheck 3 并报出该文件")
+        open(os.path.join(tp, "testkit", "stop-and-pack.cmd"), "w").close()
+        # testkit_start：放到第一个可写候选目录（中文名），写定位文件，运行 Start，返回并入安装正文的说明
+        kit = os.path.join(d, "kit")
+        mapping, calls = _patch_testkit(tp, [kit], os.path.join(d, "loc", "testkit-dir.txt"))
+        saved2 = _apply_patch(mapping)
+        try:
+            q = Q()
+            note = sa.testkit_start(q)
+        finally:
+            _restore(saved2)
+        installed_ok = all(os.path.isfile(os.path.join(kit, n)) for n in
+                           ["AttachLinkTestRecorder.ps1", "重新开始记录.cmd", "停止记录并打包.cmd",
+                            "hc\\scripts\\healthcheck.ps1", "hc\\scripts\\watchdog.ps1", "hc\\dist\\AttachLink.xlam"])
+        loc_text = open(os.path.join(d, "loc", "testkit-dir.txt"), encoding="mbcs").read()
+        check(installed_ok, "testkit_start：工具三件（cmd 用中文名）+ 迷你安装包三件都放到候选目录")
+        check(loc_text == kit, "testkit_start：定位文件内容就是目录本身（不带换行，供 Stop-and-Pack.cmd 的 set /p 读取）")
+        check(calls and calls[0][0] == os.path.join(kit, "AttachLinkTestRecorder.ps1") and calls[0][1] == ("-Mode", "Start"),
+              "testkit_start：用安装到的脚本运行 -Mode Start")
+        check("已自动开始" in note and "停止记录并打包.cmd" in note and "桌面" not in note,
+              "testkit_start：返回「已自动开始」说明并指向「停止记录并打包.cmd」（临时目录不是桌面，不写「桌面」）")
+        # 桌面候选：说明里写「桌面「AttachLink_test」文件夹」
+        desk = os.path.join(d, "Desktop", sa.TESTKIT_FOLDER_NAME)
+        mapping, calls = _patch_testkit(tp, [desk], os.path.join(d, "loc", "testkit-dir.txt"))
+        saved2 = _apply_patch(mapping)
+        try:
+            note_desk = sa.testkit_start(Q())
+        finally:
+            _restore(saved2)
+        check("桌面「AttachLink_test」文件夹" in note_desk, "testkit_start：目录在桌面下时说明写「桌面「AttachLink_test」文件夹」")
+        # 启动失败（进程没有给出标记）→ 说明里写「启动失败」，不抛异常
+        mapping, calls = _patch_testkit(tp, [kit], os.path.join(d, "loc", "testkit-dir.txt"), run_result=(1, "boom"))
+        saved2 = _apply_patch(mapping)
+        try:
+            q = Q()
+            note_fail = sa.testkit_start(q)
+        finally:
+            _restore(saved2)
+        check("启动失败" in note_fail and "重新开始记录.cmd" in note_fail and any("启动失败" in str(x) for x in q.lines),
+              "testkit_start：脚本没给出 RECORDER_STARTED → 返回「启动失败」说明并留一行日志")
+        # 没有可写目录 → 「未能启动」
+        mapping, calls = _patch_testkit(tp, [], os.path.join(d, "loc", "testkit-dir.txt"))
+        saved2 = _apply_patch(mapping)
+        try:
+            note_none = sa.testkit_start(Q())
+        finally:
+            _restore(saved2)
+        check("未能启动" in note_none and not calls, "testkit_start：没有可写候选目录 → 「未能启动」，不运行脚本")
+        # testkit_stop：找到脚本 → 运行 Stop -NoPack（只停不打包）
+        mapping, calls = _patch_testkit(tp, [kit], os.path.join(d, "loc", "testkit-dir.txt"))
+        saved2 = _apply_patch(mapping)
+        try:
+            note_stop = sa.testkit_stop(Q())
+            note_nr = sa.testkit_stop(Q())
+        finally:
+            _restore(saved2)
+        check(calls and all(c[1] == ("-Mode", "Stop", "-NoPack") for c in calls) and "已停止" in note_stop and "已停止" in note_nr,
+              "testkit_stop：运行 -Mode Stop -NoPack；已停止 / 本来就没在运行 都返回说明")
+        mapping, calls = _patch_testkit(tp, [os.path.join(d, "nowhere")], os.path.join(d, "loc", "testkit-dir.txt"))
+        saved2 = _apply_patch(mapping)
+        try:
+            check(sa.testkit_stop(Q()) == "" and not calls, "testkit_stop：候选目录里没有脚本 → 空串、不运行")
+        finally:
+            _restore(saved2)
+    finally:
+        _restore(saved)
+
+# install_all / uninstall 的接线：钩子的说明并入正文；钩子自身出错不影响结论与退出码
+def _with_testkit(start=None, stop=None):
+    real_start, real_stop = sa.testkit_start, sa.testkit_stop
+    sa.testkit_start = start if start is not None else (lambda outq: "")
+    sa.testkit_stop = stop if stop is not None else (lambda outq: "")
+    return real_start, real_stop
+
+fake, _ = with_install_and_hc([0, 0], HC_OK_LINES, 0)
+saved_tk = _with_testkit(start=lambda outq: "■ 测试记录：NOTE-START")
+try:
+    r, _ = run_patched(sa.install_all, fake)
+finally:
+    sa.testkit_start, sa.testkit_stop = saved_tk
+check(r.kind == sa.OK and r.code == 0 and r.body.endswith("■ 测试记录：NOTE-START") and r.title == "一键安装完成",
+      "install_all：testkit_start 的说明追加在正文末尾，结论与退出码不变")
+
+def tk_boom(outq): raise RuntimeError("tk boom")
+saved_tk = _with_testkit(start=tk_boom)
+try:
+    fake, _ = with_install_and_hc([0, 0], HC_OK_LINES, 0)
+    r, q = run_patched(sa.install_all, fake)
+finally:
+    sa.testkit_start, sa.testkit_stop = saved_tk
+check(r.kind == sa.OK and r.code == 0 and "■ 测试记录" not in r.body and any("[测试记录] 自身出错" in str(x) for x in q.lines),
+      "install_all：testkit_start 自身出错 → 只记一行，安装结果与退出码不受影响")
+
+started = []
+fake, _ = with_install_and_hc([2], None, 0)   # 第一步就失败：不应启动记录
+saved_tk = _with_testkit(start=lambda outq: started.append(1) or "■ 测试记录：SHOULD-NOT")
+try:
+    r, _ = run_patched(sa.install_all, fake)
+finally:
+    sa.testkit_start, sa.testkit_stop = saved_tk
+check(r.kind == sa.FAIL and not started, "install_all：第一步失败直接返回，不启动测试记录")
+
+saved_tk = _with_testkit(stop=lambda outq: "■ 测试记录：NOTE-STOP")
+try:
+    r, _ = run(sa.uninstall, [("S", 0)])
+finally:
+    sa.testkit_start, sa.testkit_stop = saved_tk
+check(r.kind == sa.OK and r.code == 0 and r.title == "卸载完成" and r.body.endswith("■ 测试记录：NOTE-STOP"),
+      "uninstall：卸载成功后 testkit_stop 的说明并入正文")
+
+saved_tk = _with_testkit(stop=tk_boom)
+try:
+    r, q = run(sa.uninstall, [("S", 0)])
+finally:
+    sa.testkit_start, sa.testkit_stop = saved_tk
+check(r.kind == sa.OK and r.code == 0 and "■ 测试记录" not in r.body and any("停止记录时出错" in str(x) for x in q.lines),
+      "uninstall：testkit_stop 自身出错 → 只记一行，卸载结论不受影响")
+
 check(len(_cleanup_calls) >= 1, "卸载成功的用例走到了收尾清理（文件开头已全局打桩：不碰真实 %TEMP% 的看门狗日志与更新临时目录）")
 
 print("RESULT:", "PASS" if ok else "FAIL")

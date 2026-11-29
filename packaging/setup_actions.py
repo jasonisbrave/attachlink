@@ -13,6 +13,8 @@ AttachLink 安装器 —— 动作层（v1.6.0）
                        【信息】五种前缀的人读行；kind=ok/partial/fail，code=脚本退出码 0/10/1）
     check_update       检查更新（拉发布清单并与当前版本比较；不联网不安装）
     apply_update       一键更新（下载并校验新安装器 → 交接给新安装器安装；本进程随后退出）
+    testkit_start /    测试包配套（仅带 payload\testkit\TESTKIT_ON 标记的测试包）：一键安装结束后把记录工具放到
+    testkit_stop       桌面并自动开始记录 / 卸载时停止记录；正式发布包里这两个函数不做任何事
 - 静默参数（供自动化验证 / 高级用户）：
     AttachLinkSetup.exe /install-all        一键安装（= /install 成功后接着 /deploy-elevated，成功后自动健康检查）
     AttachLinkSetup.exe /install            仅安装加载项（标准安装）
@@ -44,6 +46,7 @@ AttachLink 安装器 —— 动作层（v1.6.0）
   结果为「部分完成」而非全失败）。健康检查不改变 /install-all 的退出码，只把结论合并进标题与正文。
 """
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -75,6 +78,31 @@ _HINTS = {
 # 卸载分支 setup.ps1 打印残留清单的标记行（「卸载未完全成功，以下项目未能清除：」），
 # 其后以「- 」开头的行即残留项——据此从子进程输出里把清单截进结果正文。
 _RESIDUE_MARKER = "以下项目未能清除"
+
+# 测试包配套的「测试记录」工具（预研阶段用，只有 build\make-exe.ps1 -TestKit 构建的测试包携带）。
+# payload\testkit\TESTKIT_ON 标记存在时：一键安装结束后把记录脚本和两个 cmd 放到桌面的 AttachLink_test
+# 文件夹并自动开始记录（selfcheck 同时核对这几个文件）；卸载时停止后台记录（文件与已有记录保留）。
+# 正式发布包没有这个目录，行为与之前完全一致。
+TESTKIT_DIR = "testkit"
+TESTKIT_MARKER = "TESTKIT_ON"
+TESTKIT_SCRIPT = "AttachLinkTestRecorder.ps1"
+# 内嵌文件（相对 payload_dir()）→ 落到记录工具文件夹里的相对路径。前三个是工具本身（cmd 改成中文名方便
+# 同事辨认）；后三个是一份「迷你安装包」，让记录工具文件夹里的健康检查能独立运行（与安装器同款脚本、
+# 同款版本比对），同事删掉安装器之后「停止并打包」照样带一份健康检查结果。
+TESTKIT_FILES = {
+    "testkit\\AttachLinkTestRecorder.ps1": "AttachLinkTestRecorder.ps1",
+    "testkit\\start-recording.cmd": "重新开始记录.cmd",
+    "testkit\\stop-and-pack.cmd": "停止记录并打包.cmd",
+    "scripts\\healthcheck.ps1": "hc\\scripts\\healthcheck.ps1",
+    "scripts\\watchdog.ps1": "hc\\scripts\\watchdog.ps1",
+    "dist\\AttachLink.xlam": "hc\\dist\\AttachLink.xlam",
+}
+TESTKIT_FOLDER_NAME = "AttachLink_test"
+TESTKIT_LOCATOR_FILE = "testkit-dir.txt"   # %LOCALAPPDATA%\AttachLink\ 下的一行文本：记录工具实际所在的目录
+# 脚本输出的 ASCII 标记行（不依赖控制台编码）
+TESTKIT_STARTED = "RECORDER_STARTED"
+TESTKIT_STOPPED = "RECORDER_STOPPED"
+TESTKIT_NOT_RUNNING = "RECORDER_NOT_RUNNING"
 
 
 class _TeeQueue:
@@ -331,6 +359,13 @@ def install_all(outq) -> ActionResult:
             result.body += f"\n■ 健康检查：{tail}" + (f"：\n{detail}" if detail else "（详情见日志）")
     except Exception as e:  # noqa: BLE001
         outq.put(f"\n[健康检查] 自身出错（不影响安装结果）：{e}\n")
+    # 测试包配套：自动开始测试记录（只带 TESTKIT_ON 标记的测试包才有）；自身出错只记一行，不影响安装结论与退出码
+    try:
+        note = testkit_start(outq)
+        if note:
+            result.body += "\n" + note
+    except Exception as e:  # noqa: BLE001
+        outq.put(f"\n[测试记录] 自身出错（不影响安装结果）：{e}\n")
     return result
 
 
@@ -341,10 +376,17 @@ def uninstall(outq) -> ActionResult:
     code = Runner(tee).run(_ps("scripts\\setup.ps1", ["-Uninstall", "-NonInteractive"]), payload_dir())
     if code == 0:
         _uninstall_cleanup_tmp()
-        return ActionResult(
-            OK, 0, "卸载完成",
-            "用户级加载项与机器级看门狗均已卸载（按事实核验无残留）。\n\n"
-            "已打开的 Excel 会话里，右键菜单会保留到该会话关闭；重新打开 Excel 后不再出现。")
+        body = ("用户级加载项与机器级看门狗均已卸载（按事实核验无残留）。\n\n"
+                "已打开的 Excel 会话里，右键菜单会保留到该会话关闭；重新打开 Excel 后不再出现。")
+        # 测试包配套：停止后台记录（只带 TESTKIT_ON 标记的测试包才有）；出错只记一行，不影响卸载结论
+        try:
+            note = testkit_stop(outq)
+        except Exception as e:  # noqa: BLE001
+            note = ""
+            outq.put(f"\n[测试记录] 停止记录时出错（不影响卸载结果）：{e}\n")
+        if note:
+            body += "\n" + note
+        return ActionResult(OK, 0, "卸载完成", body)
     if code == 2:
         return ActionResult(FAIL, 2, "卸载未执行：Excel 正在运行或加载项文件被占用",
                             "检测到 Excel 正在运行，或加载项文件被其它程序（含 WPS 表格）占用——"
@@ -577,6 +619,138 @@ def _apply_update(outq, action="/install-all", dry_run=False, mirror=None, manif
 
 # ---------------- 静默模式 ----------------
 
+# ---------------- 测试包配套：测试记录工具（仅带 TESTKIT_ON 标记的测试包） ----------------
+
+def testkit_enabled() -> bool:
+    r"""是否测试包：payload\testkit\TESTKIT_ON 存在。正式发布包没有这个目录。"""
+    return os.path.exists(os.path.join(payload_dir(), TESTKIT_DIR, TESTKIT_MARKER))
+
+
+def testkit_payload_files() -> list:
+    """测试包才要求存在的内嵌文件（键即相对 payload_dir() 的路径）；非测试包返回空表"""
+    if not testkit_enabled():
+        return []
+    return list(TESTKIT_FILES)
+
+
+def _desktop_dir() -> str:
+    """当前用户的桌面目录（尊重重定向 / OneDrive 桌面）；读不到时退回 %USERPROFILE%\\Desktop"""
+    try:
+        import winreg
+        for key_name in (r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+                         r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders"):
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_name) as key:
+                val, _typ = winreg.QueryValueEx(key, "Desktop")
+            if val:
+                return os.path.expandvars(val)
+    except OSError:
+        pass
+    return os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")), "Desktop")
+
+
+def testkit_locator() -> str:
+    return os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "AttachLink", TESTKIT_LOCATOR_FILE)
+
+
+def testkit_candidates() -> list:
+    """记录工具所在（或应放到）的目录，按优先级：定位文件记下的 → 桌面\\AttachLink_test → %LOCALAPPDATA%\\AttachLink\\testkit。
+    安装时把工具放到第一个可写的候选目录并写定位文件；安装包根目录的 Stop-and-Pack.cmd 靠它找到工具。"""
+    out = []
+    try:
+        with open(testkit_locator(), encoding="mbcs") as fh:
+            first = fh.readline().strip()
+        if first:
+            out.append(first)
+    except OSError:
+        pass
+    out.append(os.path.join(_desktop_dir(), TESTKIT_FOLDER_NAME))
+    out.append(os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "AttachLink", "testkit"))
+    seen, uniq = set(), []
+    for d in out:
+        if d and d.lower() not in seen:
+            seen.add(d.lower())
+            uniq.append(d)
+    return uniq
+
+
+def _run_ps_file(script: str, *extra: str, timeout: int = 90):
+    """静默运行一个 PowerShell 脚本文件，返回 (退出码, 输出文本)；不弹窗口"""
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, *extra],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace", timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return proc.returncode, proc.stdout or ""
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, f"[异常] {e}"
+
+
+def _testkit_where(target: str) -> str:
+    if os.path.basename(os.path.dirname(target)).lower() == "desktop":
+        return "桌面「" + TESTKIT_FOLDER_NAME + "」文件夹"
+    return "「" + target + "」"
+
+
+def testkit_start(outq) -> str:
+    """测试包：安装结束后自动开始记录。返回并入安装正文的一行说明；非测试包返回空串。
+    任何失败都只变成一行说明，绝不影响安装结论与退出码。"""
+    if not testkit_enabled():
+        return ""
+    src = payload_dir()
+    target = ""
+    for cand in testkit_candidates():
+        try:
+            os.makedirs(cand, exist_ok=True)
+            for rel, installed in TESTKIT_FILES.items():
+                dest = os.path.join(cand, installed)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copyfile(os.path.join(src, rel), dest)
+            # 安装器日志的一份快照（安装过程的健康检查结果在里面；安装器所在目录以后可能被删）
+            try:
+                shutil.copyfile(log_file_path(), os.path.join(cand, "AttachLinkSetup-install.log"))
+            except OSError:
+                pass
+            # 定位文件只写目录本身、不带换行：安装包根目录的 Stop-and-Pack.cmd 用 set /p 读它
+            os.makedirs(os.path.dirname(testkit_locator()), exist_ok=True)
+            with open(testkit_locator(), "w", encoding="mbcs") as fh:
+                fh.write(cand)
+        except OSError:
+            continue   # 这个目录不可写，换下一个候选
+        target = cand
+        break
+    if not target:
+        outq.put("\n[测试记录] 找不到可写目录，未能放置记录工具（不影响安装）\n")
+        return "■ 测试记录：未能启动（找不到可写目录；不影响安装）"
+    outq.put(f"\n[测试记录] 记录工具已放到：{target}\n")
+    code, text = _run_ps_file(os.path.join(target, TESTKIT_SCRIPT), "-Mode", "Start", timeout=60)
+    where = _testkit_where(target)
+    if code == 0 and TESTKIT_STARTED in text:
+        return ("■ 测试记录：已自动开始（最长 12 小时）。测完请双击" + where + "里的「"
+                + TESTKIT_FILES["testkit\\stop-and-pack.cmd"] + "」，把生成的 zip 发给维护者。")
+    outq.put(f"[测试记录] 启动失败（退出码 {code}，不影响安装）：{text.strip()[-200:]}\n")
+    return ("■ 测试记录：启动失败（不影响安装）。需要记录时请双击" + where + "里的「"
+            + TESTKIT_FILES["testkit\\start-recording.cmd"] + "」。")
+
+
+def testkit_stop(outq) -> str:
+    """测试包：卸载时停止后台记录——只停不打包；工具文件与已有记录留在原处，仍可手动「停止并打包」。
+    非测试包返回空串。"""
+    if not testkit_enabled():
+        return ""
+    for cand in testkit_candidates():
+        script = os.path.join(cand, TESTKIT_SCRIPT)
+        if not os.path.exists(script):
+            continue
+        code, text = _run_ps_file(script, "-Mode", "Stop", "-NoPack", timeout=60)
+        if TESTKIT_STOPPED in text or TESTKIT_NOT_RUNNING in text:
+            outq.put(f"\n[测试记录] 后台记录已停；记录工具与已有记录保留在：{cand}\n")
+            return ("■ 测试记录：后台记录已停止。记录工具和已有记录还留在" + _testkit_where(cand)
+                    + "，需要交给维护者时双击里面的「" + TESTKIT_FILES["testkit\\stop-and-pack.cmd"] + "」。")
+    return ""
+
+
 class _FileQueue:
     """静默模式用的队列替身：日志行直接落盘"""
 
@@ -589,6 +763,10 @@ def selfcheck() -> int:
     need = ["VERSION.txt", "dist\\AttachLink.xlam", "scripts\\setup.ps1", "scripts\\watchdog.ps1",
             "dist\\AttachLink.WatchdogLauncher.exe", "dist\\AttachLink.Watchdog.exe", "scripts\\healthcheck.ps1", "build\\install.ps1",
             "build\\install-elevated.ps1", "run-elevated.ps1", "elevated-capture.ps1"]
+    if testkit_enabled():
+        # 测试包：带测试记录工具（安装后自动开始记录），这几个文件缺了同样算安装包不完整
+        need = need + testkit_payload_files()
+        print("  （测试包：带测试记录工具，安装后自动开始记录）")
     missing = [n for n in need if not os.path.exists(os.path.join(pdir, n))]
     ver = read_version()
     print(f"AttachLink v{ver}  payload={pdir}")

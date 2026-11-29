@@ -538,7 +538,7 @@ excel-attach-addin/
 │   ├── e2e_update_local.ps1         # 更新端到端回归（25 项；本地 HTTP 服务，不做真实安装）
 │   ├── run-elevated.ps1             # 提权桥（UAC 启动 + 日志/退出码回传）
 │   ├── elevated-capture.ps1         # 提权侧输出捕获包装器
-│   └── testkit/                     # v1.7.0 测试包的配套工具（预研阶段用，随测试 zip 分发，不进安装器）：AttachLinkTestRecorder.ps1 在后台每秒记录 Excel / WPS 表格的进程与窗口变化，Start-Recording.cmd / Stop-and-Pack.cmd 双击即用，停止时把记录、看门狗日志、健康检查结果与本机环境信息打成一个 zip 发回；TEST-README.txt 是给测试同事的说明
+│   └── testkit/                     # v1.7.0 测试包的配套工具（预研阶段用；build\make-exe.ps1 -TestKit 才打进安装器）：recorder\AttachLinkTestRecorder.ps1 在后台每秒记录 Excel / WPS 表格的进程与窗口变化，测试版安装器装完自动开始，并把脚本和两个中文名的 cmd 放到桌面的 AttachLink_test；Stop-and-Pack.cmd 放在安装包根目录（按定位文件找到脚本）、TEST-README.txt 是给测试同事的说明
 ├── scripts/
 │   ├── setup.ps1                    # 安装/卸载编排（备用命令行入口，见方式二）
 │   ├── watchdog.ps1                 # 看门狗的 PowerShell 版：v1.7.0 起只作回退（部署时带 -LegacyPowerShell 才会被启动器使用）
@@ -579,6 +579,8 @@ powershell -ExecutionPolicy Bypass -File build\build.ps1
 发布打包：`build\make-manifest.ps1` 生成 `release\AttachLink-<版本>.zip`（只含 AttachLinkSetup.exe 与 README.md）与 `latest.json`（发布清单：版本、下载地址、zip 与 exe 的 SHA-256）——**`latest.json` 必须随每个版本作为 Release 附件上传**，安装器的「检查更新 / 一键更新」依赖它；清单地址固定为 `releases/latest/download/latest.json`，加速前缀列表在 `packaging\setup_update.py` 的 `MIRROR_PREFIXES`。
 
 发布密钥与签名：发布前需先生成发布密钥对——运行 `build\new-release-key.ps1` 生成私钥（保存于 `%USERPROFILE%\.attachlink\release-key.xml`，仅当前用户可读，请另行离线备份）并在屏幕打印公钥；把打印的公钥十六进制串嵌入 `packaging\setup_update.py` 的 `RELEASE_KEY_N` 后重新构建安装器。`build\make-manifest.ps1` 每次发布会自动用私钥签名 `latest.json` 并调用安装器同款验签代码做互操作自检，不通过会中止发布。
+
+测试包（预研阶段用，不发版）：`build\make-exe.ps1 -TestKit` 在安装器里多嵌一份「测试记录」工具（`packaging\testkit\`），产物改到 `release\AttachLink-<版本>-test\`，并多放安装包根目录用的 `Stop-and-Pack.cmd` 与 `TEST-README.txt`。这种安装器在「一键安装」结束后把工具放到桌面的 `AttachLink_test` 文件夹并自动开始记录（只读：每秒记一次 Excel / WPS 表格的进程与窗口变化，最长 12 小时；双击「停止记录并打包.cmd」得到一个可发回的 zip），卸载时停止记录。正式发布包不带这个开关，行为不变。**测试包不要跑 `make-manifest.ps1`、不要发 Release。**
 
 ---
 

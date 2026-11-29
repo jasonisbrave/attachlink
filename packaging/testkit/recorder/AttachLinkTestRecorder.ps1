@@ -3,17 +3,22 @@
 
     作用：把测试期间发生的事自动记下来，打包发回维护者。只读——不改注册表、不改任何设置、不向 Excel 发送任何消息。
 
-    用法：双击本文件所在文件夹里的
-        Start-Recording.cmd   开始记录（后台运行，每秒记一次 Excel / WPS 表格的进程与窗口变化；最长 12 小时自动停止）
-        Stop-and-Pack.cmd     停止记录并打包（记录 + 看门狗日志 + 安装器日志 + 健康检查 + 本机环境信息 → 一个 zip）
+    怎么用：测试版安装器在「一键安装」结束后会自动开始记录，并把本脚本和两个 cmd 放到桌面的 AttachLink_test 文件夹：
+        重新开始记录.cmd       记录自动停止（最长 12 小时）之后、还想继续记时双击
+        停止记录并打包.cmd     停止记录并打包（记录 + 看门狗日志 + 安装器日志 + 健康检查 + 本机环境信息 → 一个 zip）
+    安装包根目录的 Stop-and-Pack.cmd 作用相同，它按 %LOCALAPPDATA%\AttachLink\testkit-dir.txt 找到这里的脚本。
 
     产物放在本文件夹下的 test-records 子文件夹；本文件夹不可写时改放桌面的 AttachLink_test。
     记录格式与维护者的观察程序相同（monitor-yyyyMMdd-HHmmss.log），可直接用 scripts\research\stall-report.ps1 分析。
+
+    模式：Start（启动后台记录；已在运行则不重复启动）、Run（后台循环，不用手工调用）、
+          Stop（停止并打包；带 -NoPack 时只停不打包，卸载时用）、Status（查询）。
 #>
 param(
     [ValidateSet('Start', 'Run', 'Stop', 'Status')][string]$Mode = 'Start',
     [int]$MaxHours = 12,
-    [int]$MaxLogMB = 100
+    [int]$MaxLogMB = 100,
+    [switch]$NoPack
 )
 $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
@@ -65,23 +70,26 @@ if ($Mode -eq 'Status') {
 }
 
 if ($Mode -eq 'Start') {
+    # 结尾输出 ASCII 标记行（RECORDER_STARTED / RECORDER_FAILED），安装器据此判断，不依赖控制台编码
     $p = Get-RecorderProcess
     Write-Host ''
     if ($p) {
         Write-Host ('已经在记录了（后台进程 pid=' + $p.ProcessId + '），不用重复启动。')
         Write-Host ('记录位置：' + $recordsDir)
+        Write-Output 'RECORDER_STARTED'
         exit 0
     }
     Remove-Item -LiteralPath $stopFlag -Force -ErrorAction SilentlyContinue
     $argLine = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath + '" -Mode Run -MaxHours ' + $MaxHours + ' -MaxLogMB ' + $MaxLogMB
     try { Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden | Out-Null }
-    catch { Write-Host ('启动失败：' + $_.Exception.Message); exit 1 }
+    catch { Write-Host ('启动失败：' + $_.Exception.Message); Write-Output 'RECORDER_FAILED'; exit 1 }
     Start-Sleep -Seconds 2
-    if (-not (Get-RecorderProcess)) { Write-Host '启动失败：后台进程没有起来。请把这条消息告诉维护者。'; exit 1 }
+    if (-not (Get-RecorderProcess)) { Write-Host '启动失败：后台进程没有起来。请把这条消息告诉维护者。'; Write-Output 'RECORDER_FAILED'; exit 1 }
     Write-Host '已开始记录。现在可以正常使用 Excel / 鼎信诺了，不用管这个工具。'
     Write-Host ('记录位置：' + $recordsDir)
-    Write-Host ('最长记录 ' + $MaxHours + ' 小时，到时自动停止。测完请双击 Stop-and-Pack.cmd（停止并打包）。')
+    Write-Host ('最长记录 ' + $MaxHours + ' 小时，到时自动停止。测完请双击「停止记录并打包.cmd」。')
     Write-Host ''
+    Write-Output 'RECORDER_STARTED'
     exit 0
 }
 
@@ -353,16 +361,37 @@ function Write-EnvInfo([string]$file) {
         [void]$out.Add('今天的行数：已装载并初始化 ' + @($td | Where-Object { $_ -match '已装载并初始化' }).Count + '，已在位 ' + @($td | Where-Object { $_ -match '已在位' }).Count + '，附着失败 ' + @($td | Where-Object { $_ -match '附着失败' }).Count + '，启动器 ' + @($td | Where-Object { $_ -match '启动器:' }).Count + '，异常 ' + @($td | Where-Object { $_ -match 'cycle \d+ 异常' }).Count)
     } else { [void]$out.Add('没有 ' + $wl) }
     [void]$out.Add('')
-    [void]$out.Add('== 健康检查（AttachLinkSetup.exe /healthcheck）==')
+    [void]$out.Add('== 健康检查（与安装器同款 healthcheck.ps1，只读）==')
+    $hcScript = Join-Path $PSScriptRoot 'hc\scripts\healthcheck.ps1'
     $exe = Join-Path $PSScriptRoot 'AttachLinkSetup.exe'
-    if (Test-Path -LiteralPath $exe) {
+    if (Test-Path -LiteralPath $hcScript) {
+        # 安装器放进来的迷你安装包：同事删掉安装器之后照样能跑；协议行（HC<TAB>id<TAB>状态<TAB>消息）翻成人读行
+        $hcLines = @(); $hcCode = -1
         try {
-            $p = Start-Process -FilePath $exe -ArgumentList '/healthcheck' -PassThru
-            if ($p.WaitForExit(180000)) { [void]$out.Add('退出码 ' + $p.ExitCode + '（0 = 无异常项；10 = 发现异常项；1 = 检查脚本自身出错）') } else { [void]$out.Add('超过 3 分钟没有结束，已不再等待') }
+            $hcLines = @(& powershell -NoProfile -ExecutionPolicy Bypass -File $hcScript -PayloadDir (Join-Path $PSScriptRoot 'hc') -HeartbeatWaitSeconds 15 2>&1 | ForEach-Object { ([string]$_).TrimStart([char]0xFEFF).TrimEnd() })
+            $hcCode = $LASTEXITCODE
+        } catch { $hcLines = @("HC`thealthcheck`tfail`t" + $_.Exception.Message) }
+        $pre = @{ ok = '通过'; warn = '留意'; fail = '异常'; skip = '跳过'; info = '信息' }
+        $hints = @{}
+        foreach ($ln in $hcLines) { if ($ln -like "HCHINT`t*") { $seg = $ln -split "`t"; if ($seg.Count -ge 3) { $hints[$seg[1]] = $seg[2] } } }
+        foreach ($ln in $hcLines) {
+            $seg = $ln -split "`t"
+            if ($seg.Count -eq 4 -and $seg[0] -eq 'HC' -and $pre.ContainsKey($seg[2])) {
+                $s = '【' + $pre[$seg[2]] + '】' + $seg[1] + '　' + $seg[3]
+                if ($hints[$seg[1]]) { $s += '（处置：' + $hints[$seg[1]] + '）' }
+                [void]$out.Add($s)
+            } elseif ($seg.Count -ge 3 -and $seg[0] -eq 'HC' -and $seg[1] -eq 'SUMMARY') {
+                [void]$out.Add('汇总：' + (($seg | Select-Object -Skip 2) -join ' '))
+            }
+        }
+        [void]$out.Add('退出码 ' + $hcCode + '（0 = 无异常项；10 = 发现异常项；1 = 检查脚本自身出错）')
+    } elseif (Test-Path -LiteralPath $exe) {
+        try {
+            $proc = Start-Process -FilePath $exe -ArgumentList '/healthcheck' -PassThru
+            if ($proc.WaitForExit(180000)) { [void]$out.Add('退出码 ' + $proc.ExitCode + '（0 = 无异常项；10 = 发现异常项；1 = 检查脚本自身出错）') } else { [void]$out.Add('超过 3 分钟没有结束，已不再等待') }
         } catch { [void]$out.Add('运行失败：' + $_.Exception.Message) }
-        $sl = Join-Path $PSScriptRoot 'AttachLinkSetup.log'
-        if (Test-Path -LiteralPath $sl) { [void]$out.Add('明细见 AttachLinkSetup.log（已随包附上）') }
-    } else { [void]$out.Add('同目录下没有 AttachLinkSetup.exe，未运行') }
+        if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'AttachLinkSetup.log')) { [void]$out.Add('明细见 AttachLinkSetup.log（已随包附上）') }
+    } else { [void]$out.Add('没有找到 healthcheck.ps1，也没有同目录的 AttachLinkSetup.exe，未运行') }
     [IO.File]::WriteAllLines($file, [string[]]$out.ToArray(), $u8)
 }
 
@@ -447,6 +476,11 @@ if ($p) {
     $ran = '记录当前没有在运行（没有点过「开始记录」，或已到时自动停止）；已有的记录照常打包。'
 }
 Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue
+if ($NoPack) {
+    # 只停不打包（卸载时由安装器调用）：工具文件与已有记录原地保留，之后仍可双击「停止记录并打包」
+    if ($p) { Write-Output 'RECORDER_STOPPED' } else { Write-Output 'RECORDER_NOT_RUNNING' }
+    exit 0
+}
 
 $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
 $stage = Join-Path $recordsDir ('collect-' + $stamp)
@@ -458,7 +492,7 @@ $setupLog = Join-Path $PSScriptRoot 'AttachLinkSetup.log'
 Write-Host '正在做健康检查（只读，最多等 3 分钟）…'
 $envFile = Join-Path $stage ('environment-' + $stamp + '.txt')
 Write-EnvInfo $envFile
-if (Test-Path -LiteralPath $setupLog) { Copy-Item -LiteralPath $setupLog -Destination $stage -Force }
+foreach ($n in 'AttachLinkSetup.log', 'AttachLinkSetup-install.log') { $sl = Join-Path $PSScriptRoot $n; if (Test-Path -LiteralPath $sl) { Copy-Item -LiteralPath $sl -Destination $stage -Force } }
 $sumFile = Join-Path $stage ('summary-' + $stamp + '.txt')
 if ($logs.Count -gt 0) { Write-Summary $logs $sumFile } else { '没有记录文件（monitor-*.log）：测试期间没有点过「开始记录」。' | Set-Content -LiteralPath $sumFile -Encoding UTF8 }
 
