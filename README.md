@@ -537,7 +537,8 @@ excel-attach-addin/
 │   ├── test_setup_update.py         # 更新模块无头单测（python packaging\test_setup_update.py，不访问外网）
 │   ├── e2e_update_local.ps1         # 更新端到端回归（25 项；本地 HTTP 服务，不做真实安装）
 │   ├── run-elevated.ps1             # 提权桥（UAC 启动 + 日志/退出码回传）
-│   └── elevated-capture.ps1         # 提权侧输出捕获包装器
+│   ├── elevated-capture.ps1         # 提权侧输出捕获包装器
+│   └── testkit/                     # v1.7.0 测试包的配套工具（预研阶段用，随测试 zip 分发，不进安装器）：AttachLinkTestRecorder.ps1 在后台每秒记录 Excel / WPS 表格的进程与窗口变化，Start-Recording.cmd / Stop-and-Pack.cmd 双击即用，停止时把记录、看门狗日志、健康检查结果与本机环境信息打成一个 zip 发回；TEST-README.txt 是给测试同事的说明
 ├── scripts/
 │   ├── setup.ps1                    # 安装/卸载编排（备用命令行入口，见方式二）
 │   ├── watchdog.ps1                 # 看门狗的 PowerShell 版：v1.7.0 起只作回退（部署时带 -LegacyPowerShell 才会被启动器使用）
