@@ -6,6 +6,7 @@
 # 验证移动语义与链接改写：源夹移除、账套根保留、同名覆盖以源为准、
 # 未引用文件一并移动、多出的旧文件保留、全部链接改写为「附件\文件名」。
 # V5：文件被独占占用导致移动失败时，该文件链接保持原地址不改写、汇总单列。
+# v1.8.0：「插入文件夹引用」生成的文件夹链接同样被改写（WORKLOG #45 缺陷修复）。
 # 用法：powershell -ExecutionPolicy Bypass -File test-migrate.ps1
 # 期望末行：RESULT: PASS（夹具自动清理；FAIL 时保留现场供检查）
 # 注意：本文件含中文，必须保存为 UTF-8 with BOM（PS5.1 编码陷阱见 WORKLOG #11）。
@@ -24,6 +25,8 @@ if (-not (Test-Path $xlam)) { throw "未找到 $xlam，请先运行 build\build.
 Remove-Item $base -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $srcA, $arch | Out-Null
 foreach ($n in 'a.pdf','b.pdf','c.pdf') { Set-Content "$srcA\$n" -Value "dummy-$n" }   # c.pdf 未被引用
+New-Item -ItemType Directory -Force -Path "$srcA\folderX" | Out-Null                     # 文件夹引用的副本
+Set-Content "$srcA\folderX\f1.txt" -Value 'f1'
 New-Item -ItemType Directory -Force -Path $dstA | Out-Null
 Set-Content "$dstA\old-extra.pdf" -Value 'manual-copy-leftover'                        # 旧手工复制多出的文件应保留
 Set-Content "$dstA\a.pdf" -Value 'STALE-manual-copy'                                   # 旧手工副本应被账套原件覆盖
@@ -31,8 +34,8 @@ Set-Content "$dstA\a.pdf" -Value 'STALE-manual-copy'                            
 $xl = New-Object -ComObject Excel.Application
 $xl.Visible = $false
 $xl.DisplayAlerts = $false
-# WP-A 两条绝对链接 / WP-B 一条 —— 保存时会被 Excel 重基为 ../ 相对路径（即真实归档件形态）
-foreach ($pair in @(@('WP-A.xlsx', @("$srcA\a.pdf","$srcA\b.pdf")), @('WP-B.xlsx', @("$srcA\a.pdf")))) {
+# WP-A 两条绝对链接（文件）+ 一条文件夹链接 / WP-B 一条 —— 保存时会被 Excel 重基为 ../ 相对路径（即真实归档件形态）
+foreach ($pair in @(@('WP-A.xlsx', @("$srcA\a.pdf","$srcA\b.pdf","$srcA\folderX")), @('WP-B.xlsx', @("$srcA\a.pdf")))) {
     $wb = $xl.Workbooks.Add()
     $i = 1
     foreach ($lnk in $pair[1]) {
@@ -73,12 +76,14 @@ $wbA = $xl.Workbooks.Open("$arch\WP-A.xlsx")
 $addr = @($wbA.Worksheets.Item(1).Hyperlinks | ForEach-Object { $_.Address })
 Check ($addr -contains "$attach\a.pdf")                 'WP-A 链接1 已改写为相对地址'
 Check ($addr -contains "$attach\b.pdf")                 'WP-A 链接2 已改写为相对地址'
+Check ($addr -contains "$attach\folderX")               'WP-A 文件夹引用链接已改写为相对地址（v1.8.0，WORKLOG #45）'
 $wbA.Close($false)
 $wbB = $xl.Workbooks.Open("$arch\WP-B.xlsx")
 $addrB = @($wbB.Worksheets.Item(1).Hyperlinks | ForEach-Object { $_.Address })
 Check ($addrB -contains "$attach\a.pdf")                'WP-B 链接已改写为相对地址'
 $wbB.Close($false)
 Check (Test-Path "$arch\$attach\b.pdf")                 '改写后相对地址可解析到文件'
+Check (Test-Path "$dstA\folderX\f1.txt")                '文件夹副本随附件夹整体移动'
 
 '--- V5：文件被独占占用 → 移动失败，链接不改写、汇总单列 ---'
 $base5 = Join-Path $env:TEMP 'opencode\alm5'

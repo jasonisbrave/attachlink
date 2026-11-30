@@ -18,6 +18,11 @@ sa = importlib.util.module_from_spec(spec); spec.loader.exec_module(sa)
 _cleanup_calls = []
 sa._uninstall_cleanup_tmp = lambda: _cleanup_calls.append(1)
 
+# 全局打桩 Re-Filing 钩子：既有用例不碰真实的 %LOCALAPPDATA% 与开始菜单；专用用例里再自行打桩 / 还原。
+_real_install_refiling, _real_uninstall_refiling = sa.install_refiling, sa.uninstall_refiling
+sa.install_refiling = lambda outq: {"ok": False, "version": "", "exe": "", "dir": "", "lines": []}
+sa.uninstall_refiling = lambda outq: []
+
 class Q:
     def __init__(self): self.lines = []
     def put(self, x): self.lines.append(x)
@@ -95,8 +100,15 @@ with tempfile.TemporaryDirectory() as d:
             with contextlib.redirect_stdout(io.StringIO()):
                 check(sa.selfcheck() == 3, "selfcheck：缺第 11 个文件 scripts\\healthcheck.ps1 → 3")
             open(os.path.join(d, "payload", "scripts", "healthcheck.ps1"), "w").close()
+            # Re-Filing 工具现在是自检的必需载荷（按前缀核对）：缺它 → 3 并报出 refiling\Re-Filing*.exe
+            with contextlib.redirect_stdout(io.StringIO()) as buf_norf:
+                check(sa.selfcheck() == 3, "selfcheck：11 个载荷齐全但缺 refiling\\Re-Filing*.exe → 3")
+            check("Re-Filing*.exe" in buf_norf.getvalue(), "selfcheck：缺 Re-Filing 时缺失清单报出 refiling\\Re-Filing*.exe")
+            _rfp = os.path.join(d, "payload", "refiling", "Re-Filing_v0.1.0.exe")
+            os.makedirs(os.path.dirname(_rfp), exist_ok=True)
+            open(_rfp, "w").close()
             with contextlib.redirect_stdout(io.StringIO()):
-                check(sa.selfcheck() == 0, "selfcheck：11 个载荷齐全且版本可读 → 0")
+                check(sa.selfcheck() == 0, "selfcheck：11 个载荷 + Re-Filing 工具齐全且版本可读 → 0")
             os.remove(os.path.join(d, "payload", "dist", "AttachLink.WatchdogLauncher.exe"))
             buf_miss = io.StringIO()
             with contextlib.redirect_stdout(buf_miss):
@@ -874,6 +886,9 @@ with tempfile.TemporaryDirectory() as d:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write("9.9.9" if n == "VERSION.txt" else "x")
+        _rfp = os.path.join(tp, "refiling", "Re-Filing_v0.1.0.exe")   # 自检对正式包 / 测试包都要求 Re-Filing 工具
+        os.makedirs(os.path.dirname(_rfp), exist_ok=True)
+        open(_rfp, "w").close()
         with contextlib.redirect_stdout(io.StringIO()) as buf_on:
             rc_on = sa.selfcheck()
         check(rc_on == 0 and "测试包" in buf_on.getvalue() and "testkit\\AttachLinkTestRecorder.ps1" in buf_on.getvalue(),
@@ -1001,5 +1016,187 @@ check(r.kind == sa.OK and r.code == 0 and "■ 测试记录" not in r.body and a
       "uninstall：testkit_stop 自身出错 → 只记一行，卸载结论不受影响")
 
 check(len(_cleanup_calls) >= 1, "卸载成功的用例走到了收尾清理（文件开头已全局打桩：不碰真实 %TEMP% 的看门狗日志与更新临时目录）")
+
+# ---------------- Re-Filing 第三方工具：安装 / 失败 / 接线 / 卸载 / 自检（全部打到临时目录，不碰真实 %LOCALAPPDATA% 与开始菜单） ----------------
+
+def _make_refiling_payload(root, names=("Re-Filing_v0.1.0.exe", "Re-Filing_v0.1.10.exe")):
+    """造 payload refiling\\ 下的迷你 Re-Filing exe（空文件即可，逻辑只看文件名与复制）"""
+    for n in names:
+        p = os.path.join(root, "refiling", n)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write("x")
+
+def _fake_shortcut(calls):
+    def create(lnk, target, workdir):
+        calls.append((lnk, target, workdir))
+        os.makedirs(os.path.dirname(lnk), exist_ok=True)
+        open(lnk, "w").close()
+        return True
+    return create
+
+# (a) 安装：复制全部 payload exe 到目标目录、按版本号挑最新做快捷方式目标、成功文案带版本与目录
+with tempfile.TemporaryDirectory() as d:
+    payload = os.path.join(d, "payload")
+    _make_refiling_payload(payload)
+    tdir = os.path.join(d, "AppData", "Local", "Programs", "AttachLink", "Re-Filing")
+    progs = os.path.join(d, "StartMenu", "Programs")
+    sc_calls = []
+    q = Q()
+    res = _real_install_refiling(q, payload=payload, target_dir=tdir, programs_dir=progs,
+                                 shortcut_creator=_fake_shortcut(sc_calls))
+    check(res["ok"] is True and res["version"] == "0.1.10", "install_refiling：ok=True 且版本取最新的 0.1.10")
+    check(os.path.isfile(os.path.join(tdir, "Re-Filing_v0.1.0.exe")) and os.path.isfile(os.path.join(tdir, "Re-Filing_v0.1.10.exe")),
+          "install_refiling：payload 里的两个 exe 都复制到目标目录")
+    check(res["exe"] == os.path.join(tdir, "Re-Filing_v0.1.10.exe"), "install_refiling：exe = 最新版本（0.1.10）的完整路径")
+    check(any(ln.startswith("Re-Filing：已安装 v0.1.10（" + tdir + "）") for ln in res["lines"]),
+          "install_refiling：成功文案「Re-Filing：已安装 v0.1.10（目录）」")
+    check(bool(sc_calls) and sc_calls[0][1] == res["exe"] and os.path.basename(sc_calls[0][0]) == "AttachLink 归档（Re-Filing）.lnk"
+          and sc_calls[0][2] == tdir,
+          "install_refiling：快捷方式名 / 目标 / 工作目录正确")
+    check(all(ln in [str(x).rstrip("\n") for x in q.lines] for ln in res["lines"]), "install_refiling：lines 与推送进日志的行一致")
+    # 快捷方式失败 → 只多一条警告行，ok 仍为 True
+    q2 = Q()
+    res2 = _real_install_refiling(q2, payload=payload, target_dir=tdir, programs_dir=progs, shortcut_creator=lambda *a: False)
+    check(res2["ok"] is True and any("快捷方式未能创建" in ln for ln in res2["lines"]),
+          "install_refiling：快捷方式失败 → 警告行，不影响 ok")
+    # 安装包里没有 Re-Filing 工具 → ok=False + 固定前缀的失败行
+    res3 = _real_install_refiling(Q(), payload=os.path.join(d, "plain"), target_dir=tdir, programs_dir=progs,
+                                  shortcut_creator=_fake_shortcut([]))
+    check(res3["ok"] is False and res3["lines"] and res3["lines"][0].startswith("■ Re-Filing 未能安装：")
+          and res3["lines"][0].endswith("（不影响加载项本身）"),
+          "install_refiling：payload 无工具 → ok=False + 「■ Re-Filing 未能安装：…（不影响加载项本身）」")
+
+# (b) 复制失败：目标目录被同名文件挡住（makedirs 失败）→ ok=False + 固定前缀失败行，不抛异常
+with tempfile.TemporaryDirectory() as d:
+    payload = os.path.join(d, "payload")
+    _make_refiling_payload(payload)
+    blocker = os.path.join(d, "blocker")
+    open(blocker, "w").close()   # blocker 是文件 → 其下建 Re-Filing 目录必然失败
+    tdir = os.path.join(blocker, "Re-Filing")
+    res = _real_install_refiling(Q(), payload=payload, target_dir=tdir, programs_dir=os.path.join(d, "sm"),
+                                 shortcut_creator=_fake_shortcut([]))
+    check(res["ok"] is False and any(ln.startswith("■ Re-Filing 未能安装：") for ln in res["lines"]),
+          "install_refiling：目标目录不可用 → ok=False + 「■ Re-Filing 未能安装：」行（不抛异常）")
+
+# (c) install_all 接线：standard_install 成功后、deploy_elevated 之前运行；失败 / 出错都不改退出码
+def _fake_std_ok(outq, label=""):
+    return sa.ActionResult(sa.OK, 0, "加载项已启用", "…")
+def _fake_elev_ok(outq, label=""):
+    return sa.ActionResult(sa.OK, 0, "鼎信诺环境已部署", "…")
+def _fake_hc_ok(outq, heartbeat_wait_s=0):
+    return sa.ActionResult(sa.OK, 0, "健康检查：全部正常", "…")
+
+saved_rf_wiring = (sa.standard_install, sa.deploy_elevated, sa.install_refiling, sa.health_check, sa.uninstall_refiling)
+order = []
+def _rf_ok(outq):
+    order.append("refiling")
+    return {"ok": True, "version": "0.1.10", "exe": "X", "dir": "D", "lines": ["Re-Filing：已安装 v0.1.10（D）"]}
+try:
+    sa.standard_install = lambda outq, label="": order.append("std") or sa.ActionResult(sa.OK, 0, "加载项已启用", "…")
+    sa.deploy_elevated = lambda outq, label="": order.append("elev") or sa.ActionResult(sa.OK, 0, "鼎信诺环境已部署", "…")
+    sa.install_refiling = _rf_ok
+    sa.health_check = _fake_hc_ok
+    r, q = run(sa.install_all, [])
+    check(order == ["std", "refiling", "elev"], "install_all：Re-Filing 在 standard_install 之后、deploy_elevated 之前")
+    check(r.kind == sa.OK and r.code == 0 and "Re-Filing：已安装 v0.1.10（D）" in r.body,
+          "install_all：Re-Filing 成功行并入正文，结论与退出码不变")
+    # Re-Filing 失败 → 仍 OK / 0，失败说明并入正文
+    order.clear()
+    sa.install_refiling = lambda outq: {"ok": False, "version": "", "exe": "", "dir": "", "lines": ["■ Re-Filing 未能安装：测试失败（不影响加载项本身）"]}
+    r, _ = run(sa.install_all, [])
+    check(r.kind == sa.OK and r.code == 0 and "■ Re-Filing 未能安装：测试失败（不影响加载项本身）" in r.body,
+          "install_all：Re-Filing 失败 → 失败行并入正文，退出码仍 0")
+    # Re-Filing 自身抛异常 → 只记一行日志，流程继续走到 deploy_elevated，退出码不变
+    order.clear()
+    def rf_boom(outq): raise RuntimeError("rf boom")
+    sa.install_refiling = rf_boom
+    r, q = run(sa.install_all, [])
+    check(order == ["std", "elev"] and r.kind == sa.OK and r.code == 0
+          and any("[Re-Filing] 自身出错" in str(x) for x in q.lines),
+          "install_all：Re-Filing 自身出错 → 继续部署鼎信诺，退出码不变")
+    # 第一步失败 → 直接返回，不装 Re-Filing
+    order.clear()
+    sa.standard_install = lambda outq, label="": order.append("std") or sa.ActionResult(sa.FAIL, 2, "加载项安装失败", "…")
+    r, _ = run(sa.install_all, [])
+    check(r.kind == sa.FAIL and order == ["std"], "install_all：第一步失败 → 不运行 Re-Filing 安装")
+finally:
+    (sa.standard_install, sa.deploy_elevated, sa.install_refiling, sa.health_check, sa.uninstall_refiling) = saved_rf_wiring
+
+# (d) 卸载：删目录与快捷方式；目录不在预期父目录之下时拒绝并给警告行
+with tempfile.TemporaryDirectory() as d:
+    lafa = os.path.join(d, "AppData", "Local")
+    tdir = os.path.join(lafa, "Programs", "AttachLink", "Re-Filing")
+    os.makedirs(tdir)
+    open(os.path.join(tdir, "Re-Filing_v0.1.10.exe"), "w").close()
+    progs = os.path.join(d, "StartMenu", "Programs")
+    lnk = os.path.join(progs, sa.REFILING_SHORTCUT_NAME)
+    os.makedirs(progs)
+    open(lnk, "w").close()
+    saved_rf_paths = (sa._local_appdata, sa.refiling_target_dir, sa.refiling_programs_dir)
+    sa._local_appdata = lambda: lafa
+    sa.refiling_target_dir = lambda: tdir
+    sa.refiling_programs_dir = lambda: progs
+    try:
+        q = Q()
+        lines = _real_uninstall_refiling(q)
+        check(not os.path.exists(tdir) and not os.path.exists(lnk), "uninstall_refiling：目录与快捷方式都已删除")
+        check("Re-Filing：已移除（目录）" in lines and all(ln in [str(x).rstrip("\n") for x in q.lines] for ln in lines),
+              "uninstall_refiling：成功文案「Re-Filing：已移除（目录）」并推送进日志")
+        # 目录不在预期位置（LOCALAPPDATA 被改坏 / 手动搬动过）→ 拒绝删除，只给警告行
+        bogus = os.path.join(d, "elsewhere", "Re-Filing")
+        os.makedirs(bogus)
+        open(os.path.join(bogus, "Re-Filing_v0.1.10.exe"), "w").close()
+        sa.refiling_target_dir = lambda: bogus
+        q2 = Q()
+        lines2 = _real_uninstall_refiling(q2)
+        check(os.path.exists(bogus) and any(ln.startswith("■ Re-Filing：") and "未删除" in ln for ln in lines2),
+              "uninstall_refiling：目录不在预期位置 → 警告行，不删除")
+    finally:
+        (sa._local_appdata, sa.refiling_target_dir, sa.refiling_programs_dir) = saved_rf_paths
+
+# (d-2) uninstall 接线：卸载成功后调用 uninstall_refiling，说明并入正文；自身出错不影响结论
+rf_un_calls = []
+def _rf_un_note(outq):
+    rf_un_calls.append(1)
+    return ["Re-Filing：已移除（目录）"]
+saved_rf_un = sa.uninstall_refiling
+try:
+    sa.uninstall_refiling = _rf_un_note
+    r, _ = run(sa.uninstall, [("S", 0)])
+    check(r.kind == sa.OK and r.code == 0 and "Re-Filing：已移除（目录）" in r.body and rf_un_calls,
+          "uninstall：卸载成功后移除 Re-Filing，说明并入正文，结论不变")
+    def rf_un_boom(outq): raise RuntimeError("rf un boom")
+    sa.uninstall_refiling = rf_un_boom
+    r, q = run(sa.uninstall, [("S", 0)])
+    check(r.kind == sa.OK and r.code == 0 and any("[Re-Filing] 清理时出错" in str(x) for x in q.lines),
+          "uninstall：Re-Filing 清理自身出错 → 只记一行，卸载结论不受影响")
+finally:
+    sa.uninstall_refiling = saved_rf_un
+
+# (e) selfcheck：payload refiling\ 下至少要有一个 Re-Filing*.exe，缺了算安装包不完整
+with tempfile.TemporaryDirectory() as d:
+    p = os.path.join(d, "payload")
+    os.makedirs(p)
+    with open(os.path.join(p, "VERSION.txt"), "w", encoding="utf-8") as fh:
+        fh.write("9.9.9")
+    for n in ["dist\\AttachLink.xlam", "dist\\AttachLink.WatchdogLauncher.exe", "dist\\AttachLink.Watchdog.exe",
+              "scripts\\setup.ps1", "scripts\\watchdog.ps1", "scripts\\healthcheck.ps1",
+              "build\\install.ps1", "build\\install-elevated.ps1", "run-elevated.ps1", "elevated-capture.ps1"]:
+        path = os.path.join(p, n)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").close()
+    real_payload_dir = sa.payload_dir
+    sa.payload_dir = lambda: p
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as buf_e:
+            check(sa.selfcheck() == 3, "selfcheck：其余载荷齐全但缺 Re-Filing 工具 → 3")
+        check("refiling\\Re-Filing*.exe" in buf_e.getvalue(), "selfcheck：缺失清单报出 refiling\\Re-Filing*.exe")
+        _make_refiling_payload(p, names=("Re-Filing_v0.1.0.exe",))
+        with contextlib.redirect_stdout(io.StringIO()) as buf_f:
+            check(sa.selfcheck() == 0, "selfcheck：refiling\\ 下有一个 Re-Filing*.exe → 0")
+        check("Re-Filing_v0.1.0.exe" in buf_f.getvalue(), "selfcheck：OK 行列出实际的 Re-Filing 文件名")
+    finally:
+        sa.payload_dir = real_payload_dir
 
 print("RESULT:", "PASS" if ok else "FAIL")

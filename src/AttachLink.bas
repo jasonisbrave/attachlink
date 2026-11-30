@@ -19,14 +19,16 @@ Attribute VB_Name = "AttachLink"
 '   4. 清除链接：清除选区内的附件链接并恢复单元格字体格式
 '   5. 保存保护：保存时自动把被 Excel 改写为绝对路径的附件链接
 '      归一化回相对路径
-'   6. 归档迁移（批量）：鼎信诺归档是把底稿另存到新目录、附件夹不在其
-'      处理范围。在归档目录打开任一底稿后运行：把账套附件文件夹整体
-'      【移动】到归档目录同级（不留副本；目标同名以账套原件覆盖），
-'      并把归档目录全部底稿的附件链接改写为相对地址（处理绝对路径
-'      与 ../ 指回两种形态），使归档件自包含
+'   6. 归档（Re-Filing，v1.8.0）：归档附件由合作者的 Re-Filing 承担，安装器把它一并
+'      安装到 %LOCALAPPDATA%\Programs\AttachLink\Re-Filing\；右键「归档（Re-Filing）」
+'      把它拉起来并指向当前底稿所在目录。原「归档迁移（批量）」不再进菜单，Core 保留
+'      供自动化（见第 6 节）
 '   7. 右键菜单（单元格右键）：插入附件链接（可多选）/ 插入文件夹引用 /
-'      插入底稿引用 / 归档迁移（批量）+ 「附件管理」子菜单（附件清单 / 体检、
+'      插入底稿引用 / 归档（Re-Filing）+ 「附件管理」子菜单（附件清单 / 体检、
 '      附件断链修复、附件版本更新、重命名链接显示名、附件删除）
+'   8. 源文件台账（v1.8.0）：每建立一个链接，把「单元格 → 原始源文件」
+'      并进附件夹内 _history\RFsource_ledger.json（读 → 合并 → 写，与 Re-Filing 共用一份），
+'      供 Re-Filing 归档时做溯源 / 变更检测 / 同步；见模块内「源文件台账」一节
 ' 设计约定：
 '   - 与鼎信诺 COM 加载项共存（走「Excel 加载项」通道，不注册 COM）
 '   - 底稿文件保持无宏（宏全部在本加载项内，不污染底稿）
@@ -59,6 +61,12 @@ Public Const HOTKEY_INDEX As String = "^+k"     ' Ctrl+Shift+K
 Public Const INDEX_SHEET_NAME As String = "附件清单"
 
 ' 版本号（单一事实源：安装器/看门狗日志/支持排障都以此为准；语义化递增）
+' 1.8.0：预研基础·Re-Filing 整合（不发版）——分工（维护者 2026-11-30 定）：AttachLink 负责插入附件与附件管理，
+'       归档附件由 Re-Filing 承担。第一步「源文件台账」：每建立一个链接（插入附件链接 / 插入文件夹引用 / 插入底稿引用）
+'       把「单元格 → 原始源文件」并进 <附件夹>\_history\RFsource_ledger.json（docs[].cells[].at = 底稿!工作表!单元格 →
+'       items[] 的 key / path / hash / size / mtime / arch；读 → 合并 → 写，其他内容原样保留；文件样式与 Re-Filing 的
+'       json.dump(indent=2) 逐字节一致，台账写不进去只提示、不影响已插入的链接）。同时修了归档迁移不改写文件夹引用链接。
+'       台账规格见 shake-hand\Re-Filing_源文件记录日志_对接规格(1).md；后续切片待定
 ' 1.7.0：预研基础第 5 步（不发版）——常驻看门狗换成预编译的 .NET 程序 AttachLink.Watchdog.exe（判定规则、装载流程、
 '       日志措辞与 PowerShell 版逐项等价；计划任务的直接动作仍是启动器，由它拉起 .NET 看门狗；部署时可带
 '       -LegacyPowerShell 退回 PowerShell 版）。本版 VBA 功能无变化，仅版本号
@@ -108,12 +116,43 @@ Public Const INDEX_SHEET_NAME As String = "附件清单"
 ' 1.2.1：风险处置（Issue #1）——看门狗父进程白名单（配置化默认开放）+ 装载版本日志
 ' 1.2.0：文件夹引用（复制入附件夹+夹内基线）/ 重命名链接显示名 / 插入对话框记忆上次源目录 / 右键菜单二级化
 ' ■ 发布流程约定：版本发布（GitHub Release + git push）必须先经用户确认
-Public Const ATTACHLINK_VERSION As String = "1.7.0"
+Public Const ATTACHLINK_VERSION As String = "1.8.0"
 '=====================================================================
 
 Private Const MENU_TAG As String = "AttachLinkCtx"
 ' 内容基线文件名（位于附件文件夹内，随附件夹整体迁移/同步；UTF-8，格式：相对子路径|SHA-256）
 Private Const BASELINE_FILE As String = "_attachlink_baseline.csv"
+' Re-Filing 对接：源文件台账——位置、结构、合并规则以 shake-hand\Re-Filing_源文件记录日志_对接规格(1).md 为准
+Private Const LEDGER_DIR As String = "_history"
+Private Const LEDGER_FILE As String = "RFsource_ledger.json"
+' 台账最近一次写入失败的原因（LedgerLoad / LedgerSave 写入，调用方带进提示；"" = 最近一次成功）
+Private lastLedgerError As String
+' 通用 JSON 解析 / 输出的会话状态（单线程使用；每次 JsonParse 复位，JsonDump 复位 jOut）
+Private jText As String
+Private jPos As Long
+Private jLen As Long
+Private jErr As String
+Private jDepth As Long
+Private jOut As Collection
+' 文件签名（大小、修改时间）一次取齐：kernel32 GetFileAttributesExW，返回 UTC FILETIME（与 Python
+' os.stat 的 st_mtime 同源），不经本地时区换算。结构里只有 DWORD，32 / 64 位布局相同；声明按
+' #If Win64 双分支（与上面 CAPI 块同样的写法：Excel 64 位走 PtrSafe + LongPtr，WPS 走 #Else）
+Private Type FILE_ATTRIBUTE_DATA
+    dwFileAttributes As Long
+    ftCreationTimeLow As Long
+    ftCreationTimeHigh As Long
+    ftLastAccessTimeLow As Long
+    ftLastAccessTimeHigh As Long
+    ftLastWriteTimeLow As Long
+    ftLastWriteTimeHigh As Long
+    nFileSizeHigh As Long
+    nFileSizeLow As Long
+End Type
+#If Win64 Then
+Private Declare PtrSafe Function GetFileAttributesExW Lib "kernel32.dll" (ByVal lpFileName As LongPtr, ByVal fInfoLevelId As Long, ByRef lpFileInformation As FILE_ATTRIBUTE_DATA) As Long
+#Else
+Private Declare Function GetFileAttributesExW Lib "kernel32.dll" (ByVal lpFileName As Long, ByVal fInfoLevelId As Long, ByRef lpFileInformation As FILE_ATTRIBUTE_DATA) As Long
+#End If
 
 ' ■ VBA 位置规则：模块级 Declare 必须放在【第一条过程之前】（本声明区）。
 ' 曾放在模块中段导致全量编译失败——SaveAs(xlam) 触发全项目编译时报
@@ -304,13 +343,14 @@ Private Sub RegisterMenu(ByVal adding As Boolean)
         btn.OnAction = "AttachLink_InsertCrossRef"
         btn.Tag = MENU_TAG
 
+        ' v1.8.0：归档交给 Re-Filing（安装器一并安装）；原「归档迁移（批量）」不再进菜单，Core 保留供自动化
         Set btn = cb.Controls.Add(1, , , 4, True)
-        btn.Caption = "归档迁移（批量）"
-        btn.OnAction = "AttachLink_ArchiveMigrate"
+        btn.Caption = "归档（Re-Filing）"
+        btn.OnAction = "AttachLink_ArchiveWithReFiling"
         btn.Tag = MENU_TAG
 
         ' 二级菜单：附件管理（清单/体检 / 断链修复 / 版本更新 / 重命名 / 删除——
-        ' v1.6.0 R6 重排：归档迁移提级一级，重命名链接显示名移入子菜单）
+        ' v1.6.0 R6 重排：重命名链接显示名移入子菜单）
         Dim pop As Object, subBtn As Object
         Set pop = cb.Controls.Add(10, , , 5, True)
         pop.Caption = "附件管理"
@@ -492,6 +532,9 @@ Private Function InsertCoreInner(ByVal srcPaths As String, ByVal targetRange As 
         reentryNote = vbCrLf & "[重入探测] " & testReentrySeen
     End If
     Dim baseDirty As Boolean
+    ' Re-Filing 对接（v1.8.0）：本批建立的链接 → 原始源路径，循环后整批写一次源文件记录
+    Dim pendingSrc As Collection
+    Set pendingSrc = New Collection
 
     Dim cellList As Collection
     Set cellList = FlattenSelection(targetRange)
@@ -571,6 +614,9 @@ Private Function InsertCoreInner(ByVal srcPaths As String, ByVal targetRange As 
                             On Error GoTo Fail
                             idx = idx + 1
                             inserted = inserted + 1
+                            ' Re-Filing 对接：记下「单元格 → 原始源文件 / 附件副本名 / 显示文字」，循环后整批登记台账
+                            pendingSrc.Add Array(targetCell, items(i), fso.GetFileName(destPath), _
+                                                 DisplayName(fso.GetFileName(destPath), fso))
                             If cat = CAT_REUSED Then reusedCnt = reusedCnt + 1
                             If cat = CAT_RENAMED Then
                                 renamedCnt = renamedCnt + 1
@@ -597,6 +643,25 @@ Private Function InsertCoreInner(ByVal srcPaths As String, ByVal targetRange As 
         End If
     End If
 
+    ' Re-Filing 对接（v1.8.0）：源文件台账——每建立一个链接登记一条，整批只读 → 合并 → 写一次；
+    ' 写不进去只提示，不影响已插入的链接（归档程序核对源文件时会缺这部分记录）
+    Dim srcNote As String, srcFail As String, srcOk As Boolean
+    srcNote = ""
+    If pendingSrc.Count > 0 Then
+        srcOk = False
+        On Error Resume Next
+        srcFail = ""
+        srcOk = LedgerWriteBatch(wb, fso, attachDir, pendingSrc, srcFail)
+        If Err.Number <> 0 Then
+            srcFail = Err.Description
+            Err.Clear
+        End If
+        On Error GoTo Fail
+        If Not srcOk Then
+            srcNote = vbCrLf & "■ 源文件台账未完整写入（" & srcFail & "）。归档程序 Re-Filing 核对源文件时会缺这部分记录。"
+        End If
+    End If
+
     Dim msg As String
     msg = "已插入 " & inserted & " 个附件链接，文件已归档到同级「" & ATTACH_FOLDER_NAME & "」文件夹。"
     If reusedCnt > 0 Then
@@ -611,7 +676,7 @@ Private Function InsertCoreInner(ByVal srcPaths As String, ByVal targetRange As 
     End If
     If skipped > 0 Then msg = msg & vbCrLf & "跳过 " & skipped & " 个文件（已取消或可用单元格不足）。"
     If failed > 0 Then msg = msg & vbCrLf & "失败 " & failed & " 个文件：" & vbCrLf & failList
-    msg = msg & persistNote & reentryNote
+    msg = msg & persistNote & srcNote & reentryNote
     InsertCoreInner = msg
     Exit Function
 Fail:
@@ -1836,6 +1901,15 @@ Public Sub AttachLink_InsertFolder()
     End If
     If Len(linkAddr) = 0 Then linkAddr = ATTACH_FOLDER_NAME & "\" & fName
     InsertLink cellList(1), linkAddr, fso.GetFileName(linkAddr)
+
+    ' Re-Filing 对接（v1.8.0）：文件夹链接也登记一条台账（kind 记 dir、hash 记空）；
+    ' 写不进去单独提示，链接不受影响
+    Dim recErr As String
+    recErr = AttachLink_LedgerRegister(cellList(1), srcDir, fso.GetFileName(linkAddr))
+    If Len(recErr) > 0 Then
+        MsgBox "文件夹链接已插入，但源文件台账未写入：" & vbCrLf & recErr & vbCrLf & _
+               "归档程序 Re-Filing 核对源文件夹时会缺这条记录。", vbExclamation, "AttachLink"
+    End If
     Exit Sub
 Fail:
     Application.ScreenUpdating = True
@@ -2218,7 +2292,7 @@ Public Sub AttachLink_DeleteAttachment()
                     ' 同时拒绝附件夹根本身（IsSubPathOf 含等值，需另行排除）。
                     If Not IsSubPathOf(fullPath, attachDir) Or StrComp(fullPath, attachDir, vbTextCompare) = 0 Then
                         MsgBox "选区包含指向当前附件文件夹之外的链接，已停止操作：" & vbCrLf & fullPath & vbCrLf & vbCrLf & _
-                               "请先执行归档迁移或断链修复；仅想移除链接时请用「清除选区链接」。", _
+                               "请先用右键「归档（Re-Filing）」完成归档，或用「附件断链修复」；仅想移除链接时请用「清除选区链接」。", _
                                vbExclamation, "AttachLink"
                         Exit Sub
                     End If
@@ -2907,6 +2981,24 @@ Private Function InsertCrossRefCoreInner(ByVal targetPath As String, ByVal targe
     subAddr = "'" & Replace(targetSheet, "'", "''") & "'!A1"
     targetCell.Hyperlinks.Add Anchor:=targetCell, Address:=relAddr, SubAddress:=subAddr, TextToDisplay:=dispName
 
+    ' Re-Filing 对接（v1.8.0）：源文件台账登记一条（记原始目标底稿）；写不进去只提示，链接不受影响
+    Dim srcNote As String, srcFail As String, srcOk As Boolean, oneRec As Collection
+    srcNote = ""
+    Set oneRec = New Collection
+    oneRec.Add Array(targetCell, targetPath, fso.GetFileName(destFinal), dispName)
+    srcOk = False
+    On Error Resume Next
+    srcFail = ""
+    srcOk = LedgerWriteBatch(wb, fso, attachDir, oneRec, srcFail)
+    If Err.Number <> 0 Then
+        srcFail = Err.Description
+        Err.Clear
+    End If
+    On Error GoTo Fail
+    If Not srcOk Then
+        srcNote = vbCrLf & "■ 源文件台账未写入（" & srcFail & "）。归档程序 Re-Filing 核对源文件时会缺这条记录。"
+    End If
+
     Dim persistNote As String
     If baseDirty Then
         If Not SaveBaseline(fso, attachDir, base) Then
@@ -2927,14 +3019,121 @@ Private Function InsertCrossRefCoreInner(ByVal targetPath As String, ByVal targe
         ' O-05：副本与基线不一致未复用（体检会标红），det 为完整说明句
         msg = msg & vbCrLf & "  注意：" & det & "。"
     End If
-    msg = msg & vbCrLf & "点击链接即打开副本并跳转到该工作表。" & persistNote
+    msg = msg & vbCrLf & "点击链接即打开副本并跳转到该工作表。" & persistNote & srcNote
     InsertCrossRefCoreInner = msg
     Exit Function
 Fail:
     InsertCrossRefCoreInner = "失败：插入底稿引用未完成 - " & Err.Description
 End Function
 
+'============================ 5b. 归档（Re-Filing，v1.8.0）======================
+' 分工（维护者 2026-11-30 定）：AttachLink 负责插入附件与附件管理，归档附件由合作者的 Re-Filing 承担。
+' 安装器把它一并装到 %LOCALAPPDATA%\Programs\AttachLink\Re-Filing\（用户级：它的自更新要往自己的目录
+' 写新 exe，所以不进提权的 Program Files）。这里只做一件事：从右键把它拉起来、指向当前底稿所在目录。
+' Re-Filing v0.1.0 的 main() 还不读命令行参数（已请合作者补上）：现在把目录作为第一个参数传过去，
+' 并在提示里给出目录，用户在它的「选择文件夹」里选同一个目录即可；对方加上参数后这里无需再改。
+' 它的自更新不清理旧文件，目录里可能并存多个版本：按文件名里的版本号取最高的一个。
+
+' Re-Filing 的安装目录
+Private Function ReFilingDir() As String
+    ReFilingDir = Environ$("LOCALAPPDATA") & "\Programs\AttachLink\Re-Filing"
+End Function
+
+' 版本比较键：把文件名里的各组数字逐组补零到 4 位后用点连接（Re-Filing_v0.1.10.exe → 0000.0001.0010），
+' 按字符串比较即为版本先后；没有数字的排最前（带版本号的优先）
+Private Function VersionKey(ByVal fName As String) As String
+    Dim i As Long, ch As String, digits As String, out As String
+    For i = 1 To Len(fName) + 1
+        If i <= Len(fName) Then ch = Mid$(fName, i, 1) Else ch = ""
+        If ch >= "0" And ch <= "9" Then
+            digits = digits & ch
+        ElseIf Len(digits) > 0 Then
+            If Len(digits) < 4 Then digits = String$(4 - Len(digits), "0") & digits
+            out = out & "." & digits
+            digits = ""
+        End If
+    Next i
+    If Len(out) = 0 Then
+        VersionKey = "-"                             ' "-" 小于任何数字键：不带版本号的文件，只在目录里没有带版本号的时才会被选中
+    Else
+        VersionKey = Mid$(out, 2)
+    End If
+End Function
+
+' 已安装的 Re-Filing 可执行文件（目录里版本最高的 Re-Filing*.exe）；没装返回 ""。
+' inDir 仅供测试指定目录，默认用安装目录。只读目录、不启动任何程序
+Public Function AttachLink_ReFilingExe(Optional ByVal inDir As String = "") As String
+    On Error GoTo Fail
+    Dim fso As Object, d As Object, f As Object, bestKey As String, k As String
+    If Len(inDir) = 0 Then inDir = ReFilingDir()
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If Not fso.FolderExists(inDir) Then Exit Function
+    Set d = fso.GetFolder(inDir)
+    bestKey = ""
+    For Each f In d.Files
+        If InStr(1, f.Name, "Re-Filing", vbTextCompare) = 1 Then
+            If StrComp(fso.GetExtensionName(f.Name), "exe", vbTextCompare) = 0 Then
+                k = VersionKey(f.Name)
+                If StrComp(k, bestKey, vbTextCompare) > 0 Then
+                    bestKey = k
+                    AttachLink_ReFilingExe = f.Path
+                End If
+            End If
+        End If
+    Next f
+    Exit Function
+Fail:
+    AttachLink_ReFilingExe = ""
+End Function
+
+' 交给 Re-Filing 的命令行（"…\Re-Filing_vX.exe" "目录"）：只拼字符串、不启动，供界面与测试共用。
+' 没装 Re-Filing 返回 ""
+Public Function AttachLink_ReFilingLaunchCmd(ByVal folder As String, Optional ByVal inDir As String = "") As String
+    Dim exe As String
+    exe = AttachLink_ReFilingExe(inDir)
+    If Len(exe) = 0 Then
+        AttachLink_ReFilingLaunchCmd = ""
+    Else
+        AttachLink_ReFilingLaunchCmd = """" & exe & """ """ & folder & """"
+    End If
+End Function
+
+' 右键「归档（Re-Filing）」：把 Re-Filing 拉起来、指向当前底稿所在目录
+Public Sub AttachLink_ArchiveWithReFiling()
+    On Error GoTo Fail
+    Dim wb As Object, folder As String, exe As String, cmd As String
+    Set wb = ActiveWorkbook
+    If wb Is Nothing Then Exit Sub
+    If Len(wb.Path) = 0 Then
+        MsgBox "当前底稿尚未保存，无法确定要归档的目录。请先保存底稿（Ctrl+S）。", vbExclamation, "AttachLink 归档"
+        Exit Sub
+    End If
+    folder = wb.Path
+    exe = AttachLink_ReFilingExe()
+    If Len(exe) = 0 Then
+        MsgBox "没有找到 Re-Filing。它应安装在：" & vbCrLf & ReFilingDir() & vbCrLf & vbCrLf & _
+               "请重新运行 AttachLink 安装器的「一键安装」，它会一并安装 Re-Filing。", vbExclamation, "AttachLink 归档"
+        Exit Sub
+    End If
+    If IsWpsHost() Then
+        ' WPS 的宏安全拦截子进程创建：不能从宏启动外部程序，指路给开始菜单
+        MsgBox "请从开始菜单打开「AttachLink 归档（Re-Filing）」，然后在它的「选择文件夹」里选择：" & vbCrLf & folder, _
+               vbInformation, "AttachLink 归档"
+        Exit Sub
+    End If
+    cmd = AttachLink_ReFilingLaunchCmd(folder)
+    CreateObject("WScript.Shell").Run cmd, 1, False
+    MsgBox "已启动 Re-Filing（目录已作为参数传入）。" & vbCrLf & _
+           "当前版本的 Re-Filing 若没有自动定位，请在它的「选择文件夹」里选择：" & vbCrLf & folder, _
+           vbInformation, "AttachLink 归档"
+    Exit Sub
+Fail:
+    MsgBox "启动 Re-Filing 时出错：" & Err.Description & vbCrLf & _
+           "可从开始菜单手动打开「AttachLink 归档（Re-Filing）」。", vbExclamation, "AttachLink 归档"
+End Sub
+
 '============================ 6. 归档迁移（批量）======================
+' ■ v1.8.0 起不在右键菜单（归档交给 Re-Filing，见 5b 节）；Core 与界面包装保留，供自动化与测试。
 ' 场景：鼎信诺「归档」把处理后的底稿另存到新目录（如 桌面\客户名\财报底稿），
 ' 附件文件夹不在其处理范围。归档件中的链接仍指向账套原地址，且手工复制
 ' 附件夹后链接不会跟着变——归档件不自包含。
@@ -3210,7 +3409,7 @@ Public Sub AttachLink_UpdateVersion()
     fullPath = fso.GetAbsolutePathName(ResolveLinkPath(fso, wb.Path, target.Address))
     fName = fso.GetFileName(fullPath)
     If Not IsSubPathOf(fullPath, attachDir) Or StrComp(fullPath, attachDir, vbTextCompare) = 0 Then
-        MsgBox "该链接指向本底稿附件文件夹之外（可能是归档前的指回链接），请先完成归档迁移或断链修复。", vbExclamation, "AttachLink"
+        MsgBox "该链接指向本底稿附件文件夹之外（可能是归档前的指回链接），请先用右键「归档（Re-Filing）」完成归档，或用「附件断链修复」。", vbExclamation, "AttachLink"
         Exit Sub
     End If
     If Not fso.FileExists(fullPath) Then
@@ -3346,7 +3545,7 @@ Private Function UpdateVersionCoreInner(ByVal fullPath As String, ByVal newPath 
     fullPath = fso.GetAbsolutePathName(fullPath)
     ' O-03：入口统一规范化 + 附件夹边界判定
     If Not IsSubPathOf(fullPath, attachDir) Or StrComp(fullPath, attachDir, vbTextCompare) = 0 Then
-        UpdateVersionCoreInner = "失败：附件路径不在本底稿附件文件夹内（可能是归档前的指回链接），请先完成归档迁移或断链修复。"
+        UpdateVersionCoreInner = "失败：附件路径不在本底稿附件文件夹内（可能是归档前的指回链接），请先用右键「归档（Re-Filing）」完成归档，或用「附件断链修复」。"
         Exit Function
     End If
     If Not fso.FileExists(fullPath) Then
@@ -4229,6 +4428,1230 @@ Private Function ReplaceFileSafely(ByVal fso As Object, ByVal tmp As String, ByV
     ReplaceFileSafely = True
 End Function
 
+'==================== 源文件台账（Re-Filing 对接，v1.8.0）====================
+' 归档程序 Re-Filing（贡献者另行开发）在归档时把链接指向的源文件复制进附件夹、改写链接，并靠一份
+' 「源文件台账」记住每个附件副本来自哪里、外部源文件后来变没变（它的变更检测 / 同步 / 找回原路径都读这份）。
+' 对接规格（shake-hand\Re-Filing_源文件记录日志_对接规格(1).md）约定：AttachLink 每建立一个链接，就把
+' 「这个单元格 → 原始源文件」并进 <附件夹>\_history\RFsource_ledger.json——
+'   { "schema": 2, "created": "", "updated": "", "root": "", "docs": [...], "items": [...] }
+'   docs[]：{ "file": 底稿文件名, "sheets": {}, "cells": [ { "at": "底稿名!工作表!单元格", "kind": "rel",
+'            "source": "items[].key", "display": "链接显示文字", "arch": "附件副本文件名" } ] }
+'   items[]：{ "key": 源文件首次登记的 SHA-256（文件夹为 dir:<小写绝对路径>）, "recorded": 首次登记时间,
+'            "refs": ["at", ...], "path": 外部源文件的可移植路径, "hash": 当前内容 SHA-256, "size": 字节数,
+'            "mtime": 修改时间（浮点秒）, "synced": 最近登记时间, "arch": "附件副本文件名",
+'            "kind": "file" 或 "dir", "status": "active" }
+' 它是「当前状态表」而不是流水：读 → 合并 → 写（规格第 7 节）——按 file / at / key 就地更新，保留
+'   recorded 与 key（内容更新只改 hash），其他底稿、单元格、条目、字段一律原样保留。
+' 文件样式与 Re-Filing 的 json.dump(ensure_ascii=False, indent=2) 逐字节一致：UTF-8 无 BOM、CRLF、
+'   字段顺序保持、中文不转义、末尾一个换行；先写 .tmp 再安全替换。台账读不了或解析失败时失败关闭
+'   （不写、只提示）——Re-Filing 读到坏文件会静默从空台账重来（rf_ledger_load），不能让半截文件出在我们这边。
+' 这是维护者 2026-11-27 定的「中介机制必须独立在编辑中的账套文件之外」的落点：指纹不写进链接，改存
+'   这份账套之外的记录；归档后 Re-Filing 按副本名（arch）与源哈希（key）与底稿对上。
+' 只登记「归集」（建立链接）。附件版本更新 / 附件删除不改动台账（会留下过期条目，由 Re-Filing 的
+'   forget / check 口径兜住）；归档迁移时台账随附件夹一起走、单元格位置不变，无需改动。
+
+' 台账路径：<附件夹>\_history\RFsource_ledger.json
+Private Function LedgerPath(ByVal attachDir As String) As String
+    LedgerPath = attachDir & "\" & LEDGER_DIR & "\" & LEDGER_FILE
+End Function
+
+' 新台账骨架（键的先后与 Re-Filing rf_ledger_load 的骨架相同）
+Private Function LedgerNewRoot(ByVal rootDir As String) As Object
+    Dim d As Object, c As Collection
+    Set d = CreateObject("Scripting.Dictionary")
+    d("schema") = Array("2")
+    d("created") = ""
+    d("updated") = ""
+    d("root") = rootDir
+    Set c = New Collection
+    Set d("docs") = c
+    Set c = New Collection
+    Set d("items") = c
+    Set LedgerNewRoot = d
+End Function
+
+' 一本底稿的节点：{ "file", "sheets": {}, "cells": [] }（sheets 是部件名→表名映射，AttachLink 拿不到部件名，
+' 建空对象、不改动已有键——规格 7.3「只补充/更新键，不删已有键」）
+Private Function LedgerNewDoc(ByVal fname As String) As Object
+    Dim d As Object, o As Object, c As Collection
+    Set d = CreateObject("Scripting.Dictionary")
+    d("file") = fname
+    Set o = CreateObject("Scripting.Dictionary")
+    Set d("sheets") = o
+    Set c = New Collection
+    Set d("cells") = c
+    Set LedgerNewDoc = d
+End Function
+
+Private Function LedgerNewCell(ByVal at As String, ByVal disp As String, ByVal archName As String) As Object
+    Dim d As Object
+    Set d = CreateObject("Scripting.Dictionary")
+    d("at") = at
+    d("kind") = "rel"
+    d("source") = ""
+    d("display") = disp
+    d("arch") = archName
+    Set LedgerNewCell = d
+End Function
+
+Private Function LedgerNewItem(ByVal key As String, ByVal nowS As String) As Object
+    Dim d As Object, c As Collection
+    Set d = CreateObject("Scripting.Dictionary")
+    d("key") = key
+    d("recorded") = nowS
+    Set c = New Collection
+    Set d("refs") = c
+    Set LedgerNewItem = d
+End Function
+
+' 节点值的字符串形式：Null / Empty / 对象 / 数组 → ""；数字 → 原文；其余 → CStr（不因 Null 抛错）
+Private Function JsonStr(ByVal v As Variant) As String
+    Select Case VarType(v)
+        Case vbString
+            JsonStr = v
+        Case vbBoolean
+            If v Then
+                JsonStr = "true"
+            Else
+                JsonStr = "false"
+            End If
+        Case vbEmpty, vbNull, vbObject
+            JsonStr = ""
+        Case Else
+            If IsArray(v) Then
+                JsonStr = CStr(v(0))
+            Else
+                JsonStr = CStr(v)
+            End If
+    End Select
+End Function
+
+' 取对象 d 里键 k 上的数组（Collection）；缺失或不是数组时新建一个空数组放回去
+Private Function ObjColl(ByVal d As Object, ByVal k As String) As Collection
+    Dim v As Variant, c As Collection
+    DictGet d, k, v
+    If VarType(v) = vbObject Then
+        If TypeName(v) = "Collection" Then
+            Set ObjColl = v
+            Exit Function
+        End If
+    End If
+    Set c = New Collection
+    Set d(k) = c
+    Set ObjColl = c
+End Function
+
+' ■ VBA 取值规则：Let 赋值（v = dict(key)、v = coll(i)）会触发对象的默认成员——Dictionary 的 Item 必须带参数，
+'   直接报 450。凡是可能装着对象的值，一律经下面两个助手取出：对象用 Set 复制引用，其他直接赋值。
+Private Sub DictGet(ByVal d As Variant, ByVal k As String, ByRef out As Variant)
+    out = Empty
+    On Error Resume Next
+    If VarType(d) <> vbObject Then Exit Sub
+    If Not d.Exists(k) Then Exit Sub
+    If IsObject(d(k)) Then
+        Set out = d(k)
+    Else
+        out = d(k)
+    End If
+    Err.Clear
+End Sub
+
+Private Sub CollGet(ByVal c As Collection, ByVal i As Long, ByRef out As Variant)
+    If IsObject(c(i)) Then
+        Set out = c(i)
+    Else
+        out = c(i)
+    End If
+End Sub
+
+' 读节点上的字符串字段值（缺失、节点不是对象、值是对象 / 数组时返回空串）
+Private Function JsonGet(ByVal node As Variant, ByVal k As String) As Variant
+    Dim out As Variant
+    DictGet node, k, out
+    If IsObject(out) Then
+        JsonGet = ""
+    Else
+        JsonGet = out
+    End If
+End Function
+
+' 读台账：文件不存在 → 新骨架；读不了 / 顶层不是对象 / 解析失败 / items 不是数组 → 返回 Nothing，
+' 原因写入 lastLedgerError（失败关闭：调用方不得再写）
+Private Function LedgerLoad(ByVal fso As Object, ByVal p As String, ByVal rootDir As String) As Object
+    lastLedgerError = ""
+    On Error GoTo Fail
+    Dim text As String, root As Variant, errText As String
+    If Not fso.FileExists(p) Then
+        Set LedgerLoad = LedgerNewRoot(rootDir)
+        Exit Function
+    End If
+    text = ReadTextFileUtf8(fso, p)
+    If Not JsonParse(text, root, errText) Then
+        lastLedgerError = "台账无法解析（" & errText & "），未改动"
+        Exit Function
+    End If
+    If VarType(root) <> vbObject Then
+        lastLedgerError = "台账顶层不是 JSON 对象，未改动"
+        Exit Function
+    End If
+    If TypeName(root) = "Collection" Then
+        lastLedgerError = "台账顶层不是 JSON 对象（是数组），未改动"
+        Exit Function
+    End If
+    If Not LedgerShape(root) Then Exit Function
+    Set LedgerLoad = root
+    Exit Function
+Fail:
+    lastLedgerError = "台账读取失败（" & Err.Description & "），未改动"
+End Function
+
+' 形状检查与补全（同 Re-Filing：items 必须是数组，docs / schema 缺了补默认值）
+Private Function LedgerShape(ByVal root As Object) As Boolean
+    On Error GoTo Fail
+    LedgerShape = False
+    Dim v As Variant, c As Collection
+    DictGet root, "items", v
+    If IsNull(v) Or IsEmpty(v) Then
+        Set c = New Collection
+        Set root("items") = c
+    ElseIf VarType(v) <> vbObject Then
+        lastLedgerError = "台账 items 不是数组，未改动"
+        Exit Function
+    ElseIf TypeName(v) <> "Collection" Then
+        lastLedgerError = "台账 items 不是数组，未改动"
+        Exit Function
+    End If
+    DictGet root, "docs", v
+    If IsNull(v) Or IsEmpty(v) Then
+        Set c = New Collection
+        Set root("docs") = c
+    End If
+    If IsEmpty(JsonGet(root, "schema")) Then root("schema") = Array("2")
+    LedgerShape = True
+    Exit Function
+Fail:
+    lastLedgerError = "台账结构异常（" & Err.Description & "），未改动"
+End Function
+
+' 写台账：items 的 path 统一转可移植路径、刷新 updated（created 只写一次）、root 记项目根目录，
+' 再按 indent=2 / CRLF / 末尾换行写临时文件并安全替换。失败返回 False，原因在 lastLedgerError
+Private Function LedgerSave(ByVal fso As Object, ByVal p As String, ByVal root As Object, ByVal rootDir As String) As Boolean
+    lastLedgerError = ""
+    On Error GoTo Fail
+    Dim items As Collection, i As Long, v As Variant, it As Object, raw As String
+    Dim tmp As String, text As String
+    If Not EnsureFolderDeep(fso, LedgerDirOf(p)) Then
+        lastLedgerError = "无法创建目录 " & LedgerDirOf(p)
+        GoTo Fail
+    End If
+    Set items = ObjColl(root, "items")
+    For i = 1 To items.Count
+        CollGet items, i, v
+        If VarType(v) = vbObject Then
+            Set it = v
+            raw = JsonStr(JsonGet(it, "path"))
+            If Len(raw) > 0 Then
+                If InStr(raw, "%") = 0 Then it("path") = PortablePath(raw)
+            End If
+        End If
+    Next i
+    root("updated") = IsoLocalNow()
+    If Len(JsonStr(JsonGet(root, "created"))) = 0 Then root("created") = root("updated")
+    root("root") = rootDir
+    If Not root.Exists("schema") Then root("schema") = Array("2")
+    text = Replace(JsonDump(root), vbLf, vbCrLf) & vbCrLf
+    tmp = p & ".tmp"
+    If Not WriteTextFileUtf8NoBom(tmp, text) Then
+        lastLedgerError = "临时文件写入失败：" & tmp
+        GoTo Fail
+    End If
+    If Not ReplaceFileSafely(fso, tmp, p) Then
+        lastLedgerError = lastBaselineError
+        GoTo Fail
+    End If
+    LedgerSave = True
+    Exit Function
+Fail:
+    If Len(lastLedgerError) = 0 Then lastLedgerError = "错误 " & Err.Number & "：" & Err.Description
+    On Error Resume Next
+    If Len(tmp) > 0 Then fso.DeleteFile tmp, True
+    LedgerSave = False
+End Function
+
+' 台账文件所在目录（<附件夹>\_history）
+Private Function LedgerDirOf(ByVal ledgerFile As String) As String
+    Dim fso As Object
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    LedgerDirOf = fso.GetParentFolderName(ledgerFile)
+End Function
+
+Private Function LedgerFindDoc(ByVal docs As Collection, ByVal fname As String) As Object
+    Dim i As Long, v As Variant
+    For i = 1 To docs.Count
+        CollGet docs, i, v
+        If VarType(v) = vbObject Then
+            If StrComp(JsonStr(JsonGet(v, "file")), fname, vbBinaryCompare) = 0 Then
+                Set LedgerFindDoc = v
+                Exit Function
+            End If
+        End If
+    Next i
+End Function
+
+Private Function LedgerFindCell(ByVal doc As Object, ByVal at As String) As Object
+    Dim cells As Collection, i As Long, v As Variant
+    If Not doc.Exists("cells") Then Exit Function
+    If TypeName(doc("cells")) <> "Collection" Then Exit Function
+    Set cells = doc("cells")
+    For i = 1 To cells.Count
+        CollGet cells, i, v
+        If VarType(v) = vbObject Then
+            If StrComp(JsonStr(JsonGet(v, "at")), at, vbBinaryCompare) = 0 Then
+                Set LedgerFindCell = v
+                Exit Function
+            End If
+        End If
+    Next i
+End Function
+
+' 规格第 7 节第 5 条：先按 key 找条目；找不到再按 path 展开后的绝对路径找（大小写不敏感）
+Private Function LedgerFindItem(ByVal root As Object, ByVal fso As Object, ByVal key As String, _
+                                ByVal srcPath As String) As Object
+    Dim items As Collection, i As Long, v As Variant, p As String
+    Dim srcAbs As String, hit As Boolean
+    Set items = ObjColl(root, "items")
+    For i = 1 To items.Count
+        CollGet items, i, v
+        If VarType(v) = vbObject Then
+            If StrComp(JsonStr(JsonGet(v, "key")), key, vbBinaryCompare) = 0 Then
+                Set LedgerFindItem = v
+                Exit Function
+            End If
+        End If
+    Next i
+    srcAbs = LCase$(fso.GetAbsolutePathName(srcPath))
+    For i = 1 To items.Count
+        CollGet items, i, v
+        If VarType(v) = vbObject Then
+            p = ExpandPortable(JsonStr(JsonGet(v, "path")))
+            If Len(p) > 0 Then
+                If StrComp(LCase$(fso.GetAbsolutePathName(p)), srcAbs, vbTextCompare) = 0 Then
+                    Set LedgerFindItem = v
+                    Exit Function
+                End If
+            End If
+        End If
+    Next i
+End Function
+
+' 把 at 加进条目的 refs（已存在则不加）
+Private Sub LedgerAddRef(ByVal it As Object, ByVal at As String)
+    Dim refs As Collection, r As Variant
+    Set refs = ObjColl(it, "refs")
+    For Each r In refs
+        If CStr(r) = at Then Exit Sub
+    Next r
+    refs.Add at
+End Sub
+
+' 把 at 从 key 对应条目的 refs 里去掉；refs 空了就删掉该条目（同 Re-Filing forget 的口径）
+Private Sub LedgerDropRef(ByVal root As Object, ByVal key As String, ByVal at As String)
+    Dim items As Collection, it As Object, i As Long, r As Variant, refs As Collection, newRefs As Collection, hit As Boolean
+    Set items = ObjColl(root, "items")
+    For i = 1 To items.Count
+        If VarType(items(i)) = vbObject Then
+            Set it = items(i)
+            If StrComp(JsonStr(JsonGet(it, "key")), key, vbBinaryCompare) = 0 Then
+                hit = False
+                Set newRefs = New Collection
+                Set refs = ObjColl(it, "refs")
+                For Each r In refs
+                    If CStr(r) = at Then
+                        hit = True
+                    Else
+                        newRefs.Add r
+                    End If
+                Next r
+                If hit Then
+                    If newRefs.Count = 0 Then
+                        items.Remove i
+                    Else
+                        Set it("refs") = newRefs
+                    End If
+                End If
+                Exit Sub
+            End If
+        End If
+    Next i
+End Sub
+
+' 规格 7.9：源文件本来就在本项目附件夹里——不登记外部源，清掉该单元格的 source 并从旧条目的 refs 里去掉
+Private Sub LedgerForgetCell(ByVal root As Object, ByVal cellNode As Object, ByVal at As String)
+    Dim oldKey As String
+    oldKey = JsonStr(JsonGet(cellNode, "source"))
+    cellNode("source") = ""
+    If Len(oldKey) > 0 Then LedgerDropRef root, oldKey, at
+End Sub
+
+' 把「cell 上的链接 ← 原始源 srcPath（附件副本 archName、显示文字 disp）」并进台账（规格第 7 节）。
+' 先取齐源文件签名再动树：签名取不到时树保持原样、返回 False 并说明是哪一条。
+Private Function LedgerRegister(ByVal root As Object, ByVal fso As Object, ByVal wb As Object, ByVal cell As Object, _
+                                ByVal srcPath As String, ByVal archName As String, ByVal disp As String, _
+                                ByVal attachDir As String, ByRef errText As String) As Boolean
+    On Error GoTo Fail
+    errText = ""
+    Dim docs As Collection, items As Collection, doc As Object, cellNode As Object, it As Object
+    Dim at As String, fname As String, nowS As String, isDir As Boolean, inArchive As Boolean
+    Dim h As String, key As String, oldKey As String, sizeText As String, mtimeText As String, stage As String
+    stage = "取单元格位置"
+    fname = wb.Name
+    at = fname & "!" & cell.Worksheet.Name & "!" & cell.Address(False, False)
+    stage = "取源文件签名"
+    isDir = fso.FolderExists(srcPath)
+    inArchive = IsSubPathOf(fso.GetAbsolutePathName(srcPath), attachDir)
+    h = ""
+    sizeText = ""
+    mtimeText = ""
+    If Not inArchive Then
+        If isDir Then
+            key = "dir:" & LCase$(fso.GetAbsolutePathName(srcPath))
+            sizeText = "0"
+            mtimeText = "0"
+        Else
+            h = HashFileCached(srcPath)
+            If Len(h) = 0 Then
+                errText = fso.GetFileName(srcPath) & "（源文件哈希不可用）"
+                Exit Function
+            End If
+            If Not FileSig(srcPath, sizeText, mtimeText) Then
+                errText = fso.GetFileName(srcPath) & "（读不到大小或修改时间）"
+                Exit Function
+            End If
+            key = h
+        End If
+    End If
+    nowS = IsoLocalNow()
+    stage = "定位底稿"
+    Set docs = ObjColl(root, "docs")
+    Set items = ObjColl(root, "items")
+    Set doc = LedgerFindDoc(docs, fname)
+    If doc Is Nothing Then
+        Set doc = LedgerNewDoc(fname)
+        docs.Add doc
+    End If
+    stage = "定位单元格"
+    Set cellNode = LedgerFindCell(doc, at)
+    If cellNode Is Nothing Then
+        Set cellNode = LedgerNewCell(at, disp, archName)
+        ObjColl(doc, "cells").Add cellNode
+    End If
+    If inArchive Then
+        stage = "清外部源"
+        LedgerForgetCell root, cellNode, at
+    Else
+        stage = "定位条目"
+        Set it = LedgerFindItem(root, fso, key, srcPath)
+        If it Is Nothing Then
+            Set it = LedgerNewItem(key, nowS)
+            items.Add it
+        End If
+        key = JsonStr(JsonGet(it, "key"))           ' 身份键以条目为准：内容更新只改 hash，不改 key
+        stage = "换源时清旧引用"
+        oldKey = JsonStr(JsonGet(cellNode, "source"))
+        If Len(oldKey) > 0 Then
+            If StrComp(oldKey, key, vbBinaryCompare) <> 0 Then LedgerDropRef root, oldKey, at
+        End If
+        stage = "登记引用"
+        LedgerAddRef it, at
+        stage = "更新条目"
+        ' 原地更新；键的先后与 Re-Filing 的 it.update(path, hash, size, mtime, synced, arch, kind, status) 一致
+        it("path") = srcPath                       ' 保存时统一转可移植路径（同 rf_ledger_save）
+        it("hash") = h
+        it("size") = Array(sizeText)
+        it("mtime") = Array(mtimeText)
+        it("synced") = nowS
+        it("arch") = archName
+        it("kind") = IIf(isDir, "dir", "file")
+        it("status") = "active"
+        cellNode("source") = key
+    End If
+    cellNode("arch") = archName
+    cellNode("display") = disp
+    LedgerRegister = True
+    Exit Function
+Fail:
+    errText = fso.GetFileName(srcPath) & "：错误 " & Err.Number & " " & Err.Description & "（阶段：" & stage & "）"
+    LedgerRegister = False
+End Function
+
+' 一批「刚建立的链接 → 原始源」并入台账（读 → 合并 → 写，整批只落盘一次）。
+' items：Collection，元素为 Array(链接所在单元格, 原始源路径, 附件副本文件名, 显示文字)。
+' 返回 True = 全部登记；False 时 failNote 带原因（调用方如实提示，链接不受影响）
+Private Function LedgerWriteBatch(ByVal wb As Object, ByVal fso As Object, ByVal attachDir As String, _
+                                  ByVal items As Collection, ByRef failNote As String) As Boolean
+    failNote = ""
+    lastLedgerError = ""
+    On Error GoTo Fail
+    If items.Count = 0 Then
+        LedgerWriteBatch = True
+        Exit Function
+    End If
+    Dim p As String, root As Object, it As Variant, recErr As String, skipped As Long, skipList As String
+    p = LedgerPath(attachDir)
+    Set root = LedgerLoad(fso, p, wb.Path)
+    If root Is Nothing Then
+        failNote = lastLedgerError
+        LedgerWriteBatch = False
+        Exit Function
+    End If
+    For Each it In items
+        recErr = ""
+        If Not LedgerRegister(root, fso, wb, it(0), CStr(it(1)), CStr(it(2)), CStr(it(3)), attachDir, recErr) Then
+            skipped = skipped + 1
+            skipList = skipList & "、" & recErr
+        End If
+    Next it
+    If skipped = items.Count Then
+        failNote = skipped & " 条未能登记（" & Mid$(skipList, 2) & "），台账未改动"
+        LedgerWriteBatch = False
+        Exit Function
+    End If
+    If Not LedgerSave(fso, p, root, wb.Path) Then
+        failNote = lastLedgerError
+        LedgerWriteBatch = False
+        Exit Function
+    End If
+    If skipped > 0 Then
+        failNote = skipped & " 条未能登记（" & Mid$(skipList, 2) & "），其余已写入"
+        LedgerWriteBatch = False
+    Else
+        LedgerWriteBatch = True
+    End If
+    Exit Function
+Fail:
+    failNote = "错误 " & Err.Number & "：" & Err.Description
+    LedgerWriteBatch = False
+End Function
+
+' 为 targetCell 上刚建立的链接登记一条台账（界面包装与自动化直调）。srcPath 是原始源文件或源文件夹，
+' archName 是附件夹里的副本文件名（文件夹引用为副本文件夹名）。返回 "" = 已写入；否则为「失败：…」说明。
+Public Function AttachLink_LedgerRegister(ByVal targetCell As Object, ByVal srcPath As String, ByVal archName As String) As String
+    On Error GoTo Fail
+    If targetCell Is Nothing Then
+        AttachLink_LedgerRegister = "失败：未提供链接所在单元格。"
+        Exit Function
+    End If
+    If Len(srcPath) = 0 Then
+        AttachLink_LedgerRegister = "失败：未提供原始源路径。"
+        Exit Function
+    End If
+    Dim wb As Object, fso As Object, attachDir As String, disp As String
+    Dim recs As Collection, note As String
+    Set wb = targetCell.Worksheet.Parent
+    If wb Is Nothing Or Len(wb.Path) = 0 Then
+        AttachLink_LedgerRegister = "失败：链接所在底稿尚未保存。"
+        Exit Function
+    End If
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    ResetHashCache                                ' 独立入口：不复用上一次 Core 的哈希缓存（含当时的失败结果）
+    If fso.FolderExists(srcPath) Then srcPath = fso.GetFolder(srcPath).Path    ' 规范化（去尾部反斜杠）
+    If Len(archName) = 0 Then archName = fso.GetFileName(srcPath)
+    attachDir = wb.Path & "\" & ATTACH_FOLDER_NAME
+    disp = ""
+    On Error Resume Next
+    disp = CStr(targetCell.Hyperlinks(1).TextToDisplay)
+    If Err.Number <> 0 Then
+        Err.Clear
+        disp = ""
+    End If
+    On Error GoTo Fail
+    If Len(disp) = 0 Then disp = DisplayName(archName, fso)
+    Set recs = New Collection
+    recs.Add Array(targetCell, srcPath, archName, disp)
+    If LedgerWriteBatch(wb, fso, attachDir, recs, note) Then
+        AttachLink_LedgerRegister = ""
+    Else
+        AttachLink_LedgerRegister = "失败：" & note
+    End If
+    Exit Function
+Fail:
+    AttachLink_LedgerRegister = "失败：AttachLink_LedgerRegister - " & Err.Description
+End Function
+
+' 测试/诊断入口（纯函数，不读写文件）：可移植路径规则（见 PortablePath）
+Public Function AttachLink_TestPortablePath(ByVal p As String) As String
+    AttachLink_TestPortablePath = PortablePath(p)
+End Function
+
+' 源文件签名：字节数与修改时间（浮点秒，UTC，与 Python os.stat 的 st_mtime 同源）。一次 GetFileAttributesExW
+' 取齐，不经本地时区换算。失败返回 False
+Private Function FileSig(ByVal path As String, ByRef sizeText As String, ByRef mtimeText As String) As Boolean
+    On Error GoTo Fail
+    Dim fi As FILE_ATTRIBUTE_DATA
+    If GetFileAttributesExW(StrPtr(path), 0, fi) = 0 Then Exit Function
+    sizeText = Format$(UnsignedCur(fi.nFileSizeHigh) * CCur(4294967296#) + UnsignedCur(fi.nFileSizeLow), "0")
+    mtimeText = PyFloatText((UnsignedDbl(fi.ftLastWriteTimeHigh) * 4294967296# + UnsignedDbl(fi.ftLastWriteTimeLow)) / 10000000# - 11644473600#)
+    FileSig = True
+    Exit Function
+Fail:
+    FileSig = False
+End Function
+
+' Long 按无符号 32 位转 Currency（大小用：精确整数）
+Private Function UnsignedCur(ByVal v As Long) As Currency
+    If v < 0 Then
+        UnsignedCur = CCur(v) + CCur(4294967296#)
+    Else
+        UnsignedCur = CCur(v)
+    End If
+End Function
+
+' Long 按无符号 32 位转 Double（FILETIME 用：数值超出 Currency 范围）
+Private Function UnsignedDbl(ByVal v As Long) As Double
+    If v < 0 Then
+        UnsignedDbl = CDbl(v) + 4294967296#
+    Else
+        UnsignedDbl = CDbl(v)
+    End If
+End Function
+
+' 浮点数的 JSON 文本：Python repr 风格——整数值也带 .0
+Private Function PyFloatText(ByVal d As Double) As String
+    Dim s As String
+    s = Trim$(Str$(d))
+    If InStr(s, ".") = 0 Then s = s & ".0"
+    PyFloatText = s
+End Function
+
+' 占位符路径展开（与 Re-Filing rf_resolve_path 的常用路径一致：先环境变量，OneDrive 取三个变量里第一个非空的）
+Private Function ExpandPortable(ByVal p As String) As String
+    Dim od As String
+    ExpandPortable = p
+    If Len(p) = 0 Then Exit Function
+    If InStr(1, p, "%USERPROFILE%", vbTextCompare) > 0 Then
+        ExpandPortable = Replace(ExpandPortable, "%USERPROFILE%", Environ$("USERPROFILE"), 1, -1, vbTextCompare)
+    End If
+    If InStr(1, ExpandPortable, "%OneDrive%", vbTextCompare) > 0 Then
+        od = OneDriveRoot()
+        If Len(od) > 0 Then ExpandPortable = Replace(ExpandPortable, "%OneDrive%", od, 1, -1, vbTextCompare)
+    End If
+End Function
+
+Private Function OneDriveRoot() As String
+    OneDriveRoot = Environ$("OneDrive")
+    If Len(OneDriveRoot) = 0 Then OneDriveRoot = Environ$("OneDriveConsumer")
+    If Len(OneDriveRoot) = 0 Then OneDriveRoot = Environ$("OneDriveCommercial")
+    If Len(OneDriveRoot) > 3 Then
+        If Right$(OneDriveRoot, 1) = "\" Then OneDriveRoot = Left$(OneDriveRoot, Len(OneDriveRoot) - 1)
+    End If
+End Function
+
+' 可移植路径（规格第 9 节；与 Re-Filing rf_store_path 同规则）：按最长匹配根，把 OneDrive（三个环境变量
+' 都算）与 USERPROFILE 的根换成 %同名% 占位符（目录边界、大小写不敏感）；都不匹配时原样返回。
+Private Function PortablePath(ByVal p As String) As String
+    Dim roots(1 To 4) As String, tags(1 To 4) As String, root As String
+    Dim i As Long, best As Long, bestLen As Long
+    roots(1) = Environ$("USERPROFILE")
+    tags(1) = "%USERPROFILE%"
+    roots(2) = Environ$("OneDrive")
+    tags(2) = "%OneDrive%"
+    roots(3) = Environ$("OneDriveConsumer")
+    tags(3) = "%OneDrive%"
+    roots(4) = Environ$("OneDriveCommercial")
+    tags(4) = "%OneDrive%"
+    For i = 1 To 4
+        root = roots(i)
+        If Len(root) > 3 Then
+            If Right$(root, 1) = "\" Then root = Left$(root, Len(root) - 1)
+        End If
+        If Len(root) > bestLen Then
+            If IsSubPathOf(p, root) Then
+                best = i
+                bestLen = Len(root)
+                roots(i) = root
+            End If
+        End If
+    Next i
+    If best = 0 Then
+        PortablePath = p
+    Else
+        PortablePath = tags(best) & Mid$(p, Len(roots(best)) + 1)
+    End If
+End Function
+
+' 本机本地时间 YYYY-MM-DDTHH:MM:SS（无时区、无毫秒；逐项取值再拼，不受区域设置影响）
+Private Function IsoLocalNow() As String
+    Dim d As Date
+    d = Now
+    IsoLocalNow = Format$(Year(d), "0000") & "-" & Format$(Month(d), "00") & "-" & Format$(Day(d), "00") & _
+                  "T" & Format$(Hour(d), "00") & ":" & Format$(Minute(d), "00") & ":" & Format$(Second(d), "00")
+End Function
+
+' ---- 通用 JSON（够用即可）：解析 / 输出 ----
+' 对象 → Scripting.Dictionary（保持键顺序），数组 → Collection，数字 → 单元素 Variant 数组（唯一元素
+' 是 JSON 原文，输出时原样写出；新数字由调用方生成文本），其余为 String / Boolean / Null。
+' 输出与 Python json.dumps(ensure_ascii=False, indent=2) 一致：两空格缩进、": " 与 ", " 分隔、
+' 空容器写 {} / []、中文不转义。
+
+' 整棵树输出为一个字符串（换行为 LF，调用方按需转 CRLF）
+Private Function JsonDump(ByVal root As Variant) As String
+    Dim chunks As Collection, v As Variant, arr() As String, i As Long, n As Long
+    Set chunks = New Collection
+    Set jOut = chunks
+    JsonEmit root, 0
+    n = chunks.Count
+    If n = 0 Then
+        JsonDump = ""
+        Exit Function
+    End If
+    ReDim arr(1 To n)
+    i = 0
+    For Each v In chunks
+        i = i + 1
+        arr(i) = CStr(v)
+    Next v
+    JsonDump = Join(arr, "")
+End Function
+
+Private Sub JsonEmit(ByVal node As Variant, ByVal indent As Long)
+    Dim t As VbVarType
+    t = VarType(node)
+    Select Case t
+        Case vbString
+            jOut.Add """" & JsonEscape(CStr(node)) & """"
+        Case vbBoolean
+            If node Then
+                jOut.Add "true"
+            Else
+                jOut.Add "false"
+            End If
+        Case vbNull, vbEmpty
+            jOut.Add "null"
+        Case vbObject
+            If TypeName(node) = "Collection" Then
+                JsonEmitArray node, indent
+            Else
+                JsonEmitObject node, indent
+            End If
+        Case Else
+            If IsArray(node) Then jOut.Add CStr(node(0))
+    End Select
+End Sub
+
+Private Sub JsonEmitObject(ByVal d As Object, ByVal indent As Long)
+    Dim k As Variant, inner As String, first As Boolean
+    inner = String$(indent + 2, " ")
+    If d.Count = 0 Then
+        jOut.Add "{}"
+        Exit Sub
+    End If
+    jOut.Add "{"
+    first = True
+    For Each k In d.Keys
+        If Not first Then jOut.Add ","
+        first = False
+        jOut.Add vbLf & inner & """" & JsonEscape(CStr(k)) & """: "
+        JsonEmit d(k), indent + 2
+    Next k
+    jOut.Add vbLf & String$(indent, " ") & "}"
+End Sub
+
+Private Sub JsonEmitArray(ByVal c As Collection, ByVal indent As Long)
+    Dim v As Variant, inner As String, first As Boolean
+    inner = String$(indent + 2, " ")
+    If c.Count = 0 Then
+        jOut.Add "[]"
+        Exit Sub
+    End If
+    jOut.Add "["
+    first = True
+    For Each v In c
+        If Not first Then jOut.Add ","
+        first = False
+        jOut.Add vbLf & inner
+        JsonEmit v, indent + 2
+    Next v
+    jOut.Add vbLf & String$(indent, " ") & "]"
+End Sub
+
+' JSON 字符串转义：只转义必须转义的（\、"、控制字符），中文等非 ASCII 原样输出
+Private Function JsonEscape(ByVal s As String) As String
+    Dim out As String, i As Long, ch As String, code As Long
+    out = ""
+    For i = 1 To Len(s)
+        ch = Mid$(s, i, 1)
+        code = AscW(ch)
+        If code < 0 Then code = code + 65536
+        Select Case code
+            Case 34: out = out & "\"""
+            Case 92: out = out & "\\"
+            Case 8: out = out & "\b"
+            Case 12: out = out & "\f"
+            Case 10: out = out & "\n"
+            Case 13: out = out & "\r"
+            Case 9: out = out & "\t"
+            Case Else
+                If code < 32 Then
+                    out = out & "\u00" & Right$("0" & Hex$(code), 2)
+                Else
+                    out = out & ch
+                End If
+        End Select
+    Next i
+    JsonEscape = out
+End Function
+
+' 解析一份 JSON 文本（容忍开头 BOM）。成功返回 True 且 root 为节点树；失败返回 False，errText 带原因
+Private Function JsonParse(ByVal text As String, ByRef root As Variant, ByRef errText As String) As Boolean
+    jText = text
+    jPos = 1
+    jErr = ""
+    jDepth = 0
+    jLen = Len(jText)
+    If jLen > 0 Then
+        If Left$(jText, 1) = ChrW$(&HFEFF&) Then
+            jText = Mid$(jText, 2)
+            jLen = jLen - 1
+        End If
+    End If
+    root = Empty
+    JsonSkipWs
+    JsonParseValue root
+    If Len(jErr) > 0 Then GoTo Fail
+    JsonSkipWs
+    If jPos <= jLen Then
+        jErr = "第 " & jPos & " 个字符之后有多余内容"
+        GoTo Fail
+    End If
+    If IsEmpty(root) Then
+        jErr = "空文档"
+        GoTo Fail
+    End If
+    JsonParse = True
+    Exit Function
+Fail:
+    errText = jErr
+    JsonParse = False
+End Function
+
+Private Sub JsonParseValue(ByRef out As Variant)
+    Dim ch As String
+    out = Empty
+    ch = JsonPeek()
+    Select Case ch
+        Case "{"
+            Set out = JsonParseObject()
+        Case "["
+            Set out = JsonParseArray()
+        Case """"
+            out = JsonParseString()
+        Case "t", "f", "n"
+            out = JsonParseLiteral()
+        Case "-", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"
+            out = JsonParseNumber()
+        Case ""
+            jErr = "意外结束"
+        Case Else
+            jErr = "第 " & jPos & " 个字符处无法识别的值"
+    End Select
+    If jErr <> "" Then out = Empty
+End Sub
+
+Private Function JsonParseObject() As Object
+    Dim d As Object, k As String, v As Variant, ch As String
+    Set d = CreateObject("Scripting.Dictionary")
+    jPos = jPos + 1                                     ' 跳过 {
+    JsonSkipWs
+    If jErr <> "" Then Exit Function
+    If JsonPeek() = "}" Then
+        jPos = jPos + 1
+        Set JsonParseObject = d
+        Exit Function
+    End If
+    If jDepth >= 64 Then
+        jErr = "嵌套过深"
+        Exit Function
+    End If
+    jDepth = jDepth + 1
+    Do
+        JsonSkipWs
+        If JsonPeek() <> """" Then
+            jErr = "第 " & jPos & " 个字符处应为键名引号"
+            Exit Function
+        End If
+        k = JsonParseString()
+        If jErr <> "" Then Exit Function
+        JsonSkipWs
+        If JsonPeek() <> ":" Then
+            jErr = "第 " & jPos & " 个字符处应为冒号"
+            Exit Function
+        End If
+        jPos = jPos + 1
+        JsonSkipWs
+        JsonParseValue v
+        If jErr <> "" Then Exit Function
+        If IsObject(v) Then
+            Set d(k) = v                               ' 对象 / 数组节点：用 Set 复制引用（重复键取后者，同 Python）
+        Else
+            d(k) = v
+        End If
+        JsonSkipWs
+        ch = JsonPeek()
+        If ch = "" Then
+            jErr = "对象未结束"
+            Exit Function
+        End If
+        jPos = jPos + 1
+        If ch = "}" Then Exit Do
+        If ch <> "," Then
+            jErr = "第 " & jPos & " 个字符处应为逗号或右花括号"
+            Exit Function
+        End If
+    Loop
+    jDepth = jDepth - 1
+    Set JsonParseObject = d
+End Function
+
+Private Function JsonParseArray() As Collection
+    Dim c As Collection, v As Variant, ch As String
+    Set c = New Collection
+    jPos = jPos + 1                                     ' 跳过 [
+    JsonSkipWs
+    If jErr <> "" Then Exit Function
+    If JsonPeek() = "]" Then
+        jPos = jPos + 1
+        Set JsonParseArray = c
+        Exit Function
+    End If
+    If jDepth >= 64 Then
+        jErr = "嵌套过深"
+        Exit Function
+    End If
+    jDepth = jDepth + 1
+    Do
+        JsonSkipWs
+        JsonParseValue v
+        If jErr <> "" Then Exit Function
+        c.Add v
+        JsonSkipWs
+        ch = JsonPeek()
+        If ch = "" Then
+            jErr = "数组未结束"
+            Exit Function
+        End If
+        jPos = jPos + 1
+        If ch = "]" Then Exit Do
+        If ch <> "," Then
+            jErr = "第 " & jPos & " 个字符处应为逗号或右方括号"
+            Exit Function
+        End If
+    Loop
+    jDepth = jDepth - 1
+    Set JsonParseArray = c
+End Function
+
+Private Function JsonParseString() As String
+    Dim buf As String, ch As String, code As Long, lo As Long
+    jPos = jPos + 1                                     ' 跳过开引号
+    buf = ""
+    Do While jPos <= jLen
+        ch = Mid$(jText, jPos, 1)
+        jPos = jPos + 1
+        If ch = """" Then
+            JsonParseString = buf
+            Exit Function
+        End If
+        If ch <> "\" Then
+            buf = buf & ch
+        Else
+            If jPos > jLen Then
+                jErr = "字符串未结束"
+                Exit Function
+            End If
+            ch = Mid$(jText, jPos, 1)
+            jPos = jPos + 1
+            Select Case ch
+                Case """", "\", "/"
+                    buf = buf & ch
+                Case "b": buf = buf & Chr$(8)
+                Case "f": buf = buf & Chr$(12)
+                Case "n": buf = buf & vbLf
+                Case "r": buf = buf & vbCr
+                Case "t": buf = buf & vbTab
+                Case "u"
+                    If jPos + 4 > jLen Then
+                        jErr = "转义不完整"
+                        Exit Function
+                    End If
+                    code = JsonHex4(Mid$(jText, jPos, 4))
+                    If code < 0 Then
+                        jErr = "转义不完整"
+                        Exit Function
+                    End If
+                    jPos = jPos + 4
+                    ' 代理对：高代理后紧跟 \uDC00-\uDFFF 时合并成一个码位
+                    If code >= &HD800& And code <= &HDBFF& Then
+                        If jPos + 6 <= jLen Then
+                            If Mid$(jText, jPos, 2) = "\u" Then
+                                lo = JsonHex4(Mid$(jText, jPos + 2, 4))
+                                If lo >= &HDC00& And lo <= &HDFFF& Then
+                                    jPos = jPos + 6
+                                    code = &H10000& + (code - &HD800&) * &H400& + (lo - &HDC00&)
+                                End If
+                            End If
+                        End If
+                    End If
+                    If code <= &HFFFF& Then
+                        buf = buf & ChrW$(code)
+                    Else
+                        code = code - &H10000&
+                        buf = buf & ChrW$(&HD800& + code \ &H400&) & ChrW$(&HDC00& + code Mod &H400&)
+                    End If
+                Case Else
+                    jErr = "非法转义"
+                    Exit Function
+            End Select
+        End If
+    Loop
+    jErr = "字符串未结束"
+End Function
+
+Private Function JsonParseLiteral() As Variant
+    If Mid$(jText, jPos, 4) = "true" Then
+        jPos = jPos + 4
+        JsonParseLiteral = True
+    ElseIf Mid$(jText, jPos, 5) = "false" Then
+        jPos = jPos + 5
+        JsonParseLiteral = False
+    ElseIf Mid$(jText, jPos, 4) = "null" Then
+        jPos = jPos + 4
+        JsonParseLiteral = Null
+    Else
+        jErr = "第 " & jPos & " 个字符处无法识别的字面量"
+    End If
+End Function
+
+' 数字：按 JSON 语法逐字符走状态机，原文进单元素数组
+Private Function JsonParseNumber() As Variant
+    Dim s As Long, st As Long, ch As String, done As Boolean
+    s = jPos
+    st = 0
+    done = False
+    Do While jPos <= jLen And Not done
+        ch = Mid$(jText, jPos, 1)
+        Select Case st
+            Case 0                                      ' 可选负号
+                If ch = "-" Then jPos = jPos + 1
+                st = 1
+            Case 1                                      ' 整数部分第一位
+                If ch = "0" Then
+                    jPos = jPos + 1
+                    st = 2
+                ElseIf ch >= "1" And ch <= "9" Then
+                    jPos = jPos + 1
+                    st = 3
+                Else
+                    jErr = "第 " & jPos & " 个字符处数字格式错误"
+                End If
+            Case 2, 3                                   ' 整数部分后续
+                If ch >= "0" And ch <= "9" Then
+                    If st = 2 Then
+                        jErr = "第 " & jPos & " 个字符处数字格式错误（前导零）"
+                    Else
+                        jPos = jPos + 1
+                    End If
+                ElseIf ch = "." Then
+                    jPos = jPos + 1
+                    st = 4
+                ElseIf ch = "e" Or ch = "E" Then
+                    jPos = jPos + 1
+                    st = 6
+                Else
+                    done = True
+                End If
+            Case 4                                      ' 小数点后第一位
+                If ch >= "0" And ch <= "9" Then
+                    jPos = jPos + 1
+                    st = 5
+                Else
+                    jErr = "第 " & jPos & " 个字符处数字格式错误（小数点后无数字）"
+                End If
+            Case 5                                      ' 小数部分后续
+                If ch >= "0" And ch <= "9" Then
+                    jPos = jPos + 1
+                ElseIf ch = "e" Or ch = "E" Then
+                    jPos = jPos + 1
+                    st = 6
+                Else
+                    done = True
+                End If
+            Case 6                                      ' 指数符号
+                If ch = "+" Or ch = "-" Then
+                    jPos = jPos + 1
+                    st = 7
+                ElseIf ch >= "0" And ch <= "9" Then
+                    jPos = jPos + 1
+                    st = 8
+                Else
+                    jErr = "第 " & jPos & " 个字符处数字格式错误（指数无数字）"
+                End If
+            Case 7                                      ' 指数第一位
+                If ch >= "0" And ch <= "9" Then
+                    jPos = jPos + 1
+                    st = 8
+                Else
+                    jErr = "第 " & jPos & " 个字符处数字格式错误（指数无数字）"
+                End If
+            Case 8                                      ' 指数后续
+                If ch >= "0" And ch <= "9" Then
+                    jPos = jPos + 1
+                Else
+                    done = True
+                End If
+        End Select
+        If jErr <> "" Then Exit Function
+    Loop
+    If st <> 2 And st <> 3 And st <> 5 And st <> 8 Then
+        jErr = "第 " & jPos & " 个字符处数字格式错误"
+        Exit Function
+    End If
+    JsonParseNumber = Array(Mid$(jText, s, jPos - s))
+End Function
+
+' 四位十六进制 → Long（0~65535）；不是十六进制返回 -1
+Private Function JsonHex4(ByVal h As String) As Long
+    Dim i As Long, d As Long, acc As Long, ch As String
+    JsonHex4 = -1
+    acc = 0
+    For i = 1 To 4
+        ch = LCase$(Mid$(h, i, 1))
+        If ch >= "0" And ch <= "9" Then
+            d = Asc(ch) - Asc("0")
+        ElseIf ch >= "a" And ch <= "f" Then
+            d = Asc(ch) - Asc("a") + 10
+        Else
+            Exit Function
+        End If
+        acc = acc * 16 + d
+    Next i
+    JsonHex4 = acc
+End Function
+
+Private Function JsonPeek() As String
+    If jPos <= jLen Then
+        JsonPeek = Mid$(jText, jPos, 1)
+    Else
+        JsonPeek = ""
+    End If
+End Function
+
+Private Sub JsonSkipWs()
+    Dim ch As String
+    Do While jPos <= jLen
+        ch = Mid$(jText, jPos, 1)
+        If ch = " " Or ch = vbTab Or ch = vbCr Or ch = vbLf Then
+            jPos = jPos + 1
+        Else
+            Exit Do
+        End If
+    Loop
+End Sub
+
+' 读 UTF-8 文本（ADODB.Stream；带不带 BOM 都能读）；文件不存在返回 ""
+Private Function ReadTextFileUtf8(ByVal fso As Object, ByVal p As String) As String
+    If Not fso.FileExists(p) Then Exit Function
+    Dim stm As Object
+    Set stm = CreateObject("ADODB.Stream")
+    With stm
+        .Type = 2                                   ' adTypeText
+        .Charset = "UTF-8"
+        .Open
+        .LoadFromFile p
+        .Position = 0
+        ReadTextFileUtf8 = .ReadText               ' adReadAll（-1）为默认值
+        .Close
+    End With
+End Function
+
+' 写 UTF-8【无 BOM】文本：自己把 UTF-16 编成 UTF-8 字节再按二进制落盘。
+' ■ 不能用 ADODB.Stream 的文本流：它会带 BOM（实测首字节 EF BB BF）。Re-Filing 用 encoding="utf-8"
+'   做 json.load，遇到 BOM 会把整份台账当成坏文件丢掉、从空台账重来。
+' 失败返回 False、不抛错
+Private Function WriteTextFileUtf8NoBom(ByVal p As String, ByVal text As String) As Boolean
+    On Error GoTo Fail
+    Dim bytes() As Byte, n As Long
+    n = FreeFile
+    If Len(text) = 0 Then
+        Open p For Output As #n                     ' 空文本：建一个空文件
+        Close #n
+    Else
+        bytes = Utf8Bytes(text)
+        Open p For Binary Access Write As #n
+        Put #n, , bytes
+        Close #n
+    End If
+    WriteTextFileUtf8NoBom = True
+    Exit Function
+Fail:
+    WriteTextFileUtf8NoBom = False
+    On Error Resume Next
+    Close #n
+End Function
+
+' UTF-16 → UTF-8 字节数组（不带 BOM）。孤立的代理项按 U+FFFD 写，保证输出是合法 UTF-8
+Private Function Utf8Bytes(ByVal text As String) As Byte()
+    Dim out() As Byte, i As Long, n As Long, k As Long, c As Long, lo As Long
+    n = Len(text)
+    If n = 0 Then
+        ReDim out(1 To 1)
+        Utf8Bytes = out
+        Exit Function
+    End If
+    ReDim out(1 To n * 3)                           ' 每个 UTF-16 码元最多 3 字节（代理对 2 个码元 4 字节）
+    k = 1
+    i = 1
+    Do While i <= n
+        c = AscW(Mid$(text, i, 1))
+        If c < 0 Then c = c + 65536
+        If c >= &HD800& And c <= &HDBFF& Then
+            lo = -1
+            If i < n Then
+                lo = AscW(Mid$(text, i + 1, 1))
+                If lo < 0 Then lo = lo + 65536
+            End If
+            If lo >= &HDC00& And lo <= &HDFFF& Then
+                c = &H10000& + (c - &HD800&) * &H400& + (lo - &HDC00&)
+                i = i + 1
+            Else
+                c = &HFFFD&
+            End If
+        ElseIf c >= &HDC00& And c <= &HDFFF& Then
+            c = &HFFFD&
+        End If
+        If c < &H80& Then
+            out(k) = c
+            k = k + 1
+        ElseIf c < &H800& Then
+            out(k) = &HC0& Or (c \ &H40&)
+            out(k + 1) = &H80& Or (c And &H3F&)
+            k = k + 2
+        ElseIf c < &H10000& Then
+            out(k) = &HE0& Or (c \ &H1000&)
+            out(k + 1) = &H80& Or ((c \ &H40&) And &H3F&)
+            out(k + 2) = &H80& Or (c And &H3F&)
+            k = k + 3
+        Else
+            out(k) = &HF0& Or (c \ &H40000&)
+            out(k + 1) = &H80& Or ((c \ &H1000&) And &H3F&)
+            out(k + 2) = &H80& Or ((c \ &H40&) And &H3F&)
+            out(k + 3) = &H80& Or (c And &H3F&)
+            k = k + 4
+        End If
+        i = i + 1
+    Loop
+    ReDim Preserve out(1 To k - 1)
+    Utf8Bytes = out
+End Function
 '============================ 内部辅助 ================================
 ' 递归体检文件夹内全部文件的基线：缺失键登记 v1（dirty 置位）；哈希不一致计入 badCnt；
 ' 哈希失败或目录遍历失败计入 failCnt（调用方显示「校验不可用」，不得显示「一致」）
@@ -4840,9 +6263,11 @@ Private Function RewriteAbsoluteAttachLinks(ByVal wb As Object, ByVal fso As Obj
                             If StrComp(parentDir, localAttach, vbTextCompare) <> 0 Then
                                 ' V5：只改目标文件确实已出现在归档附件夹里的链接——
                                 ' 移动失败的保留原地址（迁移方汇总单列，不是断链漏报）
+                                ' v1.8.0：目标可能是「插入文件夹引用」生成的文件夹链接，同样接受 FolderExists
+                                '（WORKLOG #45 缺陷：只认 FileExists 时这些链接被跳过，迁移后断开）
                                 Dim relUnder As String
                                 relUnder = Mid$(full, Len(parentDir) + 2)
-                                If fso.FileExists(localAttach & "\" & relUnder) Then
+                                If fso.FileExists(localAttach & "\" & relUnder) Or fso.FolderExists(localAttach & "\" & relUnder) Then
                                     hl.Address = ATTACH_FOLDER_NAME & "\" & relUnder
                                     n = n + 1
                                 End If

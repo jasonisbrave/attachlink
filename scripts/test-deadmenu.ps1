@@ -302,7 +302,7 @@ while (-not (Test-Path $wdLog) -and (Get-Date) -lt $logWaitUntil) { Start-Sleep 
 if (-not (Test-Path $wdLog)) { Check $false ('被测看门狗的独立日志 10 秒内未出现（' + $wdLog + '），后续等待必然失败') }
 
 $placeholder = 'AttachLink 死菜单占位（仅测试）'
-$expectedTop = @('插入附件链接（可多选）', '插入文件夹引用', '插入底稿引用', '归档迁移（批量）', '附件管理')
+$expectedTop = @('插入附件链接（可多选）', '插入文件夹引用', '插入底稿引用', '归档（Re-Filing）', '附件管理')
 
 function Invoke-Attempt([int]$n) {
     # 结论写入 $script:verdict：PASS / RACE（看门狗抢在占位控件之前完成装载，时序未命中）/ FAIL。本函数不向管道输出任何对象

@@ -83,7 +83,8 @@ $entryTable = [ordered]@{
     'AttachLink_InsertFolder'         = @{ mode = 'phase1' }
     'AttachLink_DeleteAttachment'     = @{ mode = 'phase1' }
     'AttachLink_InsertCrossRef'       = @{ mode = 'phase1' }
-    'AttachLink_ArchiveMigrate'       = @{ mode = 'phase1' }
+    'AttachLink_ArchiveMigrate'       = @{ mode = 'phase1' }   # v1.8.0 起不在菜单，Core 保留
+    'AttachLink_ArchiveWithReFiling'  = @{ mode = 'phase1' }   # v1.8.0：右键「归档（Re-Filing）」（零工作簿时早退）
     'AttachLink_UpdateVersion'        = @{ mode = 'phase1' }
     'AttachLink_SelfTest'             = @{ mode = 'phase1' }
     'AttachLink_GetVersion'           = @{ mode = 'phase1' }
@@ -117,6 +118,10 @@ $entryTable = [ordered]@{
     'AttachLink_FolderNoticeMark'     = @{ mode = 'phase2'; args = @('STR:C:\no-such-attach-dir', 'STR:insert') }   # R5：登记某入口对某附件夹已提示
     'AttachLink_FolderNoticeReset'    = @{ mode = 'phase2' }   # R5：清空提示记录
     'AttachLink_UpdateVersionCore'    = @{ mode = 'phase2'; args = @('ATTFILE', 'SRCFILE') }   # N-07：未登记基线 → 安全早退
+    'AttachLink_LedgerRegister'       = @{ mode = 'phase2'; args = @('RANGE', 'SRCFILE', 'STR:a.pdf') }   # v1.8.0：源文件台账单条登记（Re-Filing 对接；J1 上已有链接，同位置合并）
+    'AttachLink_TestPortablePath'     = @{ mode = 'phase2'; args = @('STR:C:\no-such-attach-dir\x.pdf') }   # v1.8.0：可移植路径纯函数
+    'AttachLink_ReFilingExe'          = @{ mode = 'phase2'; args = @('STR:C:\no-such-attach-dir') }   # v1.8.0：定位 Re-Filing（指定不存在的目录 → 空，不读真实安装目录）
+    'AttachLink_ReFilingLaunchCmd'    = @{ mode = 'phase2'; args = @('STR:C:\no-such-attach-dir', 'STR:C:\no-such-attach-dir') }   # v1.8.0：命令行拼接（不启动任何程序）
     'Auto_Close'                      = @{ mode = 'phase2' }   # 最后：注销菜单与快捷键
 }
 

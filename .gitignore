@@ -27,3 +27,9 @@ scripts/loader-prototype.ps1
 scripts/test-loader-prototype.ps1
 # 同事测试记录的投放目录（含用户名、计算机名、日志路径），不入库
 test-log/
+# 联合作者 YehOlt 的归档程序 Re-Filing：可执行文件与测试包不入库（15 MB / 1.7 MB）——
+# 构建时从 vendor\Re-Filing\ 或 shake-hand\ 取版本最高的 Re-Filing*.exe，或用 build\make-exe.ps1 -ReFilingExe 指定；
+# shake-hand\ 里的对接规格、示例与源码快照入库
+shake-hand/*.exe
+shake-hand/*.7z
+vendor/

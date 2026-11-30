@@ -75,7 +75,7 @@ $names = $ctrls | ForEach-Object { $_.Caption }
 Check (@($ctrls | Where-Object { $_.Caption -eq '插入附件链接（可多选）' }).Count -eq 1) '顶项1 插入附件链接'
 Check (@($ctrls | Where-Object { $_.Caption -eq '插入文件夹引用' }).Count -eq 1)       '顶项2 插入文件夹引用'
 Check (@($ctrls | Where-Object { $_.Caption -eq '插入底稿引用' }).Count -eq 1)        '顶项3 插入底稿引用'
-Check (@($ctrls | Where-Object { $_.Caption -eq '归档迁移（批量）' }).Count -eq 1)     '顶项4 归档迁移（v1.6.0 提级到一级）'
+Check (@($ctrls | Where-Object { $_.Caption -eq '归档（Re-Filing）' }).Count -eq 1)       '顶项4 归档（Re-Filing）（v1.8.0 起归档交给 Re-Filing）'
 $popManage = @($ctrls | Where-Object { $_.Caption -eq '附件管理' })[0]
 Check ($popManage.Type -eq 10 -and $popManage.Controls.Count -eq 5)          '子菜单「附件管理」=5 项'
 Check (@($popManage.Controls | Where-Object { $_.Caption -eq '附件清单 / 体检' }).Count -eq 1) '  含 体检'

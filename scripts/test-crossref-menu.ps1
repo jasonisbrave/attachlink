@@ -4,7 +4,7 @@
 # ---------------------------------------------------------------------
 # 覆盖（对应开发交接.md 第十节 R5/R6/10.3）：
 #   1  一级菜单顺序：插入附件链接（可多选）/ 插入文件夹引用 / 插入底稿引用 /
-#      归档迁移（批量）/ 附件管理（弹出式 Type 10）
+#      归档（Re-Filing）/ 附件管理（弹出式 Type 10）
 #   2  附件管理子项顺序与各 OnAction（清单/体检 → 断链修复 → 版本更新 →
 #      重命名链接显示名 → 附件删除）
 #   3  AttachLink_EnsureMenu 自愈调用后结构不变；无「归档」/ 一级「重命名」残留
@@ -99,21 +99,22 @@ try {
     $menu = Get-MenuSnapshot
     $caps = @($menu | ForEach-Object { $_.Caption })
     "    一级: $($caps -join ' | ')"
-    $expTop = @('插入附件链接（可多选）', '插入文件夹引用', '插入底稿引用', '归档迁移（批量）', '附件管理')
+    $expTop = @('插入附件链接（可多选）', '插入文件夹引用', '插入底稿引用', '归档（Re-Filing）', '附件管理')
     Check ($menu.Count -eq 5) '一级恰好 5 个 AttachLinkCtx 控件'
     $orderOk = ($menu.Count -eq 5)
     if ($orderOk) { for ($i = 0; $i -lt 5; $i++) { if ($menu[$i].Caption -ne $expTop[$i]) { $orderOk = $false } } }
-    Check $orderOk '一级标题顺序与 R6 定稿一致'
+    Check $orderOk '一级标题顺序与 v1.8.0 分工一致（插入 × 3 / 归档（Re-Filing）/ 附件管理）'
     $expOA = [ordered]@{
         '插入附件链接（可多选）' = 'AttachLink_Insert'
         '插入文件夹引用'         = 'AttachLink_InsertFolder'
         '插入底稿引用'           = 'AttachLink_InsertCrossRef'
-        '归档迁移（批量）'       = 'AttachLink_ArchiveMigrate'
+        '归档（Re-Filing）'      = 'AttachLink_ArchiveWithReFiling'
     }
     foreach ($k in $expOA.Keys) {
         $hits = @($menu | Where-Object { $_.Caption -eq $k })
         Check ($hits.Count -eq 1 -and $hits[0].OnAction -eq $expOA[$k]) "一级 OnAction：$k → $($expOA[$k])"
     }
+    Check (($menu | Where-Object { $_.Caption -eq '归档迁移（批量）' }).Count -eq 0) '「归档迁移（批量）」已不在菜单（v1.8.0 起归档交给 Re-Filing）'
     Check (($menu | Where-Object { $_.Caption -eq '归档' }).Count -eq 0)           '无旧「归档」子菜单残留'
     Check (($menu | Where-Object { $_.Caption -eq '重命名链接显示名' }).Count -eq 0) '一级无「重命名链接显示名」残留'
     Check (($menu | Where-Object { $_.Caption -eq '附件清单 / 体检' }).Count -eq 0)  '一级无「附件清单 / 体检」残留'

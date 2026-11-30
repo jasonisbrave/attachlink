@@ -13,8 +13,11 @@ AttachLink 安装器 —— 动作层（v1.6.0）
                        【信息】五种前缀的人读行；kind=ok/partial/fail，code=脚本退出码 0/10/1）
     check_update       检查更新（拉发布清单并与当前版本比较；不联网不安装）
     apply_update       一键更新（下载并校验新安装器 → 交接给新安装器安装；本进程随后退出）
-    testkit_start /    测试包配套（仅带 payload\testkit\TESTKIT_ON 标记的测试包）：一键安装结束后把记录工具放到
+ - testkit_start /    测试包配套（仅带 payload\testkit\TESTKIT_ON 标记的测试包）：一键安装结束后把记录工具放到
     testkit_stop       桌面并自动开始记录 / 卸载时停止记录；正式发布包里这两个函数不做任何事
+ - 附带工具：一键安装把内嵌的第三方 Re-Filing 工具装到 %LOCALAPPDATA%\Programs\AttachLink\Re-Filing\
+   （用户级，工具会自我更新故刻意不进 Program Files）并建开始菜单快捷方式；失败只记一行、不影响退出码；
+   一键卸载时随用户级一并移除快捷方式与目录（仅限确在预期位置之下才动手）。
 - 静默参数（供自动化验证 / 高级用户）：
     AttachLinkSetup.exe /install-all        一键安装（= /install 成功后接着 /deploy-elevated，成功后自动健康检查）
     AttachLinkSetup.exe /install            仅安装加载项（标准安装）
@@ -47,6 +50,7 @@ AttachLink 安装器 —— 动作层（v1.6.0）
   结果为「部分完成」而非全失败）。健康检查不改变 /install-all 的退出码，只把结论合并进标题与正文。
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -321,6 +325,14 @@ def install_all(outq) -> ActionResult:
     first = standard_install(outq, "［1/2］安装加载项（用户级）")
     if first.kind != OK:
         return first
+    # Re-Filing 第三方工具：随一键安装附带安装（非致命：结果只并进正文，绝不影响退出码，
+    # 也不打断后面的机器级部署——UAC 被取消时工具也已经装好）
+    rf_lines = []
+    try:
+        rf = install_refiling(outq)
+        rf_lines = rf.get("lines", [])
+    except Exception as e:  # noqa: BLE001
+        outq.put(f"\n[Re-Filing] 自身出错（不影响安装结果）：{e}\n")
     second = deploy_elevated(outq, "［2/2］部署鼎信诺环境（将弹出管理员授权，请点「是」）")
     if second.kind == OK:
         result = ActionResult(
@@ -355,6 +367,9 @@ def install_all(outq) -> ActionResult:
             f"机器级看门狗未能部署（退出码 {second.code}）。\n\n"
             "· 日常 Excel 里的加载项功能不受影响，重新打开 Excel 即可使用。\n"
             "· 需要在鼎信诺里编制底稿的同事：请把日志反馈给分发人。")
+    # Re-Filing 的安装结果只并入正文（成功一行 / 失败一行说明），不改变结论与退出码
+    for ln in rf_lines:
+        result.body += "\n" + ln
     # 安装后自动健康检查：等 15 秒心跳让看门狗完成首轮记录；自身出错只记一行，不影响安装结论与退出码
     try:
         hc = health_check(outq, heartbeat_wait_s=15)
@@ -392,6 +407,12 @@ def uninstall(outq) -> ActionResult:
         _uninstall_cleanup_tmp()
         body = ("用户级加载项与机器级看门狗均已卸载（按事实核验无残留）。\n\n"
                 "已打开的 Excel 会话里，右键菜单会保留到该会话关闭；重新打开 Excel 后不再出现。")
+        # Re-Filing 第三方工具随卸载移除（非致命：失败只记警告行，不影响卸载结论与退出码）
+        try:
+            for ln in uninstall_refiling(outq):
+                body += "\n" + ln
+        except Exception as e:  # noqa: BLE001
+            outq.put(f"\n[Re-Filing] 清理时出错（不影响卸载结果）：{e}\n")
         # 测试包配套：停止后台记录（只带 TESTKIT_ON 标记的测试包才有）；出错只记一行，不影响卸载结论
         try:
             note = testkit_stop(outq)
@@ -772,6 +793,165 @@ class _FileQueue:
         append_log_file(line.rstrip("\n"))
 
 
+# ---------------- Re-Filing 第三方工具（一键安装附带安装 / 卸载时移除；非致命步骤） ----------------
+# Re-Filing 是随包分发的第三方 PyInstaller 单文件 exe（无自己的安装器）：一键安装把它复制到
+# 用户级目录 %LOCALAPPDATA%\Programs\AttachLink\Re-Filing\（工具会自我更新——在自身旁边写新 exe，
+# 放 Program Files 会因权限失败，故刻意不进机器级部署），并建当前用户「开始菜单-程序」快捷方式。
+# 安装 / 卸载任何一步失败都只变成一行说明（绝不抛异常、绝不影响退出码），参照 testkit 钩子的模式。
+REFILING_PAYLOAD_SUBDIR = "refiling"
+REFILING_SHORTCUT_NAME = "AttachLink 归档（Re-Filing）.lnk"
+
+
+def _local_appdata() -> str:
+    """当前用户的 Local 目录；LOCALAPPDATA 读不到时退回 %USERPROFILE%\\AppData\\Local"""
+    return (os.environ.get("LOCALAPPDATA")
+            or os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")), "AppData", "Local"))
+
+
+def refiling_target_dir() -> str:
+    return os.path.join(_local_appdata(), "Programs", "AttachLink", "Re-Filing")
+
+
+def refiling_programs_dir() -> str:
+    """当前用户「开始菜单-程序」目录（尊重 APPDATA 重定向；读不到时退回 %USERPROFILE%\\AppData\\Roaming）"""
+    appdata = (os.environ.get("APPDATA")
+               or os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")), "AppData", "Roaming"))
+    return os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs")
+
+
+def _refiling_version_nums(name: str) -> tuple:
+    """文件名里的版本号组（逐组比较，缺位补 0）：Re-Filing_v0.1.0.exe < Re-Filing_v0.1.10.exe"""
+    nums = tuple(int(x) for x in re.findall(r"\d+", name))
+    return nums if nums else (0,)
+
+
+def _newest_refiling_name(names, mtimes=None) -> str:
+    """按文件名版本号组挑最新；版本并列时取修改时间较新的。names 为空返回空串。"""
+    best, best_key = "", None
+    for n in names:
+        m = 0.0
+        if mtimes is not None:
+            m = mtimes.get(n, 0.0)
+        key = (_refiling_version_nums(n), m)
+        if best_key is None or key[0] > best_key[0] or (key[0] == best_key[0] and key[1] > best_key[1]):
+            best, best_key = n, key
+    return best
+
+
+def _refiling_payload_exes(pdir: str) -> list:
+    """payload refiling\\ 目录下的 Re-Filing*.exe 文件名列表；目录不存在 / 不可读返回空表"""
+    d = os.path.join(pdir, REFILING_PAYLOAD_SUBDIR)
+    try:
+        return [f for f in os.listdir(d) if f.lower().startswith("re-filing") and f.lower().endswith(".exe")]
+    except OSError:
+        return []
+
+
+def _create_shortcut(lnk_path: str, target: str, workdir: str) -> bool:
+    """用 WScript.Shell 创建 .lnk 快捷方式（尽力而为）：成功 True；任何失败 False，不抛异常"""
+    esc = lambda s: str(s).replace("'", "''")
+    script = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut('" + esc(lnk_path) + "'); "
+              "$s.TargetPath = '" + esc(target) + "'; "
+              "$s.WorkingDirectory = '" + esc(workdir) + "'; "
+              "$s.Save()")
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace", timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and os.path.isfile(lnk_path)
+
+
+def install_refiling(outq, payload=None, target_dir=None, programs_dir=None, shortcut_creator=None) -> dict:
+    """一键安装附带步骤：把内嵌的 Re-Filing 工具复制到用户级目录，并按最新版本建开始菜单快捷方式。
+    返回 {"ok", "version", "exe", "dir", "lines"}：ok=False 或快捷方式失败都只是 lines 里的说明行，
+    绝不抛异常、绝不影响安装结论与退出码（调用方只把 lines 并进正文）。"""
+    lines = []
+    pdir = payload_dir() if payload is None else payload
+    names = _refiling_payload_exes(pdir)
+    tdir = refiling_target_dir() if target_dir is None else target_dir
+    exe, ver = "", ""
+    if not names:
+        lines.append("■ Re-Filing 未能安装：安装包内没有 Re-Filing 工具（不影响加载项本身）")
+    else:
+        try:
+            os.makedirs(tdir, exist_ok=True)
+            mtimes = {}
+            for n in names:
+                src = os.path.join(pdir, REFILING_PAYLOAD_SUBDIR, n)
+                dest = os.path.join(tdir, n)
+                try:
+                    shutil.copyfile(src, dest)
+                    mtimes[n] = os.path.getmtime(dest)
+                except OSError as e:
+                    # 文件被占用（工具正在运行）等复制失败：只报一行，继续处理其余文件
+                    lines.append(f"■ Re-Filing：{n} 复制失败（可能正被占用，不影响加载项本身）：{e}")
+            installed = [f for f in os.listdir(tdir)
+                         if f.lower().startswith("re-filing") and f.lower().endswith(".exe")]
+            newest = _newest_refiling_name(installed,
+                                           {f: os.path.getmtime(os.path.join(tdir, f)) for f in installed})
+            if newest:
+                exe = os.path.join(tdir, newest)
+                m = re.search(r"(\d+(?:\.\d+)*)", newest)
+                ver = m.group(1) if m else ""
+        except OSError as e:
+            exe = ""
+            lines.append(f"■ Re-Filing 未能安装：目标目录不可用（{e}）（不影响加载项本身）")
+    if exe:
+        lnk = os.path.join(refiling_programs_dir() if programs_dir is None else programs_dir,
+                           REFILING_SHORTCUT_NAME)
+        creator = shortcut_creator if shortcut_creator is not None else _create_shortcut
+        try:
+            ok_sc = bool(creator(lnk, exe, tdir))
+        except Exception as e:  # noqa: BLE001  快捷方式是尽力而为：失败只记警告行
+            ok_sc = False
+            lines.append(f"■ Re-Filing：快捷方式创建失败（不影响使用，可手动发送到桌面）：{e}")
+        if not ok_sc:
+            lines.append("■ Re-Filing：快捷方式未能创建（不影响使用，可手动发送到桌面）")
+        lines.insert(0, f"Re-Filing：已安装 v{ver}（{tdir}）")
+    elif not any(ln.startswith("■ Re-Filing 未能安装：") for ln in lines):
+        lines.insert(0, "■ Re-Filing 未能安装：工具未能复制到目标目录（不影响加载项本身）")
+    for ln in lines:
+        outq.put(ln + "\n")
+    return {"ok": bool(exe), "version": ver, "exe": exe, "dir": tdir, "lines": lines}
+
+
+def uninstall_refiling(outq, target_dir=None, programs_dir=None) -> list:
+    """卸载收尾：移除 Re-Filing 快捷方式与整个用户级目录（仅当目录确在
+    %LOCALAPPDATA%\\Programs\\AttachLink\\ 之下才动手，防环境变量被改坏后误删别处）。
+    失败只记警告行，绝不抛异常、不影响卸载结论与退出码。返回并入卸载正文的行。"""
+    lines = []
+    tdir = refiling_target_dir() if target_dir is None else target_dir
+    expected_parent = os.path.abspath(os.path.join(_local_appdata(), "Programs", "AttachLink"))
+    real = os.path.normcase(os.path.abspath(tdir))
+    parent = os.path.normcase(expected_parent + os.sep)
+    if not real.startswith(parent):
+        lines.append(f"■ Re-Filing：目录 {tdir} 不在预期位置（{expected_parent} 之下），未删除")
+        for ln in lines:
+            outq.put(ln + "\n")
+        return lines
+    lnk = os.path.join(refiling_programs_dir() if programs_dir is None else programs_dir,
+                       REFILING_SHORTCUT_NAME)
+    try:
+        if os.path.lexists(lnk):
+            os.remove(lnk)
+    except OSError as e:
+        lines.append(f"■ Re-Filing：快捷方式未能删除（不影响卸载结果）：{e}")
+    try:
+        if os.path.isdir(tdir):
+            shutil.rmtree(tdir)
+            lines.append("Re-Filing：已移除（目录）")
+    except OSError as e:
+        lines.append(f"■ Re-Filing：目录未能完全删除（可能文件正被占用，不影响卸载结果）：{e}")
+    for ln in lines:
+        outq.put(ln + "\n")
+    return lines
+
+
 def selfcheck() -> int:
     pdir = payload_dir()
     need = ["VERSION.txt", "dist\\AttachLink.xlam", "scripts\\setup.ps1", "scripts\\watchdog.ps1",
@@ -782,15 +962,19 @@ def selfcheck() -> int:
         need = need + testkit_payload_files()
         print("  （测试包：带测试记录工具，安装后自动开始记录）")
     missing = [n for n in need if not os.path.exists(os.path.join(pdir, n))]
+    # Re-Filing 工具按前缀核对（构建脚本带入的 exe 文件名带版本号，可能变化）：至少要有一个 Re-Filing*.exe
+    refiling_names = _refiling_payload_exes(pdir)
     ver = read_version()
     print(f"AttachLink v{ver}  payload={pdir}")
     for n in need:
         print(("  OK  " if n not in missing else "  缺失 ") + n)
+    print(("  OK  " if refiling_names else "  缺失 ") + "refiling\\Re-Filing*.exe"
+          + (f"（{refiling_names[0]}）" if refiling_names else ""))
     # 版本号读不到（文件在但内容为空 / 路径拼接错误）同样算自检失败——安装器标题、GUI 标题都依赖它
     if not ver or ver == "未知版本":
         print("  失败  版本号不可读（VERSION.txt 存在但读不到内容）")
         return 3
-    return 0 if not missing else 3
+    return 0 if (not missing and refiling_names) else 3
 
 
 CLI_ACTIONS = {
