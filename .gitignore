@@ -25,3 +25,5 @@ docs/
 scripts/research/
 scripts/loader-prototype.ps1
 scripts/test-loader-prototype.ps1
+# 同事测试记录的投放目录（含用户名、计算机名、日志路径），不入库
+test-log/
