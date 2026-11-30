@@ -883,6 +883,68 @@ Remove-Item $mDir -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item $mHive -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item $f2dir -Recurse -Force -ErrorAction SilentlyContinue
 
+# F2-6 install-elevated.ps1：计划任务登记后的回读核验 + 登记编排
+# 现场依据（2026-11-30，装了 360 的备用机）：Register-ScheduledTask -Force 报「Unspecified error」却没终止脚本，
+# v1.6.0 的旧任务（wscript + vbs、只有登录触发）原样留着且被禁用，部署却报了成功。
+$elText2 = Get-FunctionsText $elevPath @('Test-DeployedTaskConfig', 'Register-WatchdogTask')
+Check ($elText2.Contains('function Test-DeployedTaskConfig') -and $elText2.Contains('function Register-WatchdogTask')) 'F2-6 取到 install-elevated.ps1 的任务核验与登记编排函数'
+. ([scriptblock]::Create($elText2))
+$expExe = 'C:\Program Files\AttachLink\AttachLink.WatchdogLauncher.exe'
+$tgLogon = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+$tgRep = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
+$tgRep.Repetition.StopAtDurationEnd = $false
+function New-FakeTask([string]$Execute, [string]$Arguments = '', [string]$State = 'Running', [string]$RunLevel = 'Highest', [object[]]$Triggers = @($script:tgLogon, $script:tgRep)) {
+    [pscustomobject]@{ State = $State; Principal = [pscustomobject]@{ RunLevel = $RunLevel; UserId = 'x' }; Actions = @([pscustomobject]@{ Execute = $Execute; Arguments = $Arguments }); Triggers = $Triggers }
+}
+$good = New-FakeTask $expExe
+$old = New-FakeTask 'wscript.exe' ('"' + 'C:\Program Files\AttachLink\watchdog_launcher.vbs' + '"') 'Disabled' 'Highest' @($tgLogon)
+$v = Test-DeployedTaskConfig $good $expExe
+Check ($v.Ok -and $v.Detail -eq '') ('F2-6 核验：登记正确的任务 → 通过；实际 ' + $v.Detail)
+$v = Test-DeployedTaskConfig (New-FakeTask ('"' + $expExe + '"')) $expExe
+Check $v.Ok 'F2-6 核验：动作路径带引号也认（Trim 引号后比较）'
+$v = Test-DeployedTaskConfig (New-FakeTask $expExe '' 'Disabled') $expExe
+Check (-not $v.Ok -and $v.Detail.Contains('任务已被禁用')) 'F2-6 核验：State=Disabled → 不通过'
+$v = Test-DeployedTaskConfig (New-FakeTask $expExe 'x') $expExe
+Check (-not $v.Ok -and $v.Detail.Contains('带了参数')) 'F2-6 核验：动作带参数 → 不通过'
+$v = Test-DeployedTaskConfig (New-FakeTask 'C:\Elsewhere\AttachLink.WatchdogLauncher.exe') $expExe
+Check (-not $v.Ok -and $v.Detail.Contains('启动动作不是')) 'F2-6 核验：动作不在部署目录 → 不通过'
+$v = Test-DeployedTaskConfig (New-FakeTask $expExe '' 'Running' 'Limited') $expExe
+Check (-not $v.Ok -and $v.Detail.Contains('RunLevel=Limited')) 'F2-6 核验：不是最高权限 → 不通过'
+$v = Test-DeployedTaskConfig (New-FakeTask $expExe '' 'Running' 'Highest' @($tgLogon)) $expExe
+Check (-not $v.Ok -and $v.Detail.Contains('没有带重复间隔')) 'F2-6 核验：只有登录触发器（VBS 时代的任务）→ 不通过'
+$tgRepOff = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
+$tgRepOff.Enabled = $false
+$v = Test-DeployedTaskConfig (New-FakeTask $expExe '' 'Running' 'Highest' @($tgLogon, $tgRepOff)) $expExe
+Check (-not $v.Ok -and $v.Detail.Contains('没有带重复间隔')) 'F2-6 核验：时间触发器被禁用 → 不通过'
+$v = Test-DeployedTaskConfig $old $expExe
+Check (-not $v.Ok -and $v.Detail.Contains('任务已被禁用') -and $v.Detail.Contains('启动动作不是') -and $v.Detail.Contains('带了参数') -and $v.Detail.Contains('没有带重复间隔')) ('F2-6 核验：360 备用机上的旧任务（禁用 + wscript + 参数 + 只有登录触发）→ 四条问题都报出；实际 ' + $v.Detail)
+$v = Test-DeployedTaskConfig @($good, $good) $expExe
+Check (-not $v.Ok -and $v.Detail.Contains('同名任务有 2 个')) 'F2-6 核验：同名任务两个 → 不通过'
+$v = Test-DeployedTaskConfig $null $expExe
+Check (-not $v.Ok -and $v.Detail -eq '读不到计划任务') 'F2-6 核验：读不到任务 → 不通过'
+
+function Invoke-FakeRegister([int[]]$RegFailAt = @(), [bool]$UnregFail = $false, [object[]]$Answers = @()) {
+    # 登记编排的假 cmdlet：RegFailAt 里的第 N 次登记抛错；Answers 是每次回读返回的任务（用完后重复最后一个）
+    $script:f26reg = 0; $script:f26unreg = 0; $script:f26get = 0
+    $r = Register-WatchdogTask -TaskName 'T' -Action $null -Triggers @($tgLogon, $tgRep) -Principal $null -Settings $null -ExpectedExe $expExe `
+        -Register { param($n, $a, $t, $p, $s) $script:f26reg++; if ($RegFailAt -contains $script:f26reg) { throw 'Unspecified error' } } `
+        -Unregister { param($n) $script:f26unreg++; if ($UnregFail) { throw 'Access is denied' } } `
+        -GetTask { param($n) $i = [Math]::Min($script:f26get, $Answers.Count - 1); $script:f26get++; ,@($Answers[$i]) } 6>$null
+    return [pscustomobject]@{ Result = $r; Reg = $script:f26reg; Unreg = $script:f26unreg }
+}
+$x = Invoke-FakeRegister -Answers @($good)
+Check ($x.Result.Ok -and -not $x.Result.AttemptedRecreate -and $x.Reg -eq 1 -and $x.Unreg -eq 0) 'F2-6 登记：一次成功且回读一致 → 不删旧任务、不重建'
+$x = Invoke-FakeRegister -RegFailAt @(1) -Answers @($old, $good)
+Check ($x.Result.Ok -and $x.Result.AttemptedRecreate -and $x.Reg -eq 2 -and $x.Unreg -eq 1 -and ($x.Result.Errors -join ' ').Contains('Unspecified error')) ('F2-6 登记：更新旧任务报错 → 删旧任务重建后一致；错误留痕（' + ($x.Result.Errors -join ' | ') + '）')
+$x = Invoke-FakeRegister -Answers @($old, $good)
+Check ($x.Result.Ok -and $x.Result.AttemptedRecreate -and $x.Reg -eq 2 -and $x.Unreg -eq 1 -and $x.Result.Errors.Count -eq 0) 'F2-6 登记：登记没报错但任务被改回旧样子（安全软件回滚）→ 照样删旧任务重建'
+$x = Invoke-FakeRegister -RegFailAt @(1, 2) -Answers @($old)
+Check (-not $x.Result.Ok -and $x.Reg -eq 2 -and $x.Unreg -eq 1 -and $x.Result.Detail.Contains('任务已被禁用') -and $x.Result.Errors.Count -eq 2) 'F2-6 登记：两次都失败 → Ok=False 并带核对详情与两条错误（调用方据此 exit 13）'
+$x = Invoke-FakeRegister -RegFailAt @(1) -UnregFail $true -Answers @($old, $old)
+Check (-not $x.Result.Ok -and $x.Unreg -eq 1 -and ($x.Result.Errors -join ' ').Contains('Access is denied')) 'F2-6 登记：旧任务删不掉（安全软件保护）→ Ok=False，删除失败留痕'
+$x = Invoke-FakeRegister -RegFailAt @(1, 2) -Answers @()
+Check (-not $x.Result.Ok) 'F2-6 登记：两次都失败且读不到任务 → Ok=False'
+
 # ---------------------------------------------------------------------
 # 公共：被测看门狗（独立日志）与真实 Excel 实例
 $trusted = $XlamPath

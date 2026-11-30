@@ -120,7 +120,7 @@ function Get-MachineUninstallResidue([string]$Task, [string]$Dir,
     $residue = @()
     $taskHit = @(& $GetTask $Task)
     if ($taskHit.Count -gt 0) {
-        $residue += "计划任务：$Task（任务仍存在；处置：管理员 PowerShell 执行 Unregister-ScheduledTask -TaskName '$Task' -Confirm:`$false）"
+        $residue += "计划任务：$Task（任务仍存在——删除没有成功，可能是安全软件在保护它；处置：先退出安全软件，再以管理员 PowerShell 执行 Unregister-ScheduledTask -TaskName '$Task' -Confirm:`$false）"
     }
     if (& $TestDir $Dir) {
         $residue += "部署目录：$Dir（目录仍存在，可能被占用；处置：关闭全部 Excel 后重新运行卸载，仍失败请手动删除该目录）"
@@ -136,6 +136,62 @@ function Get-MachineUninstallResidue([string]$Task, [string]$Dir,
         $residue += ('看门狗进程仍在运行（pid ' + (($wd | ForEach-Object { $_.ProcessId }) -join '、') + '）；处置：结束这些进程或重启后重新运行卸载')
     }
     return $residue
+}
+
+function Test-DeployedTaskConfig($Task, [string]$ExpectedExe) {
+    # 计划任务登记后的回读核验，规则与 scripts\healthcheck.ps1 的 Test-TaskConfig 相同（两份脚本各自内嵌在
+    # 安装器里，不能互相引用，改动要同步）：没被禁用 + 最高权限 + 动作是指定路径的启动器且不带参数 +
+    # 登录触发器 + 带重复间隔且启用的非登录触发器。返回 @{ Ok = bool; Detail = string }。
+    # 现场依据（2026-11-30，装了 360 的机器）：Register-ScheduledTask -Force 报「Unspecified error」却没有终止
+    # 脚本，旧任务原样留着（还被前面的 Disable-ScheduledTask 禁用了），部署却报了成功。
+    if (-not $Task) { return @{ Ok = $false; Detail = '读不到计划任务' } }
+    if (@($Task).Count -ne 1) { return @{ Ok = $false; Detail = ('同名任务有 {0} 个' -f @($Task).Count) } }
+    $problems = @()
+    try { if ("$($Task.State)" -eq 'Disabled') { $problems += '任务已被禁用（State=Disabled）' } } catch {}
+    try { if ("$($Task.Principal.RunLevel)" -ne 'Highest') { $problems += "RunLevel=$($Task.Principal.RunLevel)（期望 Highest）" } } catch { $problems += 'Principal.RunLevel 读不到' }
+    $exe = ''; $arg = ''
+    try { $exe = ([string]$Task.Actions[0].Execute).Trim().Trim('"'); $arg = ([string]$Task.Actions[0].Arguments).Trim() } catch {}
+    if (-not $exe -or ($exe -ine $ExpectedExe.Trim().Trim('"'))) { $problems += "启动动作不是 $ExpectedExe（实际：$exe）" }
+    if ($arg) { $problems += "启动动作带了参数（$arg）" }
+    $logon = $false; $timeRepeat = $false
+    try {
+        foreach ($tr in @($Task.Triggers)) {
+            $isLogon = (($tr.PSObject.TypeNames -join ' ') -match 'LogonTrigger')
+            $trEnabled = $true
+            try { if ($tr.Enabled -eq $false) { $trEnabled = $false } } catch {}
+            if ($isLogon -and $trEnabled) { $logon = $true }
+            $hasRepeat = $false
+            try { $rep = $tr.Repetition; if ($rep -and ("$([string]$rep.Interval)").Trim()) { $hasRepeat = $true } } catch {}
+            if ($hasRepeat -and -not $isLogon -and $trEnabled) { $timeRepeat = $true }
+        }
+    } catch {}
+    if (-not $logon) { $problems += '没有启用的登录触发器' }
+    if (-not $timeRepeat) { $problems += '没有带重复间隔且启用的非登录触发器（每 5 分钟重复兜底）' }
+    return @{ Ok = ($problems.Count -eq 0); Detail = ($problems -join '；') }
+}
+
+function Register-WatchdogTask([string]$TaskName, $Action, [object[]]$Triggers, $Principal, $Settings, [string]$ExpectedExe,
+        [scriptblock]$Register = { param($n, $a, $t, $p, $s) Register-ScheduledTask -TaskName $n -Action $a -Trigger $t -Principal $p -Settings $s -Force -ErrorAction Stop | Out-Null },
+        [scriptblock]$Unregister = { param($n) Unregister-ScheduledTask -TaskName $n -Confirm:$false -ErrorAction Stop | Out-Null },
+        [scriptblock]$GetTask = { param($n) @(Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue) },
+        [scriptblock]$Verify = { param($task, $exe) Test-DeployedTaskConfig $task $exe }) {
+    # 登记计划任务 + 回读核验。更新既有任务出错、或登记后核对不符时，退而「删除同名旧任务 → 重新登记」
+    # 再核对一次（旧任务可能处在更新不了的状态；VBS 时代的老任务尤其如此）。
+    # 返回 @{ Ok; Detail; AttemptedRecreate; Errors }：核不过必须让部署失败（调用方 exit 13），不能再报成功。
+    $errors = @()
+    try { & $Register $TaskName $Action $Triggers $Principal $Settings } catch { $errors += ('登记：' + $_.Exception.Message) }
+    $tasks = @(& $GetTask $TaskName)
+    $v = & $Verify $tasks $ExpectedExe
+    if ($v.Ok) { return @{ Ok = $true; Detail = ''; AttemptedRecreate = $false; Errors = $errors } }
+    Write-Host ('  计划任务登记后核对不符：' + $v.Detail)
+    if ($errors.Count) { Write-Host ('  登记时系统返回：' + (($errors | Select-Object -Unique) -join '；')) }
+    Write-Host '  更新既有任务没有成功，改为：删除同名旧任务后重新登记…'
+    try { & $Unregister $TaskName } catch { $errors += ('删除旧任务：' + $_.Exception.Message) }
+    try { & $Register $TaskName $Action $Triggers $Principal $Settings } catch { $errors += ('重新登记：' + $_.Exception.Message) }
+    $tasks = @(& $GetTask $TaskName)
+    $v = & $Verify $tasks $ExpectedExe
+    if ($v.Ok) { return @{ Ok = $true; Detail = ''; AttemptedRecreate = $true; Errors = $errors } }
+    return @{ Ok = $false; Detail = ([string]$v.Detail); AttemptedRecreate = $true; Errors = $errors }
 }
 
 # =====================================================================
@@ -242,7 +298,20 @@ if ($MyInvocation.InvocationName -ne '.') {
         $settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
             -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
             -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($triggerLogon, $triggerRepeat) -Principal $principal -Settings $settings -Force | Out-Null
+        # 登记 + 回读核验（2026-11-30 起必须核验：装了 360 的机器上登记报错却被当成成功，旧任务留着、看门狗没在跑）
+        $launcherPath = Join-Path $machineDir 'AttachLink.WatchdogLauncher.exe'
+        $reg = Register-WatchdogTask -TaskName $taskName -Action $action -Triggers @($triggerLogon, $triggerRepeat) -Principal $principal -Settings $settings -ExpectedExe $launcherPath
+        if (-not $reg.Ok) {
+            Write-Host ''
+            Write-Host '✗ 计划任务没能登记成预期的样子——鼎信诺环境部署失败（现在没有看门狗在运行，鼎信诺里不会出现右键菜单）。'
+            Write-Host ('  核对结果：' + $reg.Detail)
+            if ($reg.Errors.Count) { Write-Host ('  系统返回：' + (($reg.Errors | Select-Object -Unique) -join '；')) }
+            Write-Host '  多半是安全软件（如 360）拦截了对计划任务的修改或创建。处置：把本安装器和 C:\Program Files\AttachLink'
+            Write-Host '  加入安全软件的信任区（或先暂时退出安全软件），然后重新「一键安装」；仍不行请把日志发给维护者。'
+            exit 13
+        }
+        Write-Host '  计划任务登记后核对一致（启动器位于部署目录、不带参数、最高权限、登录触发 + 每 5 分钟重复、未被禁用）。'
+        if ($reg.AttemptedRecreate) { Write-Host '  既有任务更新不了，已删除同名旧任务后重新登记。' }
         # 回读登记账户并明示（提权账户 ≠ 交互用户时的「假部署」要能一眼看穿）
         try { Write-Host ("  任务登记账户 : " + [string](Get-ScheduledTask -TaskName $taskName).Principal.UserId) } catch {}
         # 重复兜底有没有排上：有时间才是排上了（为空 = 没有任何下一次触发，健康检查的 machine.task 会报）
@@ -253,7 +322,8 @@ if ($MyInvocation.InvocationName -ne '.') {
         } catch {}
 
         # ---- 4) 立即启动（无需注销重登）----
-        Start-ScheduledTask -TaskName $taskName
+        try { Start-ScheduledTask -TaskName $taskName -ErrorAction Stop }
+        catch { Write-Host ("  启动任务时系统返回：" + $_.Exception.Message + "（可能是安全软件拦截；请运行健康检查）") }
         Start-Sleep -Seconds 2
         $state = (Get-ScheduledTask -TaskName $taskName).State
 

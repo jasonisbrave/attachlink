@@ -392,6 +392,18 @@ try {
     # 只读核验：注入的注册表值原样未动
     Check ((Get-ItemProperty -LiteralPath "$officeRoot\16.0\Excel\Options").OPEN1 -eq '"AttachLink.xlam"') 'G1 只读：OPEN 值运行后原样'
 
+    # --- 场景 1a-2（2026-11-30 现场）：安装器日志里只有健康检查自己上一轮的那句「…没有 [结果] 行…」，
+    #     不能被当成「最近结论」逐次嵌套；只认行首 [结果] ---
+    $origSetupLog = [IO.File]::ReadAllText("$g\AttachLinkSetup.log")
+    [IO.File]::WriteAllText("$g\AttachLinkSetup.log", "【信息】diag.setuplog 安装器日志里没有 [结果] 行（可能尚未跑过安装动作）`r`n【信息】diag.setuplog 安装器日志最近结论：【信息】diag.setuplog 安装器日志里没有 [结果] 行（可能尚未跑过安装动作）`r`n", [Text.UTF8Encoding]::new($false))
+    $out1a = @(& powershell -NoProfile -ExecutionPolicy Bypass -File $hcPath `
+        -LogPath $gLog -PayloadDir $payloadDir -OfficeRootKey $officeRoot `
+        -TaskName 'AttachLinkHealthTest-NoSuchTask' -MachineDir $machineDir)
+    $p1a = Parse-HcOutput $out1a
+    $setup1a = @($p1a.Items | Where-Object { $_.Id -eq 'diag.setuplog' } | Select-Object -First 1)
+    Check ($setup1a.Count -eq 1 -and $setup1a[0].Status -eq 'info' -and $setup1a[0].Message -eq '安装器日志里没有 [结果] 行（可能尚未跑过安装动作）') ('G1a diag.setuplog：日志里只有健康检查自己的旧输出 → 仍报「没有 [结果] 行」，不逐次嵌套（实际：' + $(if ($setup1a.Count) { $setup1a[0].Message } else { '无' }) + '）')
+    [IO.File]::WriteAllText("$g\AttachLinkSetup.log", $origSetupLog, [Text.UTF8Encoding]::new($false))
+
     # --- 场景 1b：部署目录残留旧启动器 watchdog_launcher.vbs → machine.files 仍 ok，文案提示「旧启动器」 ---
     [IO.File]::WriteAllText("$machineDir\watchdog_launcher.vbs", 'dummy-legacy-vbs', [Text.UTF8Encoding]::new($false))
     $out1b = @(& powershell -NoProfile -ExecutionPolicy Bypass -File $hcPath `

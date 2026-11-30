@@ -505,7 +505,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             } elseif ($cfg.Ok) {
                 Write-Hc 'machine.task' 'ok' ("计划任务在位（登录触发 + 每 5 分钟重复兜底、最高权限、启动器指向 $MachineDir）" + $stateNote)
             } else {
-                Write-Hc 'machine.task' 'warn' ("计划任务存在但配置与预期不符：" + $cfg.Detail + $stateNote) '重新「一键安装」修正任务配置'
+                Write-Hc 'machine.task' 'warn' ("计划任务存在但配置与预期不符：" + $cfg.Detail + $stateNote) ('重新「一键安装」修正任务配置；反复出现多半是安全软件（如 360）拦截了对计划任务的修改——把安装器与 C:\Program Files\AttachLink 加入安全软件的信任区后再试')
             }
         }
 
@@ -709,7 +709,9 @@ if ($MyInvocation.InvocationName -ne '.') {
             Write-Hc 'diag.setuplog' 'info' '未找到安装器日志（AttachLinkSetup.log）——尚未跑过安装动作时属正常'
         } else {
             $resultLines = @()
-            try { $resultLines = @(Get-LogLines $setupLog | Where-Object { $_ -match '\[结果\]' } | Select-Object -Last 1) } catch {}
+            # 只认行首的 [结果]（安装器各动作的结论行）。不能用「含 [结果]」：本项自己那句「安装器日志里没有 [结果] 行」
+            # 也含这四个字，单独运行 / 反复运行健康检查时会被当成上一次的结论，逐次嵌套（2026-11-30 现场）
+            try { $resultLines = @(Get-LogLines $setupLog | Where-Object { $_ -match '^\s*\[结果\]' } | Select-Object -Last 1) } catch {}
             if ($resultLines.Count -gt 0) {
                 $rl = [string]$resultLines[0]
                 if ($rl.Length -gt 200) { $rl = $rl.Substring(0, 200) }

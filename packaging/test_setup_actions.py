@@ -709,6 +709,23 @@ r, q = run_patched(sa.install_all, fake)
 check(r.kind == sa.PARTIAL and r.code == 12 and "其他管理员账户" in r.title,
       "install_all 第二步 exit 12 → PARTIAL / 12 /「使用了其他管理员账户授权」文案")
 
+# ---------------- 2026-11-30 现场（装了 360 的备用机）：计划任务登记后核对不符 → install-elevated.ps1 exit 13 ----------------
+# 此前登记报错也被当成成功（「一键安装完成」+ 健康检查一项需留意），而看门狗根本没有在跑
+with contextlib.redirect_stdout(io.StringIO()):
+    fake = _ScriptRunner([("E", 13)]).make()
+    r, q = run_patched(sa.deploy_elevated, fake)
+check(r.kind == sa.FAIL and r.code == 13 and "计划任务没能登记" in r.title and "安全软件" in r.body and r.hint == sa._HINTS[13],
+      "单独部署 exit 13 → FAIL / 13 /「计划任务没能登记成预期的样子」，正文与提示指向安全软件")
+fake, _hc = with_install_and_hc([0, 13], HC_OK_LINES, 0)
+r, q = run_patched(sa.install_all, fake)
+check(r.kind == sa.PARTIAL and r.code == 13 and "计划任务没能登记" in r.title
+      and "日常使用 Excel 里的加载项功能不受影响" in r.body and "信任区" in r.body,
+      "install_all 第二步 exit 13 → PARTIAL / 13：不再报「一键安装完成」，正文说明安全软件处置")
+fake, _hc = with_install_and_hc([0, 13], HC_FAIL_LINES, 10)
+r, q = run_patched(sa.install_all, fake)
+check(r.kind == sa.PARTIAL and r.code == 13 and r.title.startswith("加载项已安装"),
+      "install_all exit 13 + 健康 fail → 仍 PARTIAL / 13，标题保持（不被健康检查改写成「安装完成」）")
+
 
 
 # ---------------- v1.6.0（R3）：图形界面日志快照写到旧安装器所在目录 ----------------

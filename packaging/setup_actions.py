@@ -40,6 +40,7 @@ AttachLink 安装器 —— 动作层（v1.6.0）
 - 退出码：0 成功；2 Excel 在运行（安装）/ 卸载预检未通过（Excel 在运行或加载项文件被占用，卸载未执行）；
   3 安装包不完整；8 卸载未完全成功（机器级残留或 UAC 取消）；9 加载项列表清理未完全成功（仅登记残留）；
   10 卸载未完全成功（用户级有残留清单）；12 鼎信诺环境未部署（使用了其他管理员账户授权）；
+  13 鼎信诺环境未部署（计划任务登记后核对不符，多半是安全软件拦截）；
   1223 UAC 被取消；20 有新版本（/check-update）；21 检查更新失败；22 一键更新失败；
   1 其他失败（含健康检查脚本自身出错）。健康检查的 10 = 有 fail（仅 /healthcheck 与安装后的自动检查）。
   /install-all 任一步失败即返回该步退出码（第一步失败不会继续第二步；第二步失败时用户级已装好，
@@ -63,6 +64,7 @@ _LOOPBACK_HOSTS = {"127.0.0.1", "localhost"}
 # 结果类别：成功 / 部分完成（用户级已装好，机器级未完成）/ 失败
 OK, PARTIAL, FAIL = "ok", "partial", "fail"
 UAC_CANCELLED = 1223
+TASK_REGISTER_FAILED = 13   # install-elevated.ps1：计划任务登记后核对不符（安全软件拦截 / 更新不了旧任务）
 
 _HINTS = {
     2: "请先关闭所有 Excel（含鼎信诺）后重试",
@@ -71,6 +73,8 @@ _HINTS = {
     9: "加载项列表登记未能完全清理，请关闭所有 Excel 后重新运行卸载；详见日志里的警告",
     10: "卸载未完全成功（有残留），请关闭所有 Excel / WPS 表格后重新运行卸载，仍失败则按清单手动处理",
     12: "请用当前登录账户的管理员身份重新授权；如果当前账户不是管理员，请联系维护者",
+    13: "计划任务没能登记成预期的样子，多半是安全软件（如 360）拦截了对计划任务的修改或创建："
+        "请把本安装器和 C:\\Program Files\\AttachLink 加入安全软件的信任区（或先暂时退出安全软件）后重新「一键安装」；仍不行请把日志发给维护者",
     21: "未能获取最新版本信息，可稍后重试，或手动到 https://github.com/jasonisbrave/attachlink/releases 下载",
     22: "自动更新未完成，可重试一次，或手动到 https://github.com/jasonisbrave/attachlink/releases 下载",
 }
@@ -305,6 +309,10 @@ def deploy_elevated(outq, label: str = "") -> ActionResult:
                             "当前登录的用户登录时不会启动，鼎信诺环境对当前用户无效。\n\n"
                             "请用当前登录账户的管理员身份重新授权；如果当前账户不是管理员，请联系维护者。",
                             _HINTS[12])
+    if code == TASK_REGISTER_FAILED:
+        return ActionResult(FAIL, code, "鼎信诺环境未部署（计划任务没能登记成预期的样子）",
+                            "计划任务登记后与预期不符，看门狗没有在运行。\n\n" + _HINTS[13] + "。",
+                            _HINTS[13])
     return _failed(code, f"鼎信诺环境部署失败（退出码 {code}）", "机器级看门狗未能部署。")
 
 
@@ -335,6 +343,12 @@ def install_all(outq) -> ActionResult:
             "· 日常使用 Excel 里的加载项功能不受影响，重新打开 Excel 即可。\n"
             "· 需要在鼎信诺里编制底稿的同事：请用当前登录账户的管理员身份重新运行「一键安装」；"
             "如果当前账户不是管理员，请联系维护者。")
+    elif second.code == TASK_REGISTER_FAILED:
+        result = ActionResult(
+            PARTIAL, TASK_REGISTER_FAILED, "加载项已安装，鼎信诺环境未部署（计划任务没能登记成预期的样子）",
+            "计划任务登记后与预期不符，看门狗没有在运行——多半是安全软件拦截了对计划任务的修改或创建。\n\n"
+            "· 日常使用 Excel 里的加载项功能不受影响，重新打开 Excel 即可。\n"
+            "· 需要在鼎信诺里编制底稿的同事：" + _HINTS[13] + "。")
     else:
         result = ActionResult(
             PARTIAL, second.code, "加载项已安装，鼎信诺环境部署失败",
