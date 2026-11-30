@@ -45,7 +45,7 @@ try {
     '--- 0) 版本 ---'
     $ver = [string]$xl.Run('AttachLink_GetVersion')
     $expectVer = [regex]::Match([IO.File]::ReadAllText($basSrc, [Text.Encoding]::UTF8), 'ATTACHLINK_VERSION As String = "([0-9.]+)"').Groups[1].Value
-    Check ($ver -eq '1.8.0' -and $expectVer -eq '1.8.0') "GetVersion=1.8.0（实际 $ver，源码 $expectVer）"
+    Check ($ver -eq '1.8.1' -and $expectVer -eq '1.8.1') "GetVersion=1.8.1（实际 $ver，源码 $expectVer）"
 
     '--- 1) 定位 Re-Filing：取版本最高的 Re-Filing*.exe ---'
     $r = [string]$xl.Run('AttachLink_ReFilingExe', "$base\no-such-dir")

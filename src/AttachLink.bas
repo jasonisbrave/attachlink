@@ -61,6 +61,10 @@ Public Const HOTKEY_INDEX As String = "^+k"     ' Ctrl+Shift+K
 Public Const INDEX_SHEET_NAME As String = "附件清单"
 
 ' 版本号（单一事实源：安装器/看门狗日志/支持排障都以此为准；语义化递增）
+' 1.8.1：预研基础·源文件更新同步（不发版；联合作者 YehOlt 的 Issue #3）——体检时按源文件台账比对【登记路径上的
+'       源文件】与附件副本：源文件已被新版覆盖 →「■ 源文件已更新」（橙色）；副本已被同步但基线未登记（Re-Filing）→
+'       「待登记更替」；右键体检后确认即一键走受控替换流程（链接地址不变、基线版本 +1、更替时间留痕、不另存副本），
+'       无对话框核心 AttachLink_SyncSourceUpdatesCore 供自动化；登记路径失效的跳过并在汇总里说明
 ' 1.8.0：预研基础·Re-Filing 整合（不发版）——分工（维护者 2026-11-30 定）：AttachLink 负责插入附件与附件管理，
 '       归档附件由 Re-Filing 承担。第一步「源文件台账」：每建立一个链接（插入附件链接 / 插入文件夹引用 / 插入底稿引用）
 '       把「单元格 → 原始源文件」并进 <附件夹>\_history\RFsource_ledger.json（docs[].cells[].at = 底稿!工作表!单元格 →
@@ -116,7 +120,7 @@ Public Const INDEX_SHEET_NAME As String = "附件清单"
 ' 1.2.1：风险处置（Issue #1）——看门狗父进程白名单（配置化默认开放）+ 装载版本日志
 ' 1.2.0：文件夹引用（复制入附件夹+夹内基线）/ 重命名链接显示名 / 插入对话框记忆上次源目录 / 右键菜单二级化
 ' ■ 发布流程约定：版本发布（GitHub Release + git push）必须先经用户确认
-Public Const ATTACHLINK_VERSION As String = "1.8.0"
+Public Const ATTACHLINK_VERSION As String = "1.8.1"
 '=====================================================================
 
 Private Const MENU_TAG As String = "AttachLinkCtx"
@@ -127,6 +131,11 @@ Private Const LEDGER_DIR As String = "_history"
 Private Const LEDGER_FILE As String = "RFsource_ledger.json"
 ' 台账最近一次写入失败的原因（LedgerLoad / LedgerSave 写入，调用方带进提示；"" = 最近一次成功）
 Private lastLedgerError As String
+' v1.8.1（Issue #3）源文件更新同步：候选种类与本会话内经同步更替过的附件（键 = 附件夹内相对子路径小写 → 源文件修改时间），
+' 清单「更替记录」据此注明「源文件更新」
+Private Const SYNC_SRC_CHANGED As Long = 1     ' 副本完好、源文件内容已变 → 用源文件替换副本
+Private Const SYNC_ALREADY As Long = 2         ' 副本已是源文件当前内容、基线未登记 → 只登记更替
+Private syncMarks As Object
 ' 通用 JSON 解析 / 输出的会话状态（单线程使用；每次 JsonParse 复位，JsonDump 复位 jOut）
 Private jText As String
 Private jPos As Long
@@ -707,7 +716,23 @@ Public Sub AttachLink_BuildIndex()
                "请先把底稿另存到本地磁盘或局域网共享盘后再体检。", vbExclamation, "AttachLink"
         Exit Sub
     End If
-    MsgBox AttachLink_BuildIndexCore(wb), vbInformation, "AttachLink 附件清单"
+    Dim msg As String
+    msg = AttachLink_BuildIndexCore(wb)
+    MsgBox msg, vbInformation, "AttachLink 附件清单"
+    ' v1.8.1（Issue #3）：体检发现登记路径上的源文件已变化 → 确认后一键同步（受控替换流程）
+    Dim plan As String
+    On Error Resume Next
+    plan = AttachLink_SyncSourceUpdatesCore(wb)                 ' 只比对，不改动
+    If Err.Number <> 0 Then
+        Err.Clear
+        plan = ""
+    End If
+    On Error GoTo Fail
+    If Left$(plan, 3) <> "失败：" And InStr(plan, "登记路径上的文件发生变化 ") > 0 Then
+        If MsgBox(plan & vbCrLf & vbCrLf & "是否现在同步？", vbYesNo + vbQuestion, "AttachLink 同步源文件更新") = vbYes Then
+            MsgBox AttachLink_SyncSourceUpdatesCore(wb, 1), vbInformation, "AttachLink 同步源文件更新"
+        End If
+    End If
     Exit Sub
 Fail:
     Application.ScreenUpdating = True
@@ -769,6 +794,13 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
     Dim baseBroken As Boolean, baseErrText As String
     baseBroken = (baseStatus = 2)
     baseErrText = lastBaselineError
+    ' v1.8.1（Issue #3）：按台账比对【登记路径上的源文件】与附件副本——只产出候选清单供本清单标注与汇总，
+    ' 不改动任何文件（执行走 AttachLink_SyncSourceUpdatesCore）。基线损坏时无从判断，不做
+    Dim syncCands As Collection, syncStale As Long, syncUnavail As Long, syncNote As String
+    Dim syncOk As Boolean, syncShown As Long
+    Set syncCands = New Collection
+    syncOk = False
+    syncShown = 0
 
     ' O-06：改动运行环境前保存进入时的原值，取消/失败出口按原值还原
     Dim prevScreenUpdating As Boolean
@@ -795,6 +827,8 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
         End If
     End If
 
+    ' v1.8.1：比对放在受保护检查之后（只读，不改动任何文件）
+    If Not baseBroken Then syncOk = SyncPlan(wb, fso, attachDir, base, syncCands, syncStale, syncUnavail, syncNote)
     Application.ScreenUpdating = False
     Dim wsIdx As Object
     Set wsIdx = GetOrCreateIndexSheet(wb)
@@ -960,13 +994,23 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
                                     cellF = "■ 内容变更"
                                     changedCnt = changedCnt + 1
                                 End If
-                                ' 更替记录：版本 >=2 的附件显式备注最近一次替换动作（审计留痕）
-                                If IsNumeric(meta(1)) Then
-                                    If CLng(meta(1)) >= 2 Then
-                                        cellG = "v" & (CLng(meta(1)) - 1) & "→v" & meta(1) & " " & meta(3)
+                                    ' 更替记录：版本 >=2 的附件显式备注最近一次替换动作（审计留痕）；v1.8.1：本会话内经同步的注明来源
+                                    If IsNumeric(meta(1)) Then
+                                        If CLng(meta(1)) >= 2 Then
+                                            cellG = "v" & (CLng(meta(1)) - 1) & "→v" & meta(1) & " " & meta(3) & SyncMarkNote(key)
+                                        End If
                                     End If
-                                End If
                             End If
+                            End If
+                            ' v1.8.1（Issue #3）：登记路径上的源文件已变化 → 内容基线列标注
+                            If syncOk Then
+                                If SyncCandKind(syncCands, key) = SYNC_SRC_CHANGED Then
+                                    cellF = cellF & " ■ 源文件已更新"
+                                    syncShown = syncShown + 1
+                                ElseIf SyncCandKind(syncCands, key) = SYNC_ALREADY Then
+                                    cellF = cellF & "（与源文件当前内容一致，待登记更替）"
+                                    syncShown = syncShown + 1
+                                End If
                             End If
                         Else
                             wsIdx.Cells(r, 5).Value = "断链"
@@ -975,7 +1019,11 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
                             brokenCnt = brokenCnt + 1
                         End If
                         wsIdx.Cells(r, 6).Value = cellF
-                        If Left$(cellF, 6) = "■ 内容变更" Or Left$(cellF, 6) = "■ 基线损坏" Then
+                        If InStr(cellF, "■ 源文件已更新") > 0 Then
+                            ' v1.8.1：副本完好、源文件已变——橙色提示（不是篡改红字），确认后同步
+                            wsIdx.Cells(r, 6).Font.Color = RGB(192, 102, 0)
+                            wsIdx.Cells(r, 6).Font.Bold = True
+                        ElseIf Left$(cellF, 6) = "■ 内容变更" Or Left$(cellF, 6) = "■ 基线损坏" Then
                             wsIdx.Cells(r, 6).Font.Color = RGB(192, 0, 0)
                             wsIdx.Cells(r, 6).Font.Bold = True
                         ElseIf Left$(cellF, 2) = "一致" Or Left$(cellF, 3) = "已登记" Then
@@ -1013,7 +1061,7 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
     Else
         wsIdx.Cells(r + 1, 1).Value = "合计 " & total & " 个附件：正常 " & (total - brokenCnt) & _
             "，断链 " & brokenCnt & IIf(brokenCnt > 0, "（可用右键菜单「附件断链修复」处理）", "") & _
-            IIf(changedCnt > 0, "，内容变更 " & changedCnt, "")
+            IIf(changedCnt > 0, "，内容变更 " & changedCnt, "") & IIf(syncShown > 0, "，源文件已更新 " & syncShown, "")
         wsIdx.Cells(r + 1, 1).Font.Bold = True
     End If
 
@@ -1058,6 +1106,14 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
             msg = msg & "，内容基线全部一致。"
         End If
     End If
+    ' v1.8.1（Issue #3）：登记路径上的源文件已变化 → 提示；右键体检的界面包装随后询问是否同步
+    If syncShown > 0 Then
+        msg = msg & vbCrLf & "■ 登记路径上的文件发生变化 " & syncCands.Count & " 个（" & SyncCandNames(syncCands) & "）：" & _
+               "源文件已被新版覆盖，或副本已被同步但未登记更替。下一步会询问是否同步——按受控替换流程处理" & _
+               "（链接地址不变、基线版本 +1、记下更替时间，不另存副本）。"
+    End If
+    If syncStale > 0 Then msg = msg & vbCrLf & "登记路径失效 " & syncStale & " 个（源文件被移动、改名或删除，已跳过）。"
+    If Not syncOk Then msg = msg & vbCrLf & "■ " & syncNote
     If absCnt > 0 Then
         msg = msg & "，绝对路径未归一化 " & absCnt & " 个。" & vbCrLf & _
               "这些链接保存时未能归一化为相对路径，工作表受保护或只读时会发生；搬移底稿后会断链，解除保护后重新保存（Ctrl+S）即可自动修正。"
@@ -5652,6 +5708,432 @@ Private Function Utf8Bytes(ByVal text As String) As Byte()
     ReDim Preserve out(1 To k - 1)
     Utf8Bytes = out
 End Function
+'==================== 源文件更新同步（Issue #3，v1.8.1）====================
+' 场景（联合作者 YehOlt 的 Issue #3）：编制阶段桌面上的源文件被同路径覆盖成新版，附件夹里的副本与基线
+' 还是旧版，体检照样绿字「一致 v1」；重新插入会另存成 名(2).pdf，想真正替换只能逐个走「附件版本更新」。
+' 做法：体检时按源文件台账（_history\RFsource_ledger.json）比对【登记路径上的源文件】与附件副本——
+'   · 副本完好而源文件内容已变 →「源文件已更新」：确认后用源文件当前内容替换副本；
+'   · 副本与基线不符、但恰是源文件当前内容（Re-Filing 同步过）→「待登记更替」：确认后只登记、不动文件；
+'   · 其余与基线不符的仍是「■ 内容变更」（真篡改或来源不明），不碰；
+'   · 登记路径失效（源文件被移动、改名或删除）→ 跳过、汇总里说明，不报错。
+' 两类候选都走同一条受控替换流程：链接地址不变、基线版本 +1、记下更替时间（清单「更替记录」留痕）、
+' 不另存副本；台账条目原地更新 hash / size / mtime / synced（key 与 recorded 不变）。
+' 边界：只能判断登记路径上的文件有没有变，文件挪了位置就找不到，要手动重新选文件。
+' 预筛只比大小与修改时间（一次 GetFileAttributesExW），对不上才算哈希——体检不会因此变慢。
+' 比对只产出候选清单，不改动任何文件；执行由 AttachLink_SyncSourceUpdatesCore(apply:=1) 完成（无对话框），
+' 右键「附件清单 / 体检」的界面包装在体检后询问是否同步。
+
+' 本会话内经同步更替过的附件（键 = 附件夹内相对子路径小写 → 源文件修改时间）
+Private Function SyncMarksD() As Object
+    If syncMarks Is Nothing Then Set syncMarks = CreateObject("Scripting.Dictionary")
+    Set SyncMarksD = syncMarks
+End Function
+
+' 清单「更替记录」的后缀：本会话内经同步更替的注明来源
+Private Function SyncMarkNote(ByVal key As String) As String
+    If syncMarks Is Nothing Then Exit Function
+    If syncMarks.Exists(key) Then SyncMarkNote = "（源文件更新，经同步）"
+End Function
+
+' 引用位置里有没有本底稿的（at 以「底稿名!」开头）
+Private Function SyncRefInDoc(ByVal it As Object, ByVal fname As String) As Boolean
+    Dim refs As Collection, r As Variant
+    Set refs = ObjColl(it, "refs")
+    For Each r In refs
+        If InStr(1, CStr(r), fname & "!", vbTextCompare) = 1 Then
+            SyncRefInDoc = True
+            Exit Function
+        End If
+    Next r
+End Function
+
+' 按副本名找台账条目：优先「本底稿引用且哈希与基线一致」，其次「哈希与基线一致」，再次任意同名；文件夹条目不参与
+Private Function SyncFindItem(ByVal items As Collection, ByVal archName As String, ByVal fname As String, _
+                              ByVal baseHash As String) As Object
+    Dim pass As Long, i As Long, v As Variant, it As Object
+    Dim hitHash As Boolean, hitRef As Boolean
+    For pass = 1 To 3
+        For i = 1 To items.Count
+            CollGet items, i, v
+            If VarType(v) = vbObject Then
+                Set it = v
+                If StrComp(JsonStr(JsonGet(it, "kind")), "dir", vbTextCompare) <> 0 Then
+                    If StrComp(JsonStr(JsonGet(it, "arch")), archName, vbTextCompare) = 0 Then
+                        hitHash = (StrComp(JsonStr(JsonGet(it, "hash")), baseHash, vbTextCompare) = 0)
+                        hitRef = SyncRefInDoc(it, fname)
+                        If (pass = 1 And hitHash And hitRef) Or (pass = 2 And hitHash) Or (pass = 3) Then
+                            Set SyncFindItem = it
+                            Exit Function
+                        End If
+                    End If
+                End If
+            End If
+        Next i
+    Next pass
+End Function
+
+' 源文件的大小 / 修改时间与台账登记的是否不同（不同才需要算哈希）
+Private Function SyncSigChanged(ByVal sizeText As String, ByVal mtimeText As String, ByVal it As Object) As Boolean
+    Dim sLedger As String, mLedger As String
+    sLedger = JsonStr(JsonGet(it, "size"))
+    mLedger = JsonStr(JsonGet(it, "mtime"))
+    If StrComp(sLedger, sizeText, vbTextCompare) <> 0 Then
+        SyncSigChanged = True
+    ElseIf IsNumeric(mLedger) And IsNumeric(mtimeText) Then
+        SyncSigChanged = (Abs(CDbl(mLedger) - CDbl(mtimeText)) > 0.001)
+    Else
+        SyncSigChanged = True
+    End If
+End Function
+
+' 文件修改时间的本地可读形式（给人看的比对列表用）
+Private Function SyncMtimeText(ByVal fso As Object, ByVal p As String) As String
+    On Error Resume Next
+    SyncMtimeText = Format$(fso.GetFile(p).DateLastModified, "yyyy-mm-dd hh:nn:ss")
+    Err.Clear
+End Function
+
+' 比对登记路径上的源文件与附件副本，产出候选清单；不改动任何文件。
+' cands：Collection，元素 Array(副本完整路径, 源文件完整路径, 种类, 副本名, 源修改时间, 副本修改时间,
+'                                   基线旧哈希, 同步后哈希, 基线键, 基线版本)
+' 返回 True = 比对完成（没有台账也算完成：1.8.0 之前插入的附件无从比对）；台账读不了返回 False，note 带原因
+Private Function SyncPlan(ByVal wb As Object, ByVal fso As Object, ByVal attachDir As String, ByVal base As Object, _
+                          ByVal cands As Collection, ByRef staleCnt As Long, ByRef unavailCnt As Long, _
+                          ByRef note As String) As Boolean
+    On Error GoTo Fail
+    note = ""
+    staleCnt = 0
+    unavailCnt = 0
+    If Not fso.FileExists(LedgerPath(attachDir)) Then
+        SyncPlan = True
+        Exit Function
+    End If
+    Dim root As Object
+    Set root = LedgerLoad(fso, LedgerPath(attachDir), wb.Path)
+    If root Is Nothing Then
+        note = "源文件台账无法读取（" & lastLedgerError & "），本次未比对登记路径"
+        Exit Function
+    End If
+    Dim items As Collection
+    Set items = ObjColl(root, "items")
+    If items.Count = 0 Then
+        SyncPlan = True
+        Exit Function
+    End If
+    Dim ws As Object, hl As Object, seen As Object, it As Object
+    Dim linkPath As String, key As String, srcPath As String, meta() As String
+    Dim copyHash As String, baseHash As String, srcHash As String, sizeText As String, mtimeText As String
+    Dim kind As Long
+    Set seen = CreateObject("Scripting.Dictionary")
+    For Each ws In wb.Worksheets
+        If StrComp(ws.Name, INDEX_SHEET_NAME, vbTextCompare) <> 0 Then
+            For Each hl In ws.Hyperlinks
+                If IsAttachmentLink(hl, fso, wb.Path) Then
+                    linkPath = fso.GetAbsolutePathName(ResolveLinkPath(fso, wb.Path, hl.Address))
+                    If fso.FileExists(linkPath) Then
+                        If IsSubPathOf(linkPath, attachDir) Then
+                            key = LCase$(Mid$(linkPath, Len(attachDir) + 2))
+                            If Not seen.Exists(key) Then
+                                seen(key) = True                     ' 多个单元格引用同一副本：只比对一次
+                                If base.Exists(key) Then
+                                    Set it = SyncFindItem(items, fso.GetFileName(linkPath), wb.Name, Split(base(key), "|")(0))
+                                    If Not it Is Nothing Then
+                                        srcPath = ExpandPortable(JsonStr(JsonGet(it, "path")))
+                                        If Len(srcPath) = 0 Or Not fso.FileExists(srcPath) Then
+                                            staleCnt = staleCnt + 1    ' 登记路径失效：跳过、汇总里说明，不报错
+                                        Else
+                                            meta = Split(base(key), "|")
+                                            baseHash = meta(0)
+                                            copyHash = HashFileCached(linkPath)
+                                            If Len(copyHash) = 0 Then
+                                                unavailCnt = unavailCnt + 1
+                                            ElseIf Not FileSig(srcPath, sizeText, mtimeText) Then
+                                                unavailCnt = unavailCnt + 1
+                                            Else
+                                                kind = 0
+                                                srcHash = ""
+                                                If StrComp(copyHash, baseHash, vbTextCompare) = 0 Then
+                                                    ' 副本完好：源文件大小与修改时间都没变就不必算哈希
+                                                    If SyncSigChanged(sizeText, mtimeText, it) Then
+                                                        srcHash = HashFileCached(srcPath)
+                                                        If Len(srcHash) = 0 Then
+                                                            unavailCnt = unavailCnt + 1
+                                                        ElseIf StrComp(srcHash, baseHash, vbTextCompare) <> 0 Then
+                                                            kind = SYNC_SRC_CHANGED
+                                                        End If
+                                                    End If
+                                                Else
+                                                    ' 副本与基线不符：恰是源文件当前内容（Re-Filing 同步过）→ 待登记更替；
+                                                    ' 否则仍是「■ 内容变更」，不碰
+                                                    srcHash = HashFileCached(srcPath)
+                                                    If Len(srcHash) > 0 Then
+                                                        If StrComp(srcHash, copyHash, vbTextCompare) = 0 Then kind = SYNC_ALREADY
+                                                    End If
+                                                End If
+                                                If kind <> 0 Then
+                                                    If kind = SYNC_ALREADY Then srcHash = copyHash
+                                                    cands.Add Array(linkPath, srcPath, kind, fso.GetFileName(linkPath), _
+                                                                    SyncMtimeText(fso, srcPath), SyncMtimeText(fso, linkPath), _
+                                                                    baseHash, srcHash, key, CLng(Val(meta(1))))
+                                                End If
+                                            End If
+                                        End If
+                                    End If
+                                End If
+                            End If
+                        End If
+                    End If
+                End If
+            Next hl
+        End If
+    Next ws
+    SyncPlan = True
+    Exit Function
+Fail:
+    note = "比对登记路径时出错（" & Err.Description & "）"
+    SyncPlan = False
+End Function
+
+' 某基线键是否在候选清单里；返回种类（0 = 不是候选）
+Private Function SyncCandKind(ByVal cands As Collection, ByVal key As String) As Long
+    Dim i As Long, it As Variant
+    For i = 1 To cands.Count
+        it = cands(i)
+        If StrComp(CStr(it(8)), key, vbTextCompare) = 0 Then
+            SyncCandKind = CLng(it(2))
+            Exit Function
+        End If
+    Next i
+End Function
+
+Private Function SyncCandNames(ByVal cands As Collection) As String
+    Dim i As Long, it As Variant, names As String
+    For i = 1 To cands.Count
+        it = cands(i)
+        names = names & "、" & CStr(it(3))
+    Next i
+    SyncCandNames = Mid$(names, 2)
+End Function
+
+' 候选清单的人读文本（体检汇总、界面提示共用）
+Private Function SyncPlanText(ByVal cands As Collection, ByVal staleCnt As Long, ByVal unavailCnt As Long, ByVal note As String) As String
+    Dim i As Long, it As Variant, n1 As Long, n2 As Long, buf As String, msg As String
+    For i = 1 To cands.Count
+        it = cands(i)
+        If CLng(it(2)) = SYNC_SRC_CHANGED Then
+            n1 = n1 + 1
+            buf = buf & vbCrLf & "· " & CStr(it(3)) & "：源文件 " & CStr(it(4)) & "，副本 " & CStr(it(5))
+        Else
+            n2 = n2 + 1
+            buf = buf & vbCrLf & "· " & CStr(it(3)) & "：副本已是源文件当前内容（待登记更替），源文件 " & CStr(it(4)) & "，副本 " & CStr(it(5))
+        End If
+    Next i
+    If cands.Count = 0 Then
+        msg = "无需同步：登记路径上的源文件与附件副本一致。"
+    Else
+        msg = "登记路径上的文件发生变化 " & cands.Count & " 个（源文件已更新 " & n1 & " 个、副本已同步待登记 " & n2 & " 个）：" & buf & vbCrLf & _
+              "同步将走受控替换流程：链接地址不变、基线版本 +1、记下更替时间，不另存副本。"
+    End If
+    If staleCnt > 0 Then msg = msg & vbCrLf & "登记路径失效 " & staleCnt & " 个（源文件被移动、改名或删除，已跳过）。"
+    If unavailCnt > 0 Then msg = msg & vbCrLf & "校验不可用 " & unavailCnt & " 个（文件读不了，已跳过）。"
+    If Len(note) > 0 Then msg = msg & vbCrLf & note
+    SyncPlanText = msg
+End Function
+
+' 执行一个候选的受控替换：源已更新 → 源文件经同目录临时文件校验后安全替换副本；待登记 → 不动文件。
+' 两种都：基线版本 +1、记下更替时间（登记时间不变）；台账条目原地更新。返回 "ok" 或「失败：…」
+Private Function SyncOne(ByVal fso As Object, ByVal attachDir As String, ByVal base As Object, _
+                         ByVal items As Collection, ByRef it As Variant) As String
+    On Error GoTo Fail
+    Dim copyPath As String, srcPath As String, kind As Long, key As String, newHash As String, oldHash As String
+    copyPath = CStr(it(0))
+    srcPath = CStr(it(1))
+    kind = CLng(it(2))
+    key = CStr(it(8))
+    newHash = CStr(it(7))
+    oldHash = CStr(it(6))
+    ' 复核：基线仍登记着计划时的旧哈希（计划与执行之间可能被别的操作改过）
+    If Not base.Exists(key) Then
+        SyncOne = "失败：基线登记已不存在，请重新体检"
+        Exit Function
+    End If
+    If StrComp(Split(base(key), "|")(0), oldHash, vbTextCompare) <> 0 Then
+        SyncOne = "失败：基线已被别的操作改动，请重新体检"
+        Exit Function
+    End If
+    Dim tmpPath As String, hTmp As String
+    If kind = SYNC_SRC_CHANGED Then
+        ' 与「附件版本更新」同一套安全契约：临时文件 → 校验一致 → 安全替换；任何失败都不动原副本
+        tmpPath = copyPath & ".synctmp"
+        On Error Resume Next
+        If fso.FileExists(tmpPath) Then fso.DeleteFile tmpPath, True
+        Err.Clear
+        fso.CopyFile srcPath, tmpPath, False
+        If Err.Number <> 0 Then
+            SyncOne = "失败：源文件复制失败（" & Err.Description & "），原附件与基线未改动"
+            Err.Clear
+            fso.DeleteFile tmpPath, True
+            Err.Clear
+            Exit Function
+        End If
+        hTmp = Sha256File(tmpPath)
+        If Len(hTmp) = 0 Or StrComp(hTmp, newHash, vbTextCompare) <> 0 Then
+            fso.DeleteFile tmpPath, True
+            Err.Clear
+            SyncOne = "失败：源文件在同步过程中又发生了变化，已跳过（请重新体检）"
+            Exit Function
+        End If
+        On Error GoTo Fail
+        If Not ReplaceFileSafely(fso, tmpPath, copyPath) Then
+            On Error Resume Next
+            fso.DeleteFile tmpPath, True
+            Err.Clear
+            SyncOne = "失败：替换副本失败（" & lastBaselineError & "），原附件与基线未改动"
+            Exit Function
+        End If
+    End If
+    Dim meta() As String, tCreate As String
+    meta = Split(base(key), "|")
+    tCreate = meta(2)
+    If Len(tCreate) = 0 Then tCreate = Format$(Now, "yyyy-mm-dd hh:nn")
+    base(key) = newHash & "|" & (CLng(meta(1)) + 1) & "|" & tCreate & "|" & Format$(Now, "yyyy-mm-dd hh:nn")
+    Dim m As Object
+    Set m = SyncMarksD()
+    m(key) = CStr(it(4))
+    ' 台账条目：原地更新 hash / size / mtime / synced（key、recorded 不变）。条目的哈希可能是旧值（AttachLink 登记）
+    ' 也可能是新值（Re-Filing 同步时已更新），两种都认
+    Dim j As Long, v As Variant, itm As Object, sizeText As String, mtimeText As String
+    For j = 1 To items.Count
+        CollGet items, j, v
+        If VarType(v) = vbObject Then
+            Set itm = v
+            If StrComp(JsonStr(JsonGet(itm, "arch")), CStr(it(3)), vbTextCompare) = 0 Then
+                If StrComp(JsonStr(JsonGet(itm, "hash")), oldHash, vbTextCompare) = 0 Or _
+                   StrComp(JsonStr(JsonGet(itm, "hash")), newHash, vbTextCompare) = 0 Then
+                    If FileSig(srcPath, sizeText, mtimeText) Then
+                        itm("size") = Array(sizeText)
+                        itm("mtime") = Array(mtimeText)
+                    End If
+                    itm("hash") = newHash
+                    itm("synced") = IsoLocalNow()
+                    itm("status") = "active"
+                End If
+            End If
+        End If
+    Next j
+    SyncOne = "ok"
+    Exit Function
+Fail:
+    SyncOne = "失败：" & Err.Description
+End Function
+
+' 源文件更新同步核心（无对话框，供界面包装与自动化直调）。
+' apply = 0（默认）：只比对，返回候选清单文本，不改动任何文件；
+' apply = 1：对比对出的候选逐个走受控替换（失败隔离，不中断整批），返回执行结果。
+' 「失败：」前缀 = 未执行
+Public Function AttachLink_SyncSourceUpdatesCore(ByVal wb As Object, Optional ByVal apply As Long = 0) As String
+    If coreBusy Then
+        AttachLink_SyncSourceUpdatesCore = "失败：已有操作正在进行。"
+        Exit Function
+    End If
+    coreBusy = True
+    Err.Clear
+    On Error Resume Next
+    AttachLink_SyncSourceUpdatesCore = SyncCoreInner(wb, apply)
+    If Err.Number <> 0 Then
+        AttachLink_SyncSourceUpdatesCore = "失败：AttachLink_SyncSourceUpdatesCore - " & Err.Description
+        Err.Clear
+    End If
+    On Error GoTo 0
+    coreBusy = False
+End Function
+
+Private Function SyncCoreInner(ByVal wb As Object, ByVal apply As Long) As String
+    On Error GoTo Fail
+    If wb Is Nothing Then
+        SyncCoreInner = "失败：未提供工作簿。"
+        Exit Function
+    End If
+    If Len(wb.Path) = 0 Then
+        SyncCoreInner = "失败：底稿尚未保存。"
+        Exit Function
+    End If
+    If IsWebPathWorkbook(wb) Then
+        SyncCoreInner = "失败：底稿保存在网页路径（SharePoint/OneDrive 网页版），无法比对本地源文件。"
+        Exit Function
+    End If
+    Dim fso As Object
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    Dim attachDir As String
+    attachDir = fso.GetAbsolutePathName(wb.Path & "\" & ATTACH_FOLDER_NAME)
+    ResetHashCache
+    Dim baseStatus As Long, baseRO As Boolean, base As Object
+    Set base = LoadBaselineEx(fso, attachDir, baseStatus, baseRO)
+    If baseStatus = 2 Then
+        SyncCoreInner = "失败：基线文件损坏（" & lastBaselineError & "），不执行同步。请先人工核对或重建基线。"
+        Exit Function
+    End If
+    Dim cands As Collection, staleCnt As Long, unavailCnt As Long, note As String, okPlan As Boolean
+    Set cands = New Collection
+    okPlan = SyncPlan(wb, fso, attachDir, base, cands, staleCnt, unavailCnt, note)
+    If Not okPlan Then
+        SyncCoreInner = "失败：" & note
+        Exit Function
+    End If
+    If apply = 0 Or cands.Count = 0 Then
+        SyncCoreInner = SyncPlanText(cands, staleCnt, unavailCnt, note)
+        Exit Function
+    End If
+    If baseRO Then
+        SyncCoreInner = "失败：基线含更新版本字段，本版不能登记更替（不会覆盖该基线）。请升级 AttachLink。"
+        Exit Function
+    End If
+    Dim p As String, root As Object
+    p = LedgerPath(attachDir)
+    Set root = LedgerLoad(fso, p, wb.Path)
+    If root Is Nothing Then
+        SyncCoreInner = "失败：源文件台账无法读取（" & lastLedgerError & "），未做任何改动"
+        Exit Function
+    End If
+    Dim items As Collection
+    Set items = ObjColl(root, "items")
+    Dim i As Long, it As Variant, res As String, doneCnt As Long, failCnt As Long, failList As String, lines As String
+    For i = 1 To cands.Count
+        it = cands(i)
+        Progress "同步源文件更新 " & i & "/" & cands.Count & "：" & CStr(it(3))
+        res = SyncOne(fso, attachDir, base, items, it)
+        If Left$(res, 3) = "失败：" Then
+            failCnt = failCnt + 1
+            failList = failList & "  " & CStr(it(3)) & "：" & Mid$(res, 4) & vbCrLf
+        Else
+            doneCnt = doneCnt + 1
+            lines = lines & vbCrLf & "· " & CStr(it(3)) & " v" & CStr(it(9)) & "→v" & (CLng(it(9)) + 1) & _
+                    IIf(CLng(it(2)) = SYNC_ALREADY, "（副本已是源文件当前内容，已登记更替）", "（已用源文件当前内容替换）")
+        End If
+    Next i
+    On Error Resume Next
+    Application.StatusBar = False
+    On Error GoTo Fail
+    Dim persistNote As String
+    If doneCnt > 0 Then
+        If Not SaveBaseline(fso, attachDir, base) Then
+            persistNote = vbCrLf & "■ 基线写入失败（" & lastBaselineError & "）：" & BaselinePersistNote(lastBaselineError) & _
+                          "。体检会把这些附件标为「■ 内容变更」，请重新运行体检。"
+        End If
+        If Not LedgerSave(fso, p, root, wb.Path) Then
+            persistNote = persistNote & vbCrLf & "■ 源文件台账写入失败（" & lastLedgerError & "）。"
+        End If
+    End If
+    SyncCoreInner = "已同步 " & doneCnt & " 个附件（受控替换：链接地址不变、基线版本 +1、已记更替时间，未另存副本）：" & lines & _
+                    IIf(failCnt > 0, vbCrLf & "失败 " & failCnt & " 个：" & vbCrLf & failList, "") & _
+                    IIf(staleCnt > 0, vbCrLf & "登记路径失效 " & staleCnt & " 个（已跳过）。", "") & persistNote
+    Exit Function
+Fail:
+    On Error Resume Next
+    Application.StatusBar = False
+    SyncCoreInner = "失败：同步源文件更新时出错 - " & Err.Description
+End Function
+
 '============================ 内部辅助 ================================
 ' 递归体检文件夹内全部文件的基线：缺失键登记 v1（dirty 置位）；哈希不一致计入 badCnt；
 ' 哈希失败或目录遍历失败计入 failCnt（调用方显示「校验不可用」，不得显示「一致」）

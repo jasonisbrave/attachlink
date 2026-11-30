@@ -122,6 +122,7 @@ $entryTable = [ordered]@{
     'AttachLink_TestPortablePath'     = @{ mode = 'phase2'; args = @('STR:C:\no-such-attach-dir\x.pdf') }   # v1.8.0：可移植路径纯函数
     'AttachLink_ReFilingExe'          = @{ mode = 'phase2'; args = @('STR:C:\no-such-attach-dir') }   # v1.8.0：定位 Re-Filing（指定不存在的目录 → 空，不读真实安装目录）
     'AttachLink_ReFilingLaunchCmd'    = @{ mode = 'phase2'; args = @('STR:C:\no-such-attach-dir', 'STR:C:\no-such-attach-dir') }   # v1.8.0：命令行拼接（不启动任何程序）
+    'AttachLink_SyncSourceUpdatesCore' = @{ mode = 'phase2'; args = @('WB') }   # v1.8.1：源文件更新同步，只比对不改动
     'Auto_Close'                      = @{ mode = 'phase2' }   # 最后：注销菜单与快捷键
 }
 
@@ -240,6 +241,13 @@ try {
         "OK   AttachLink_NotifyNormalizeFailure(WB)"
     } catch {
         Check $false "AttachLink_NotifyNormalizeFailure(WB) 调用失败：$($_.Exception.Message)"
+    }
+    try {
+        # v1.8.1：apply=1 的执行路径——夹具里源文件未变、没有候选，走到「无需同步」出口，不改动任何文件
+        $null = $xl.Run('AttachLink_SyncSourceUpdatesCore', $wb, 1)
+        "OK   AttachLink_SyncSourceUpdatesCore(WB, apply=1)"
+    } catch {
+        Check $false "AttachLink_SyncSourceUpdatesCore(WB, apply=1) 调用失败：$($_.Exception.Message)"
     }
 
     '--- modal：必然弹模态框的入口（子进程 + 超时判定已编译） ---'

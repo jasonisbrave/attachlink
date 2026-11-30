@@ -211,7 +211,7 @@ try {
     $ver = [string]$xl.Run('AttachLink_GetVersion')
     $basText = [IO.File]::ReadAllText($basSrc, [Text.Encoding]::UTF8)
     $expectVer = [regex]::Match($basText, 'ATTACHLINK_VERSION As String = "([0-9.]+)"').Groups[1].Value
-    Check ($ver -eq '1.8.0' -and $expectVer -eq '1.8.0') "GetVersion=1.8.0（实际 $ver，源码 $expectVer）"
+    Check ($ver -eq '1.8.1' -and $expectVer -eq '1.8.1') "GetVersion=1.8.1（实际 $ver，源码 $expectVer）"
 
     '--- 1) 首次插入（一批两文件）：位置 / 字节样式 / 结构 ---'
     $s = [string]$xl.Run('AttachLink_InsertCore', "$srcA|$srcB", $ws.Range('A1:B1'))
