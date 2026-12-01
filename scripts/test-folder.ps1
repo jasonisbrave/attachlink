@@ -1,6 +1,11 @@
 ﻿# =====================================================================
-# AttachLink v1.2.0 功能测试：文件夹引用 / 菜单二级化 / 文件夹行体检
-# + 修复批 V1：同名文件夹绝不覆盖（复用 / 整夹另存 名(2) 五场景）
+# AttachLink 文件夹引用功能测试（2.0 引用模型）
+# ---------------------------------------------------------------------
+# 覆盖：文件夹引用去复制化（链接直指原文件夹 + 台账 dir 条目，无副本无基线）
+#       → 引用模型下的清单体检覆盖：手工构建自包含夹具（附件夹副本 + 基线），
+#         文件夹行体检 / 篡改红字 / G 列串行防护 / 外部文件夹提示（读侧逻辑未变，回归保留）
+#       → 右键菜单结构 → 路径防护（根目录 / 附件夹内自引用 / # 文件夹名拒绝）
+#       → 重复引用幂等（同一条目不重复登记）
 # 用法：powershell -ExecutionPolicy Bypass -File test-folder.ps1
 # 注意：含中文，必须 UTF-8 with BOM。
 # =====================================================================
@@ -11,6 +16,7 @@ $wbDir = "$base\proj"
 $attDir = "$wbDir\$attach"
 $srcRoot = "$base\src\合同扫描件"
 $xlam = Join-Path $PSScriptRoot '..\dist\AttachLink.xlam'
+$ledger = "$attDir\_history\RFsource_ledger.json"
 $baseline = "$attDir\_attachlink_baseline.csv"
 
 Remove-Item $base -Recurse -Force -ErrorAction SilentlyContinue
@@ -29,20 +35,42 @@ $wb.SaveAs("$wbDir\main.xlsx", 51)
 
 $ok = $true
 function Check($cond, $label) { if (-not $cond) { $script:ok = $false; "FAIL: $label" } else { "pass: $label" } }
+function Read-Ledger { Get-Content $ledger -Encoding UTF8 -Raw | ConvertFrom-Json }
+function SrcKey([string]$p) {
+    $h = [Security.Cryptography.SHA256]::Create()
+    try { return (($h.ComputeHash([IO.File]::ReadAllBytes($p)) | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $h.Dispose() }
+}
 
-'--- 1) 插入文件夹引用核心（复制 + 基线登记） ---'
+'--- 1) 插入文件夹引用核心（引用模型：不复制、无基线；台账 dir 条目） ---'
 $summary = $xl.Run('AttachLink_InsertFolderCore', $srcRoot)
 $summary1 = $summary -replace "`r`n", ' | '
 "    $summary1"
-Check (Test-Path "$attDir\合同扫描件\购销合同.pdf")            '文件已复制入附件夹'
-Check (Test-Path "$attDir\合同扫描件\2023\发票.pdf")           '子目录结构保留'
-Check (Test-Path $baseline)                                    '基线文件生成'
-$bl = Get-Content $baseline -Encoding UTF8
-Check (($bl -match [regex]::Escape('合同扫描件\购销合同.pdf')).Count -ge 1)  '根文件已登记基线'
-Check (($bl -match [regex]::Escape('合同扫描件\2023\发票.pdf')).Count -ge 1) '子目录文件已登记基线（相对子路径键）'
+Check ($summary1 -like '*链接指向*' -and $summary1 -like "*$srcRoot*")       '汇总「链接指向」为源文件夹绝对路径'
+Check (-not (Test-Path "$attDir\合同扫描件"))                                 '未复制：附件夹内无副本文件夹'
+Check (-not (Test-Path $baseline))                                           '未生成内容基线（基线改由归档侧生成）'
+# UI 接续（与 AttachLink_InsertFolder 末段一致）：链接放进首格 + 登记台账
+$null = $wb.Worksheets.Item(1).Hyperlinks.Add($wb.Worksheets.Item(1).Cells.Item(1,1), $srcRoot, '', '合同扫描件')
+$recErr = $xl.Run('AttachLink_LedgerRegister', $wb.Worksheets.Item(1).Range('A1'), $srcRoot, '合同扫描件')
+Check ($recErr -eq '')                                                       '台账登记成功（dir 条目）'
+Check (Test-Path $ledger)                                                    '台账已建立（附件夹仅 _history 骨架）'
+$led1 = Read-Ledger
+$dirItem = @($led1.items | Where-Object { $_.key -like 'dir:*' })[0]
+Check ($null -ne $dirItem -and $dirItem.kind -eq 'dir')                      '台账 dir 条目（kind=dir，hash 为空）'
+if ($srcRoot.StartsWith($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase)) {
+    Check ($dirItem.path -like '%USERPROFILE%*src\合同扫描件')               'dir 条目 path 为可移植占位符形式（同 Re-Filing rf_store_path）'
+} else {
+    Check ($dirItem.path -ieq $srcRoot)                                      'dir 条目 path = 源文件夹绝对路径'
+}
 
-'--- 2) 清单体检测文件夹行 ---'
-$null = $wb.Worksheets.Item(1).Hyperlinks.Add($wb.Worksheets.Item(1).Cells.Item(1,1), ($attach + '\合同扫描件'), '', '合同扫描件')
+'--- 2) 清单体检测文件夹行（手工构建自包含夹具：附件夹副本 + 基线；读侧逻辑未变，回归保留） ---'
+New-Item -ItemType Directory -Force -Path "$attDir\合同扫描件\2023" | Out-Null
+Copy-Item "$srcRoot\购销合同.pdf" "$attDir\合同扫描件\购销合同.pdf"
+Copy-Item "$srcRoot\2023\发票.pdf" "$attDir\合同扫描件\2023\发票.pdf"
+$h1 = (Get-FileHash "$attDir\合同扫描件\购销合同.pdf" -Algorithm SHA256).Hash.ToLower()
+$h2 = (Get-FileHash "$attDir\合同扫描件\2023\发票.pdf" -Algorithm SHA256).Hash.ToLower()
+Set-Content $baseline -Value "合同扫描件\购销合同.pdf|$h1|1|2026-11-18 22:00|2026-11-20 09:00" -Encoding UTF8
+Add-Content $baseline -Value "合同扫描件\2023\发票.pdf|$h2|1|2026-11-18 22:00|2026-11-20 09:00" -Encoding UTF8
+$null = $wb.Worksheets.Item(1).Hyperlinks.Add($wb.Worksheets.Item(1).Cells.Item(2,1), ($attach + '\合同扫描件'), '', '合同扫描件')
 $summary2 = $xl.Run('AttachLink_BuildIndexCore', $wb)
 $idxName = $attach + [string]([char]0x6E05) + [string]([char]0x5355)
 $sheet = $wb.Worksheets.Item($idxName)
@@ -82,17 +110,16 @@ Check (@($popManage.Controls | Where-Object { $_.Caption -eq '附件清单 / 体
 Check (@($popManage.Controls | Where-Object { $_.Caption -eq '附件断链修复' }).Count -eq 1)   '  含 断链修复'
 Check (@($popManage.Controls | Where-Object { $_.Caption -eq '附件版本更新' }).Count -eq 1)    '  含 版本更新'
 Check (@($popManage.Controls | Where-Object { $_.Caption -eq '重命名链接显示名' }).Count -eq 1) '  含 重命名链接显示名'
-Check (@($popManage.Controls | Where-Object { $_.Caption -eq '附件删除（删链接+文件）' }).Count -eq 1) '  含 附件删除'
+Check (@($popManage.Controls | Where-Object { $_.Caption -eq '附件删除（仅移除链接）' }).Count -eq 1) '  含 附件删除（2.0 起仅移除链接）'
 Check (@($ctrls | Where-Object { $_.Caption -eq '归档' }).Count -eq 0)     '旧「归档」子菜单已更名为「附件管理」'
 Check (@($ctrls | Where-Object { $_.Caption -eq '重命名链接显示名' }).Count -eq 0) '「重命名链接显示名」已移入子菜单（一级无残留）'
 
-'--- 5) oracle 复核回归：G 列串行 / 路径防护 ---'
-# 构造：v2 文件 → 文件夹 → 断链文件 三连行，断言 G 列不串行、断链行 F=—
+'--- 5) oracle 复核回归：G 列串行 / 路径防护（夹具手工构建，读侧逻辑未变） ---'
 $wb2 = $xl.Workbooks.Add()
 $null = $xl.Run('AttachLink_BuildIndexCore', $wb2)  # 先生成清单表（避免同名表归属问题，先登记再构造）
 Set-Content "$attDir\v2file.pdf" -Value 'v2-content'
-$h2 = (Get-FileHash "$attDir\v2file.pdf" -Algorithm SHA256).Hash.ToLower()
-Add-Content $baseline -Value "v2file.pdf|$h2|2|2026-11-18 22:00|2026-11-20 09:00" -Encoding UTF8
+$h2v = (Get-FileHash "$attDir\v2file.pdf" -Algorithm SHA256).Hash.ToLower()
+Add-Content $baseline -Value "v2file.pdf|$h2v|2|2026-11-18 22:00|2026-11-20 09:00" -Encoding UTF8
 $ws2 = $wb2.Worksheets.Item(1)
 $null = $ws2.Hyperlinks.Add($ws2.Cells.Item(1,1), ($attach + '\v2file.pdf'), '', 'V2')
 $null = $ws2.Hyperlinks.Add($ws2.Cells.Item(2,1), ($attach + '\合同扫描件'), '', 'F')
@@ -100,7 +127,6 @@ $null = $ws2.Hyperlinks.Add($ws2.Cells.Item(3,1), ($attach + '\missing.pdf'), ''
 $wb2.SaveAs("$wbDir\main2.xlsx", 51)
 $null = $xl.Run('AttachLink_BuildIndexCore', $wb2)
 $sheet2 = $wb2.Worksheets.Item($idxName)
-$g1 = [string]$sheet2.Cells.Item(5, 7).Value2   # v2 文件行（表头3+空？按行序：4起数据）
 $row = 4; $rows = @{}
 while ($row -le 20) {
     $c3 = [string]$sheet2.Cells.Item($row, 3).Value2
@@ -152,57 +178,24 @@ try {
 $r1 = $xl.Run('AttachLink_InsertFolderCore', 'C:\')
 Check ($r1 -like '失败：*根目录*')                                        '拒绝磁盘根目录'
 $r2 = $xl.Run('AttachLink_InsertFolderCore', $attDir)
-Check (($r2 -like '失败：*源文件夹内部*') -or ($r2 -like '失败：*已位于*'))  '拒绝附件夹内自引用（命中源内/自引防护）'
+Check ($r2 -like '失败：*已位于*')                                        '拒绝附件夹内自引用'
+$r3 = $xl.Run('AttachLink_InsertFolderCore', "$base\src\#夹名")
+New-Item -ItemType Directory -Force -Path "$base\src\#夹名" | Out-Null
+$r3 = $xl.Run('AttachLink_InsertFolderCore', "$base\src\#夹名")
+Check ($r3 -like '失败：*#*')                                             '拒绝 # 文件夹名（引用模型：文件夹名即链接地址）'
 try { $wb2.Close($false) } catch {}
 
-'--- 6) V1：同名文件夹绝不覆盖——逐文件三方比对，全一致复用、否则整夹另存 名(2) ---'
-# 组 3 曾篡改 2023\发票.pdf——先恢复副本与源一致，场景②才有「全一致复用」前提
-Set-Content "$attDir\合同扫描件\2023\发票.pdf" -Value 'invoice-2023'
-# ② 源未变再次引用 → 直接复用、不复制
-$s6b = [string]$xl.Run('AttachLink_InsertFolderCore', $srcRoot)
-"    $($s6b -replace "`r`n", ' | ')"
-Check ($s6b -like '*已直接复用*')                                       'V1-②: 内容一致直接复用'
-Check (-not (Test-Path "$attDir\合同扫描件(2)"))                          'V1-②: 未产生 (2) 副本'
-Check ($s6b -like ('*链接指向*' + $attach + '*合同扫描件*'))                  'V1-②: 汇总含链接指向现有副本'
-# ③ 副本内某文件被用户改过 → 整夹另存，原副本字节不变
-Set-Content "$attDir\合同扫描件\购销合同.pdf" -Value 'contract-A-USER-EDITED'
-$hCopyBefore = (Get-FileHash "$attDir\合同扫描件\购销合同.pdf" -Algorithm SHA256).Hash
-$s6c = [string]$xl.Run('AttachLink_InsertFolderCore', $srcRoot)
-"    $($s6c -replace "`r`n", ' | ')"
-Check ((Get-FileHash "$attDir\合同扫描件\购销合同.pdf" -Algorithm SHA256).Hash -eq $hCopyBefore) 'V1-③: 原副本字节不变（未被覆盖）'
-Check (Test-Path "$attDir\合同扫描件(2)\购销合同.pdf")                      'V1-③: 出现 名(2)'
-Check ((Get-FileHash "$attDir\合同扫描件(2)\购销合同.pdf" -Algorithm SHA256).Hash -eq (Get-FileHash "$srcRoot\购销合同.pdf" -Algorithm SHA256).Hash) 'V1-③: (2) 内容=源'
-Check ($s6c -like '*未覆盖*' -and $s6c -like '*已另存为*合同扫描件(2)*')     'V1-③: 汇总明示未覆盖/已另存 名(2)'
-$bl6c = Get-Content $baseline -Encoding UTF8
-Check (($bl6c -match [regex]::Escape('合同扫描件(2)\购销合同.pdf')).Count -ge 1) 'V1-③: (2) 有自己的基线'
-Check (($bl6c -match [regex]::Escape('合同扫描件\2023\发票.pdf')).Count -ge 1) 'V1-③: 旧键保留不被改写'
-# ④ 副本与基线不一致但源==副本内容 → 仍另存（三方一致规则：copy==baseline==source）
-$srcB = "$base\srcB\资料"
-New-Item -ItemType Directory -Force -Path $srcB | Out-Null
-Set-Content "$srcB\b1.pdf" -Value 'B1'
-$s6d1 = [string]$xl.Run('AttachLink_InsertFolderCore', $srcB)             # 首次引用：复制+登记
-Check ($s6d1 -like '*已复制到*')                                          'V1-④: 首次引用已复制'
-Set-Content "$attDir\资料\b1.pdf" -Value 'B2'                              # 副本被改动（基线仍 B1）
-Set-Content "$srcB\b1.pdf" -Value 'B2'                                     # 源同步为 B2（源==副本≠基线）
-$s6d2 = [string]$xl.Run('AttachLink_InsertFolderCore', $srcB)
-"    $($s6d2 -replace "`r`n", ' | ')"
-Check (Test-Path "$attDir\资料(2)\b1.pdf")                                  'V1-④: 基线不符仍另存 名(2)'
-Check ((Get-FileHash "$attDir\资料\b1.pdf" -Algorithm SHA256).Hash -eq (Get-FileHash "$srcB\b1.pdf" -Algorithm SHA256).Hash) 'V1-④: 原副本未被覆盖（仍=改动后内容 B2）'
-# ⑤ 源新增文件 → 另存
-$srcC = "$base\srcC\手册"
-New-Item -ItemType Directory -Force -Path $srcC | Out-Null
-Set-Content "$srcC\h1.pdf" -Value 'H1'
-$null = $xl.Run('AttachLink_InsertFolderCore', $srcC)
-Set-Content "$srcC\h2.pdf" -Value 'H2'                                     # 源多了 h2.pdf
-$s6e = [string]$xl.Run('AttachLink_InsertFolderCore', $srcC)
-Check (Test-Path "$attDir\手册(2)\h2.pdf")                                  'V1-⑤: 源新增文件 → 另存 名(2)'
-# 同名路径其实是文件 → 整夹另存
-$srcD = "$base\srcD\单文件占用"
-New-Item -ItemType Directory -Force -Path $srcD | Out-Null
-Set-Content "$srcD\d1.pdf" -Value 'D1'
-Set-Content "$attDir\单文件占用" -Value 'iam-a-file'                       # 同名路径被文件占用
-$s6f = [string]$xl.Run('AttachLink_InsertFolderCore', $srcD)
-Check (Test-Path "$attDir\单文件占用(2)\d1.pdf")                            'V1-⑥: 同名路径是文件 → 另存 名(2)'
+'--- 6) 重复引用幂等：同一条目不重复登记、refs 随新格追加（归档时一次性复制） ---'
+$cnt6a = (Read-Ledger).items.Count
+$null = $xl.Run('AttachLink_InsertFolderCore', $srcRoot)
+$recErr6 = $xl.Run('AttachLink_LedgerRegister', $wb.Worksheets.Item(1).Range('B1'), $srcRoot, '合同扫描件')
+Check ($recErr6 -eq '')                                                     '重复引用登记成功'
+$led6 = Read-Ledger
+$dirItem6 = @($led6.items | Where-Object { $_.key -like 'dir:*' })[0]
+$c6a = @($led6.items).Count
+Check ($c6a -eq $cnt6a)                                                   "重复引用：不新建条目（前 $cnt6a / 后 $c6a；读 → 合并 → 写）"
+Check (@($dirItem6.refs).Count -eq 2)                                     '新格引用同一文件夹：refs 追加 B1'
+Check (-not (Test-Path "$attDir\合同扫描件(2)"))                          '重复引用：无 (2) 副本（引用模型无复制）'
 
 try { foreach ($w in @($xl.Workbooks)) { $w.Saved = $true }; $xl.Quit() } catch {}
 Start-Sleep 2

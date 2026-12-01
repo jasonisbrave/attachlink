@@ -30,7 +30,7 @@ Remove-Item $base -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $base | Out-Null
 
 # ---- 静态守卫（先于 Excel 起实例，守卫失败也不拉 Excel） ----
-'--- 0) 静态守卫：EnsureAttachDirPrompted 位置与次数 ---'
+'--- 0) 静态守卫：引用模型（2.0）：插入不再前置建附件夹 —— EnsureAttachDirPrompted 三个入口零调用；链接地址为绝对路径 ---'
 $src = [IO.File]::ReadAllText($basSrc, [Text.Encoding]::UTF8)
 function Get-ProcBody($name) {
     $m = [regex]::Match($src, '(?ms)^Public Sub ' + $name + '\(\).*?^End Sub')
@@ -40,15 +40,14 @@ function Get-ProcBody($name) {
 $bodyInsert = Get-ProcBody 'AttachLink_Insert'
 $bodyFolder = Get-ProcBody 'AttachLink_InsertFolder'
 $bodyCross  = Get-ProcBody 'AttachLink_InsertCrossRef'
-Check ([regex]::Matches($bodyCross, 'EnsureAttachDirPrompted').Count -eq 1)  '底稿引用：EnsureAttachDirPrompted 恰好一次'
-Check ([regex]::Matches($bodyInsert, 'EnsureAttachDirPrompted').Count -eq 1) '插入附件：EnsureAttachDirPrompted 恰好一次'
-Check ([regex]::Matches($bodyFolder, 'EnsureAttachDirPrompted').Count -eq 1) '插入文件夹：EnsureAttachDirPrompted 恰好一次'
-Check ($bodyCross.IndexOf('EnsureAttachDirPrompted') -ge 0 -and `
-       $bodyCross.IndexOf('EnsureAttachDirPrompted') -lt $bodyCross.IndexOf('Application.FileDialog')) `
-      '底稿引用：检查位于 Application.FileDialog 之前'
-Check ($bodyCross.IndexOf('EnsureAttachDirPrompted') -gt $bodyCross.IndexOf('TypeName(Selection)')) `
-      '底稿引用：检查位于选区校验之后'
-Check ($bodyCross.Contains('"crossref"'))               '底稿引用：入口标识为 crossref'
+Check ([regex]::Matches($bodyCross, 'EnsureAttachDirPrompted').Count -eq 0)  '底稿引用：EnsureAttachDirPrompted 零调用（引用模型不建附件夹）'
+Check ([regex]::Matches($bodyInsert, 'EnsureAttachDirPrompted').Count -eq 0) '插入附件：EnsureAttachDirPrompted 零调用'
+Check ([regex]::Matches($bodyFolder, 'EnsureAttachDirPrompted').Count -eq 0) '插入文件夹：EnsureAttachDirPrompted 零调用'
+Check ($bodyCross.IndexOf('Application.FileDialog') -gt $bodyCross.IndexOf('TypeName(Selection)')) `
+      '底稿引用：文件对话框位于选区校验之后'
+Check ($bodyCross -notmatch 'ATTACH_FOLDER_NAME')       '底稿引用：过程体不引用附件夹名（不建夹、不改写为附件夹内相对地址）'
+Check ($bodyInsert -match '直指原文件')                   '插入附件：入口提示直指原文件（链接地址由 Core 取绝对路径）'
+Check ($bodyFolder -match 'linkAddr = srcDir')            '插入文件夹：链接地址回退为源文件夹绝对路径'
 Check (-not $src.Contains('lastNotifiedAttachDir'))     '全模块：旧单变量记录 lastNotifiedAttachDir 已移除'
 
 # ---- Excel 实例（隐藏）。打开加载项之前没有 EXCEL7 窗口，常驻看门狗不会附着；打开之后加载项自带一个隐藏
@@ -127,7 +126,7 @@ try {
         @{ c = '附件断链修复';           oa = 'AttachLink_Repair' },
         @{ c = '附件版本更新';           oa = 'AttachLink_UpdateVersion' },
         @{ c = '重命名链接显示名';       oa = 'AttachLink_RenameLink' },
-        @{ c = '附件删除（删链接+文件）'; oa = 'AttachLink_DeleteAttachment' }
+        @{ c = '附件删除（仅移除链接）';   oa = 'AttachLink_DeleteAttachment' }   # 2.0 引用模型：仅移除链接，不删文件
     )
     if ($pop -ne $null) {
         $subCaps = @($pop.Sub | ForEach-Object { $_.Caption })

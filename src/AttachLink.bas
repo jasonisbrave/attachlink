@@ -61,6 +61,13 @@ Public Const HOTKEY_INDEX As String = "^+k"     ' Ctrl+Shift+K
 Public Const INDEX_SHEET_NAME As String = "附件清单"
 
 ' 版本号（单一事实源：安装器/看门狗日志/支持排障都以此为准；语义化递增）
+' 1.9.0：预研·引用登记与归档一次切换（不发版；维护者 2026-12-01 定：插入不再复制入附件夹，只统一登记中介
+'       JSON；归档时 Re-Filing 按登记统一复制入附件夹并把链接改写为相对链接，方便传递）。第一批（插入侧 + 删除侧）：
+'       ① 三个插入入口去复制化：链接直指原文件/原文件夹（绝对地址，保存时 Excel 自行相对化）；不再复制副本、
+'       不再读内容基线（基线改由归档侧在复制后生成）；附件夹前置检查从三个入口移除；
+'       ② 台账登记保留 v2 字节样式，arch 预填「预期副本名（源文件名）」，归档时由 Re-Filing 按去重结果校正；
+'       ③ 附件删除改为只移除链接 + 撤台账登记，绝不删除任何文件（原文件是用户自己的源文件）；
+'       后续批次：引用体检/清单重构、断链修复适配、保存归一化移除、WPS 宿主阻断、格式分层、契约 v3（arch 校正）
 ' 1.8.1：预研基础·源文件更新同步（不发版；联合作者 YehOlt 的 Issue #3）——体检时按源文件台账比对【登记路径上的
 '       源文件】与附件副本：源文件已被新版覆盖 →「■ 源文件已更新」（橙色）；副本已被同步但基线未登记（Re-Filing）→
 '       「待登记更替」；右键体检后确认即一键走受控替换流程（链接地址不变、基线版本 +1、更替时间留痕、不另存副本），
@@ -120,7 +127,7 @@ Public Const INDEX_SHEET_NAME As String = "附件清单"
 ' 1.2.1：风险处置（Issue #1）——看门狗父进程白名单（配置化默认开放）+ 装载版本日志
 ' 1.2.0：文件夹引用（复制入附件夹+夹内基线）/ 重命名链接显示名 / 插入对话框记忆上次源目录 / 右键菜单二级化
 ' ■ 发布流程约定：版本发布（GitHub Release + git push）必须先经用户确认
-Public Const ATTACHLINK_VERSION As String = "1.8.1"
+Public Const ATTACHLINK_VERSION As String = "1.9.0"
 '=====================================================================
 
 Private Const MENU_TAG As String = "AttachLinkCtx"
@@ -381,7 +388,7 @@ Private Sub RegisterMenu(ByVal adding As Boolean)
         subBtn.OnAction = "AttachLink_RenameLink"
         subBtn.Tag = MENU_TAG
         Set subBtn = pop.Controls.Add(1, , , 5, True)
-        subBtn.Caption = "附件删除（删链接+文件）"
+        subBtn.Caption = "附件删除（仅移除链接）"
         subBtn.OnAction = "AttachLink_DeleteAttachment"
         subBtn.Tag = MENU_TAG
         ' 导出交付包已下线（2026-11-23 用户决策：功能鸡肋，回退任务清单 T1 待改进）
@@ -395,7 +402,7 @@ Public Sub AttachLink_Insert()
     Set wb = ActiveWorkbook
     If wb Is Nothing Then Exit Sub
     If Len(wb.Path) = 0 Then
-        MsgBox "当前底稿尚未保存，无法确定「" & ATTACH_FOLDER_NAME & "」文件夹位置。" & vbCrLf & _
+        MsgBox "当前底稿尚未保存，无法登记源文件记录。" & vbCrLf & _
                "请先保存底稿（Ctrl+S）后再插入附件链接。", vbExclamation, "AttachLink"
         Exit Sub
     End If
@@ -415,14 +422,13 @@ Public Sub AttachLink_Insert()
 
     Dim fso As Object
     Set fso = CreateObject("Scripting.FileSystemObject")
-    Dim attachDir As String
-    attachDir = EnsureAttachDirPrompted(fso, wb, "insert", "本次插入的附件将归档复制到该文件夹")
-    If Len(attachDir) = 0 Then Exit Sub
+
+    ' 引用模型（2.0）：插入不再建附件夹、不复制；附件夹由归档侧（Re-Filing）在归档时建立
 
     Dim fd As Object
     Set fd = Application.FileDialog(3)
     With fd
-        .Title = "选择要插入的附件（Ctrl / Shift 可多选）"
+        .Title = "选择要插入的附件（Ctrl / Shift 可多选；链接直指原文件，不复制）"
         .AllowMultiSelect = True
         .Filters.Clear
         .Filters.Add "所有文件", "*.*"
@@ -430,7 +436,7 @@ Public Sub AttachLink_Insert()
         If Len(lastSourceDir) > 0 Then
             .InitialFileName = lastSourceDir & "\"
         Else
-            .InitialFileName = attachDir & "\"
+            .InitialFileName = wb.Path & "\"
         End If
         If .Show <> -1 Then Exit Sub
     End With
@@ -458,9 +464,9 @@ End Sub
 
 ' 插入核心（无对话框，供自动化直调；UI 包装负责前置提示与文件选择）。
 ' srcPaths = 以 | 连接的绝对路径列表；targetRange = 起始选区（一格一链，
-' 不足自动向下扩展）。归档判定执行 T2 附件身份规则（ArchiveFileEx）：
-' 同名同内容静默复用、同名异内容自动另存 主名(n).ext（不覆盖不弹窗）、
-' 插入即登记内容基线（整批一次落盘）。返回汇总文本；「失败：」前缀=未执行。
+' 不足自动向下扩展）。引用模型（2.0）：链接直指原文件（绝对地址，保存时 Excel
+' 自行相对化），不复制文件；源文件登记进台账（arch 预填预期副本名，归档时校正）。
+' 返回汇总文本；「失败：」前缀=未执行。
 ' O-06/V2 重入防护包装：忙碌时直接失败返回；出错兜底——任何出口（含 Inner
 ' 抛未处理错误）都复位忙碌标志，错误如实转「失败：<过程名> - <原因>」
 Public Function AttachLink_InsertCore(ByVal srcPaths As String, ByVal targetRange As Object) As String
@@ -515,20 +521,9 @@ Private Function InsertCoreInner(ByVal srcPaths As String, ByVal targetRange As 
     Set fso = CreateObject("Scripting.FileSystemObject")
     Dim attachDir As String
     attachDir = wb.Path & "\" & ATTACH_FOLDER_NAME
-    If Not EnsureFolder(fso, attachDir) Then
-        InsertCoreInner = "失败：无法创建附件文件夹：" & attachDir
-        Exit Function
-    End If
+    ' 引用模型（2.0）：不复制、不建附件夹、不读内容基线——附件夹与基线都改由归档侧
+    ' （Re-Filing）在归档时建立/生成；台账落在 <附件夹>\_history\，目录由 LedgerSave 自建
     ResetHashCache
-    Dim baseStatus As Long, baseRO As Boolean
-    Dim base As Object
-    Set base = LoadBaselineEx(fso, attachDir, baseStatus, baseRO)
-    ' O-04：基线损坏 = 失败关闭——在任何文件写入之前返回
-    If baseStatus = 2 Then
-        InsertCoreInner = "失败：基线文件损坏或无法读取（" & lastBaselineError & _
-                          "），为避免绕过附件身份校验，本次未插入任何附件。请先人工核对或重建基线。"
-        Exit Function
-    End If
     ' O-06 重入演练（仅测试钩子，生产恒 False）：Core 运行期间再调另一 Core，
     ' 必须被上面的重入防护拦截；结果附进汇总供测试断言
     Dim reentryNote As String
@@ -540,8 +535,6 @@ Private Function InsertCoreInner(ByVal srcPaths As String, ByVal targetRange As 
         testReentrySeen = testReentrySeen & vbCrLf & "[版本更新探测] " & AttachLink_UpdateVersionCore("", "")
         reentryNote = vbCrLf & "[重入探测] " & testReentrySeen
     End If
-    Dim baseDirty As Boolean
-    ' Re-Filing 对接（v1.8.0）：本批建立的链接 → 原始源路径，循环后整批写一次源文件记录
     Dim pendingSrc As Collection
     Set pendingSrc = New Collection
 
@@ -569,21 +562,17 @@ Private Function InsertCoreInner(ByVal srcPaths As String, ByVal targetRange As 
     End If
 
     Dim inserted As Long, skipped As Long, failed As Long
-    Dim reusedCnt As Long, renamedCnt As Long, idx As Long
-    Dim destPath As String, targetCell As Object, failList As String, renamedList As String
-    Dim anomList As String
-    Dim cat As Long, det As String
+    Dim idx As Long
+    Dim linkAddr As String, targetCell As Object, failList As String
 
     For i = 0 To UBound(items)
         If Len(items(i)) > 0 Then
             ' 进度提示（T14 进度助手；WPS 不支持状态栏时静默跳过）
-            Progress "正在登记附件指纹 " & (i + 1) & "/" & n & "：" & fso.GetFileName(items(i))
+            Progress "正在登记附件 " & (i + 1) & "/" & n & "：" & fso.GetFileName(items(i))
             ' T4：逐文件故障隔离——单个文件处理失败不中断整批
             On Error Resume Next
             Err.Clear
-            destPath = ""
-            cat = 0: det = ""
-            destPath = ArchiveFileEx(fso, items(i), attachDir, base, baseDirty, cat, det)
+            linkAddr = fso.GetAbsolutePathName(items(i))
             If Err.Number <> 0 Then
                 failed = failed + 1
                 failList = failList & "  " & fso.GetFileName(items(i)) & "：" & Err.Description & vbCrLf
@@ -591,50 +580,38 @@ Private Function InsertCoreInner(ByVal srcPaths As String, ByVal targetRange As 
                 On Error GoTo Fail
             Else
                 On Error GoTo Fail
-                If Len(destPath) = 0 Then
+                Do While idx >= cellList.Count
+                    If Not AUTO_EXTEND_CELLS Then Exit Do
+                    If Not ExtendCellList(cellList) Then Exit Do
+                Loop
+                If idx >= cellList.Count Then
                     skipped = skipped + 1
                 Else
-                    Do While idx >= cellList.Count
-                        If Not AUTO_EXTEND_CELLS Then Exit Do
-                        If Not ExtendCellList(cellList) Then Exit Do
-                    Loop
-                    If idx >= cellList.Count Then
-                        skipped = skipped + 1
-                    Else
-                        Set targetCell = cellList(idx + 1)
-                        ' V8a：受保护工作表上 Hyperlinks.Add 抛错——逐条故障隔离：
-                        ' 该条计失败并写明原因（副本已复制并登记基线，可在未保护处
-                        ' 重试、直接复用），整批与其余文件照常继续，不再穿出 Fail
-                        On Error Resume Next
+                    Set targetCell = cellList(idx + 1)
+                    ' V8a：受保护工作表上 Hyperlinks.Add 抛错——逐条故障隔离：
+                    ' 该条计失败并写明原因（引用模型无副本，未保护处重试即可），
+                    ' 整批与其余文件照常继续，不再穿出 Fail
+                    On Error Resume Next
+                    Err.Clear
+                    InsertLink targetCell, linkAddr, DisplayName(fso.GetFileName(items(i)), fso)
+                    Dim insErr As Long
+                    insErr = Err.Number
+                    If insErr <> 0 Then
                         Err.Clear
-                        InsertLink targetCell, _
-                                   ATTACH_FOLDER_NAME & "\" & fso.GetFileName(destPath), _
-                                   DisplayName(fso.GetFileName(destPath), fso)
-                        Dim insErr As Long
-                        insErr = Err.Number
-                        If insErr <> 0 Then
-                            Err.Clear
-                            On Error GoTo Fail
-                            failed = failed + 1
-                            failList = failList & "  " & fso.GetFileName(destPath) & _
-                                "：目标单元格所在工作表受保护，链接未能插入；文件已复制到附件夹并登记基线，" & _
-                                "可在未保护的单元格重试插入（会直接复用）" & vbCrLf
-                        Else
-                            On Error GoTo Fail
-                            idx = idx + 1
-                            inserted = inserted + 1
-                            ' Re-Filing 对接：记下「单元格 → 原始源文件 / 附件副本名 / 显示文字」，循环后整批登记台账
-                            pendingSrc.Add Array(targetCell, items(i), fso.GetFileName(destPath), _
-                                                 DisplayName(fso.GetFileName(destPath), fso))
-                            If cat = CAT_REUSED Then reusedCnt = reusedCnt + 1
-                            If cat = CAT_RENAMED Then
-                                renamedCnt = renamedCnt + 1
-                                If Len(renamedList) > 0 Then renamedList = renamedList & "、"
-                                renamedList = renamedList & det
-                            End If
-                            ' O-05：副本与基线不一致未复用、已另存——单列说明（体检会标红的副本不得扩散新链接）
-                            If cat = CAT_ANOMALY Then anomList = anomList & "  " & det & vbCrLf
-                        End If
+                        On Error GoTo Fail
+                        failed = failed + 1
+                        failList = failList & "  " & fso.GetFileName(items(i)) & _
+                            "：目标单元格所在工作表受保护，链接未能插入；未复制任何文件，" & _
+                            "可在未保护的单元格重试插入" & vbCrLf
+                    Else
+                        On Error GoTo Fail
+                        idx = idx + 1
+                        inserted = inserted + 1
+                        ' Re-Filing 对接：记下「单元格 → 原始源文件 / 预期副本名 / 显示文字」，
+                        ' 循环后整批登记台账。引用模型（2.0）：arch 预填源文件名（预期副本名），
+                        ' 归档时 Re-Filing 按去重结果校正
+                        pendingSrc.Add Array(targetCell, items(i), fso.GetFileName(items(i)), _
+                                                 DisplayName(fso.GetFileName(items(i)), fso))
                     End If
                 End If
             End If
@@ -643,14 +620,6 @@ Private Function InsertCoreInner(ByVal srcPaths As String, ByVal targetRange As 
     On Error Resume Next
     Application.StatusBar = False
     On Error GoTo Fail
-
-    ' 整批一次落盘；失败原因经 BaselinePersistNote 按 N-01 区分措辞
-    Dim persistNote As String
-    If baseDirty Then
-        If Not SaveBaseline(fso, attachDir, base) Then
-            persistNote = vbCrLf & "■ 基线登记未持久化（" & lastBaselineError & "），" & BaselinePersistNote(lastBaselineError) & "。"
-        End If
-    End If
 
     ' Re-Filing 对接（v1.8.0）：源文件台账——每建立一个链接登记一条，整批只读 → 合并 → 写一次；
     ' 写不进去只提示，不影响已插入的链接（归档程序核对源文件时会缺这部分记录）
@@ -672,20 +641,12 @@ Private Function InsertCoreInner(ByVal srcPaths As String, ByVal targetRange As 
     End If
 
     Dim msg As String
-    msg = "已插入 " & inserted & " 个附件链接，文件已归档到同级「" & ATTACH_FOLDER_NAME & "」文件夹。"
-    If reusedCnt > 0 Then
-        msg = msg & vbCrLf & "其中 " & reusedCnt & " 个与附件夹内已有文件内容相同（已复用，未重复复制）。"
-    End If
-    If renamedCnt > 0 Then
-        msg = msg & vbCrLf & renamedCnt & " 个与附件夹内同名文件内容不同，已另存为：" & renamedList & _
-              "（如确需替换原附件，请对原链接使用「附件版本更新」）。"
-    End If
-    If Len(anomList) > 0 Then
-        msg = msg & vbCrLf & "■ 以下附件夹内副本与其内容基线不一致（体检会标红），本次未复用、已另存：" & vbCrLf & anomList
-    End If
+    msg = "已插入 " & inserted & " 个附件链接（直指原文件，未复制任何文件）。" & vbCrLf & _
+          "源文件已登记进源文件台账；归档时 Re-Filing 将按台账统一复制入同级「" & ATTACH_FOLDER_NAME & _
+          "」文件夹，并把链接改写为相对地址。"
     If skipped > 0 Then msg = msg & vbCrLf & "跳过 " & skipped & " 个文件（已取消或可用单元格不足）。"
     If failed > 0 Then msg = msg & vbCrLf & "失败 " & failed & " 个文件：" & vbCrLf & failList
-    msg = msg & persistNote & srcNote & reentryNote
+    msg = msg & srcNote & reentryNote
     InsertCoreInner = msg
     Exit Function
 Fail:
@@ -1887,13 +1848,13 @@ Public Sub AttachLink_InsertFolder()
     Dim fso As Object
     Set fso = CreateObject("Scripting.FileSystemObject")
     Dim attachDir As String
-    attachDir = EnsureAttachDirPrompted(fso, wb, "folder", "本次插入的附件将归档复制到该文件夹")
-    If Len(attachDir) = 0 Then Exit Sub
+    attachDir = wb.Path & "\" & ATTACH_FOLDER_NAME
+    ' 引用模型（2.0）：不再前置建附件夹；attachDir 仅用于「源在附件夹内」防护
 
     Dim fd As Object
     Set fd = Application.FileDialog(4)
     With fd
-        .Title = "选择要引用的文件夹（将整体复制到底稿附件夹）"
+        .Title = "选择要引用的文件夹（登记进源文件台账，归档时 Re-Filing 统一复制）"
         If Len(lastSourceDir) > 0 Then
             .InitialFileName = lastSourceDir & "\"
         Else
@@ -1914,18 +1875,11 @@ Public Sub AttachLink_InsertFolder()
         Exit Sub
     End If
 
-    Dim fName As String, destDir As String
+    Dim fName As String
     fName = fso.GetFileName(srcDir)
-    destDir = attachDir & "\" & fName
-    ' V1：同名目标不再询问「合并覆盖」——Core 逐文件比对后自动复用或整夹另存 名(2)，
-    ' 绝不覆盖附件夹里的既有副本
 
-    If IsSubPathOf(attachDir & "\" & fName, srcDir) Or StrComp(attachDir & "\" & fName, srcDir, vbTextCompare) = 0 Then
-        MsgBox "目标位置不能位于源文件夹内部（或与源相同）。", vbExclamation, "AttachLink"
-        Exit Sub
-    End If
     If IsSubPathOf(srcDir, attachDir) Then
-        MsgBox "源文件夹已位于本底稿附件夹内，无需引用（可直接建立链接或检查断链）。", vbExclamation, "AttachLink"
+        MsgBox "源文件夹已位于本底稿附件夹内，无需引用。", vbExclamation, "AttachLink"
         Exit Sub
     End If
 
@@ -1955,7 +1909,7 @@ Public Sub AttachLink_InsertFolder()
         If pAt > 0 Then linkAddr = Left$(linkAddr, pAt - 1)
         linkAddr = Trim$(linkAddr)
     End If
-    If Len(linkAddr) = 0 Then linkAddr = ATTACH_FOLDER_NAME & "\" & fName
+    If Len(linkAddr) = 0 Then linkAddr = srcDir
     InsertLink cellList(1), linkAddr, fso.GetFileName(linkAddr)
 
     ' Re-Filing 对接（v1.8.0）：文件夹链接也登记一条台账（kind 记 dir、hash 记空）；
@@ -2020,100 +1974,33 @@ Private Function InsertFolderCoreInner(ByVal srcDir As String) As String
     End If
     srcDir = fso.GetFolder(srcDir).Path                ' oracle #5：Core 直调同样规范化（含大小写归一）
 
-    Dim attachDir As String, fName As String, destDir As String
-    attachDir = wbHost.Path & "\" & ATTACH_FOLDER_NAME
+    Dim fName As String
     fName = fso.GetFileName(srcDir)
-    destDir = attachDir & "\" & fName
+    Dim attachDir As String
+    attachDir = wbHost.Path & "\" & ATTACH_FOLDER_NAME
     ' 路径防护（oracle #4，Core 直调同样校验）
     If Len(fso.GetParentFolderName(srcDir)) = 0 Then
         InsertFolderCoreInner = "失败：不能引用磁盘根目录。"
-        Exit Function
-    End If
-    If IsSubPathOf(destDir, srcDir) Or StrComp(destDir, srcDir, vbTextCompare) = 0 Then
-        InsertFolderCoreInner = "失败：目标位置不能位于源文件夹内部（或与源相同）。"
         Exit Function
     End If
     If IsSubPathOf(srcDir, attachDir) Then
         InsertFolderCoreInner = "失败：源文件夹已位于本底稿附件夹内，无需引用。"
         Exit Function
     End If
-    If Not EnsureFolder(fso, attachDir) Then
-        InsertFolderCoreInner = "失败：无法创建附件文件夹：" & attachDir
+    ' V7：文件夹名含 # → Excel 超链接无法正确保存，拒绝（引用模型链接直指原文件夹，
+    ' 文件夹名就是地址；夹内文件名不出现在地址里，不再逐一检查）
+    If InStr(fName, "#") > 0 Then
+        InsertFolderCoreInner = "失败：文件夹名含有 #，Excel 超链接无法正确保存，请重命名后再插入：" & fName
         Exit Function
     End If
-    ' V7：夹内任一文件名含 # → Excel 超链接无法正确保存，整批拒绝（复制之前）
-    Dim srcAll As Collection
-    Set srcAll = New Collection
-    CollectFilesRecursive fso, srcDir, srcAll
-    Dim hashCnt As Long, hashList As String, fChk As Variant
-    For Each fChk In srcAll
-        If InStr(fso.GetFileName(CStr(fChk)), "#") > 0 Then
-            hashCnt = hashCnt + 1
-            If hashCnt <= 10 Then hashList = hashList & "、" & fso.GetFileName(CStr(fChk))
-        End If
-    Next fChk
-    If hashCnt > 0 Then
-        InsertFolderCoreInner = "失败：以下文件名含有 #，Excel 超链接无法正确保存，请重命名后再插入：" & Mid$(hashList, 2)
-        Exit Function
-    End If
-    ' O-04：基线损坏 = 失败关闭——在任何复制之前返回（统一解析器区分损坏/只读/缺失）
-    ResetHashCache
-    Dim base As Object, baseStatus As Long, baseRO As Boolean
-    Set base = LoadBaselineEx(fso, attachDir, baseStatus, baseRO)
-    If baseStatus = 2 Then
-        InsertFolderCoreInner = "失败：基线文件损坏或无法读取（" & lastBaselineError & _
-                                "），为避免绕过附件身份校验，本次未复制文件夹。请先人工核对或重建基线。"
-        Exit Function
-    End If
-
-    ' V1：同名目标存在时绝不覆盖合并（与单文件「同名同内容复用、异内容另存」同规则）——
-    ' 逐文件三方比对（源↔副本、副本↔基线）：全部一致 → 复用现有副本；任一不符 /
-    ' 副本缺失 / 哈希不可用 / 同名路径是文件 → 整夹另存 名(2)（现有副本任何文件不得改动）
-    Dim targetDir As String, foldNote As String, extraCnt As Long
-    Dim regCnt As Long, fileCnt As Long, failCnt As Long
-    targetDir = destDir
-    If fso.FileExists(destDir) Or fso.FolderExists(destDir) Then
-        If fso.FolderExists(destDir) And FolderCopiesMatch(fso, base, srcAll, attachDir, srcDir, destDir, extraCnt) Then
-            foldNote = "附件夹内已有同名文件夹且内容一致，已直接复用（未复制）。"
-            If extraCnt > 0 Then
-                foldNote = foldNote & "副本里另有 " & extraCnt & " 个非本次来源的文件，未改动。"
-            End If
-            ' 复用：不复制、不重复登记，链接指向现有副本
-            InsertFolderCoreInner = "文件夹引用完成：" & vbCrLf & _
-                "· " & foldNote & vbCrLf & _
-                "· 链接指向：" & ATTACH_FOLDER_NAME & "\" & fName & vbCrLf & _
-                "· 点击即在资源管理器打开"
-            Exit Function
-        End If
-        targetDir = NextFolderCopyName(fso, attachDir, fName)
-        If Len(targetDir) = 0 Then
-            InsertFolderCoreInner = "失败：同名文件夹已存在且内容不同，另存名已用尽（1000 个候选均占用），本次未复制任何文件。"
-            Exit Function
-        End If
-        foldNote = "附件夹内已有同名文件夹但内容不同（或副本与其内容基线不一致），本次未覆盖，已另存为 " & _
-                   fso.GetFileName(targetDir)
-    End If
-    fso.CopyFolder srcDir, targetDir
-
-    ' 夹内全部文件登记基线（仅补缺失键；已有键的版本与哈希不动）。
-    ' 登记失败（哈希/遍历错误）时如实报告部分完成（oracle #2）
-    RegisterFolderFilesBaseline fso, base, targetDir, attachDir, regCnt, fileCnt, failCnt
-    If Not SaveBaseline(fso, attachDir, base) Then
-        InsertFolderCoreInner = "失败：基线文件写入不成功（文件夹已复制，但登记未持久化，" & _
-            BaselinePersistNote(lastBaselineError) & "）：" & _
-            lastBaselineError & vbCrLf & attachDir & "\" & BASELINE_FILE
-        Exit Function
-    End If
-
-    Dim tail As String
-    If failCnt > 0 Then tail = vbCrLf & "■ 有 " & failCnt & " 个文件登记失败（不可读/被占用），体检将显示「校验不可用」"
-    Dim noteLine As String
-    If Len(foldNote) > 0 Then noteLine = "· " & foldNote & vbCrLf
-    InsertFolderCoreInner = "文件夹引用完成：" & vbCrLf & noteLine & _
-        "· 已复制到 " & targetDir & "（共 " & fileCnt & " 个文件）" & vbCrLf & _
-        "· 新登记内容基线 " & regCnt & " 个文件（夹内篡改可被体检检测）" & tail & vbCrLf & _
-        "· 链接指向：" & ATTACH_FOLDER_NAME & "\" & fso.GetFileName(targetDir) & vbCrLf & _
-        "· 点击即在资源管理器打开"
+    ' 引用模型（2.0）：不复制、不建附件夹副本、不登记内容基线——链接直指原文件夹；
+    ' 整夹复制改由归档侧（Re-Filing）在归档时按台账执行。汇总保留「· 链接指向：」行
+    ' 供 UI 解析出链接地址（UI 负责把链接放进选区首格并登记台账）
+    InsertFolderCoreInner = "文件夹引用已建立：" & vbCrLf & _
+        "· 链接指向：" & srcDir & vbCrLf & _
+        "· 点击即在资源管理器打开（未复制任何文件）" & vbCrLf & _
+        "· 源文件夹已登记进源文件台账；归档时 Re-Filing 将整夹复制入「" & ATTACH_FOLDER_NAME & _
+        "」文件夹并把链接改写为相对地址"
     Exit Function
 Fail:
     InsertFolderCoreInner = "失败：插入文件夹引用未完成 - " & Err.Description
@@ -2313,10 +2200,10 @@ Public Sub AttachLink_DeleteAttachment()
     Set wb = ActiveWorkbook
     If wb Is Nothing Then Exit Sub
     If Len(wb.Path) = 0 Then
-        MsgBox "当前底稿尚未保存，无法定位附件文件夹。", vbExclamation, "AttachLink"
+        MsgBox "当前底稿尚未保存。", vbExclamation, "AttachLink"
         Exit Sub
     End If
-    ' V10：网页路径底稿无法定位本地附件夹，直接拒绝
+    ' V10：网页路径底稿无法定位本地台账，直接拒绝
     If IsWebPathWorkbook(wb) Then
         MsgBox "底稿保存在网页路径（SharePoint/OneDrive 网页版），无法执行附件删除。" & vbCrLf & _
                "请先把底稿另存到本地磁盘或局域网共享盘后再执行。", vbExclamation, "AttachLink"
@@ -2329,86 +2216,57 @@ Public Sub AttachLink_DeleteAttachment()
 
     Dim fso As Object
     Set fso = CreateObject("Scripting.FileSystemObject")
-    Dim attachDir As String
-    attachDir = fso.GetAbsolutePathName(wb.Path & "\" & ATTACH_FOLDER_NAME)
 
-    ' 收集字符串引用，避免持有 Hyperlink COM 对象跨越文件删除操作。
-    ' links 与 paths 始终保持相同索引。
-    Dim links As Collection, paths As Collection
+    ' 引用模型（2.0）：附件链接直指原文件——「删除」= 只移除链接 + 撤台账登记，
+    ' 绝不删除任何文件（原文件是用户自己的源文件）。
+    ' 登记过的链接以台账 cells[].at 识别；未登记的超链接不属于本工具，不碰。
+    Dim links As Collection
     Set links = New Collection
-    Set paths = New Collection
-    Dim c As Object, hl As Object, scanR As Object, fullPath As String
+    Dim ledger As Object
+    Set ledger = LedgerLoadForWb(fso, wb)
+    Dim c As Object, hl As Object, scanR As Object
     Set scanR = GetScanRange()
     If Not scanR Is Nothing Then
         For Each c In scanR.Cells
             For Each hl In c.Hyperlinks
-                If IsAttachmentLink(hl, fso, wb.Path) Then
-                    fullPath = fso.GetAbsolutePathName(ResolveLinkPath(fso, wb.Path, hl.Address))
-                    ' 删除是破坏性操作：只允许处理当前底稿附件夹内的目标。
-                    ' 同时拒绝附件夹根本身（IsSubPathOf 含等值，需另行排除）。
-                    If Not IsSubPathOf(fullPath, attachDir) Or StrComp(fullPath, attachDir, vbTextCompare) = 0 Then
-                        MsgBox "选区包含指向当前附件文件夹之外的链接，已停止操作：" & vbCrLf & fullPath & vbCrLf & vbCrLf & _
-                               "请先用右键「归档（Re-Filing）」完成归档，或用「附件断链修复」；仅想移除链接时请用「清除选区链接」。", _
-                               vbExclamation, "AttachLink"
-                        Exit Sub
+                If Not ledger Is Nothing Then
+                    If LedgerHasCellAt(ledger, wb.Name, hl.Range) Then
+                        links.Add hl.Range.Address(False, False) & "|" & hl.Range.Worksheet.Name
                     End If
-                    links.Add hl.Range.Address(False, False) & "|" & hl.Range.Worksheet.Name
-                    paths.Add fullPath
                 End If
             Next hl
         Next c
     End If
     If links.Count = 0 Then
-        MsgBox "选区内未发现附件链接。", vbInformation, "AttachLink"
+        MsgBox "选区内未发现本工具登记的附件链接。" & vbCrLf & _
+               "（引用模型下只有台账登记过的链接可批量移除；其它超链接请用 Excel 自带的「取消超链接」。）", _
+               vbInformation, "AttachLink"
         Exit Sub
     End If
 
     ' 构建确认清单
-    Dim fileList As String, i As Long, p As Variant
-    Dim fileCnt As Long, folderCnt As Long, missCnt As Long
-    For Each p In paths
-        If fso.FileExists(p) Then
-            fileList = fileList & "  [文件] " & fso.GetFileName(p) & vbCrLf
-            fileCnt = fileCnt + 1
-        ElseIf fso.FolderExists(p) Then
-            fileList = fileList & "  [文件夹] " & fso.GetFileName(p) & "\（含全部内容）" & vbCrLf
-            folderCnt = folderCnt + 1
-        Else
-            fileList = fileList & "  [断链] " & fso.GetFileName(p) & "（文件不存在，仅删链接）" & vbCrLf
-            missCnt = missCnt + 1
-        End If
-    Next p
-
-    If MsgBox("附件删除确认（共 " & links.Count & " 个链接）：" & vbCrLf & vbCrLf & _
-              fileList & vbCrLf & _
-              "将执行：" & vbCrLf & _
-              "  · 删除选区内 " & links.Count & " 个附件链接" & vbCrLf & _
-              "  · 删除附件夹内 " & fileCnt & " 个文件、" & folderCnt & " 个文件夹" & vbCrLf & _
-              "  · 清除对应基线条目" & vbCrLf & vbCrLf & _
-              "此操作不可撤销。", vbOKCancel + vbExclamation, "AttachLink 附件删除") <> vbOK Then Exit Sub
-
-    ' 执行交给 Core（无对话框，供自动化测试直调）：先删链接并确认成功，再删
-    ' 文件/文件夹（链接删不掉的条目文件保留），最后清基线
-    Dim linksJoined As String, pathsJoined As String
+    Dim cellList As String, i As Long
     For i = 1 To links.Count
-        If i > 1 Then
-            linksJoined = linksJoined & vbLf
-            pathsJoined = pathsJoined & vbLf
-        End If
+        cellList = cellList & "  " & Replace(CStr(links(i)), "|", "!") & vbCrLf
+    Next i
+    If Len(cellList) > 1600 Then cellList = Left$(cellList, 1600) & vbCrLf & "  ……（其余略）"
+
+    If MsgBox("附件移除确认（共 " & links.Count & " 个链接）：" & vbCrLf & vbCrLf & _
+              cellList & vbCrLf & _
+              "将执行：" & vbCrLf & _
+              "  · 移除选区内 " & links.Count & " 个附件链接（保留边框/填充）" & vbCrLf & _
+              "  · 撤销源文件台账中的对应登记" & vbCrLf & _
+              "不会删除任何文件——原文件是你自己的源文件。此操作不可撤销。", _
+              vbOKCancel + vbExclamation, "AttachLink 附件删除") <> vbOK Then Exit Sub
+
+    Dim linksJoined As String
+    For i = 1 To links.Count
+        If i > 1 Then linksJoined = linksJoined & vbLf
         linksJoined = linksJoined & CStr(links(i))
-        pathsJoined = pathsJoined & CStr(paths(i))
     Next i
 
     Dim summary As String, msgIcon As Long
-    summary = AttachLink_DeleteAttachmentCore(wb, linksJoined, pathsJoined, fso)
-    ' V4：Core 发现同一文件还有范围外链接在引用时会返回「需确认：…」——
-    ' 列进确认框，用户确认后以 confirmShared=True 再执行
-    If Left$(summary, 4) = "需确认：" Then
-        If MsgBox(summary & vbCrLf & vbCrLf & _
-                  "仍要删除该文件与选中的链接吗？", _
-                  vbOKCancel + vbExclamation, "AttachLink 附件删除") <> vbOK Then Exit Sub
-        summary = AttachLink_DeleteAttachmentCore(wb, linksJoined, pathsJoined, fso, True)
-    End If
+    summary = AttachLink_DeleteAttachmentCore(wb, linksJoined, "", fso)
     If InStr(summary, "部分失败") > 0 Or InStr(summary, "失败：") > 0 Then msgIcon = vbExclamation Else msgIcon = vbInformation
     MsgBox summary, msgIcon, "AttachLink"
     Exit Sub
@@ -2416,20 +2274,11 @@ Fail:
     MsgBox "附件删除时出错：" & Err.Description, vbCritical, "AttachLink"
 End Sub
 
-' 删除执行核心（无对话框，供自动化测试直调）：删链接清样式（确认成功）→ 删
-' 文件/文件夹（链接未删成的条目文件保留，V8b）→ 清基线，
-' 返回汇总文本（含「部分失败」/「失败：」字样时 wrapper 以警示图标显示）。
-' linksJoined / pathsJoined 为按行拼接的 "地址|表名" / 完整路径串（vbLf 分隔，两侧一一对应）。
-' 安全契约（oracle 复核 #1）：不信任调用方传入的路径——附件夹由 wb 自身推导，
-' 全部路径先经一次性预检（附件夹内、非根、无控制字符、数据一致），任一项
-' 不合法即整体拒绝、零删除；首项合法后项越界同样不得删除首项。
+
+' 删除执行核心（无对话框，供自动化测试直调）。引用模型（2.0）：只移除链接 + 撤台账登记，
+' 绝不删除任何文件（原文件是用户自己的源文件）。pathsJoined / confirmShared 为 1.x 复制模型
+' 的遗留参数，本版不再使用（保留占位以兼容既有调用方签名与测试钩子）。
 ' O-06/V2 重入防护包装：忙碌时直接失败返回；出错兜底——任何出口都复位标志。
-' V4：新增可选参数 confirmShared——同一文件还有范围外链接引用时必须经界面
-' 二次确认（True）才允许删除（防共享文件被静默删成多处断链）。
-' linksJoined / pathsJoined 为按行拼接的 "地址|表名" / 完整路径串（vbLf 分隔，两侧一一对应）。
-' 安全契约（oracle 复核 #1）：不信任调用方传入的路径——附件夹由 wb 自身推导，
-' 全部路径先经一次性预检（附件夹内、非根、无控制字符、数据一致），任一项
-' 不合法即整体拒绝、零删除；首项合法后项越界同样不得删除首项。
 Public Function AttachLink_DeleteAttachmentCore(ByVal wb As Object, ByVal linksJoined As String, _
     ByVal pathsJoined As String, Optional ByVal fsoIn As Object, _
     Optional ByVal confirmShared As Boolean = False) As String
@@ -2440,7 +2289,7 @@ Public Function AttachLink_DeleteAttachmentCore(ByVal wb As Object, ByVal linksJ
     coreBusy = True
     Err.Clear
     On Error Resume Next
-    AttachLink_DeleteAttachmentCore = DeleteAttachmentCoreInner(wb, linksJoined, pathsJoined, fsoIn, confirmShared)
+    AttachLink_DeleteAttachmentCore = DeleteAttachmentCoreInner(wb, linksJoined, fsoIn)
     If Err.Number <> 0 Then
         AttachLink_DeleteAttachmentCore = "失败：AttachLink_DeleteAttachmentCore - " & Err.Description
         Err.Clear
@@ -2449,9 +2298,8 @@ Public Function AttachLink_DeleteAttachmentCore(ByVal wb As Object, ByVal linksJ
     coreBusy = False
 End Function
 
-Private Function DeleteAttachmentCoreInner(ByVal wb As Object, ByVal linksJoined As String, _
-    ByVal pathsJoined As String, Optional ByVal fsoIn As Object, _
-    Optional ByVal confirmShared As Boolean = False) As String
+Private Function DeleteAttachmentCoreInner(ByVal wb As Object, _
+    ByVal linksJoined As String, Optional ByVal fsoIn As Object) As String
     On Error GoTo Fail
 
     Dim fso As Object
@@ -2466,48 +2314,22 @@ Private Function DeleteAttachmentCoreInner(ByVal wb As Object, ByVal linksJoined
         Exit Function
     End If
     If Len(wb.Path) = 0 Then
-        DeleteAttachmentCoreInner = "失败：底稿未保存，无法定位附件文件夹，未执行任何删除。"
+        DeleteAttachmentCoreInner = "失败：底稿未保存，未执行任何删除。"
         Exit Function
     End If
-    ' V10：网页路径底稿（SharePoint/OneDrive「在桌面应用中打开」，wb.Path 以 https://
-    ' 开头）下无法定位本地附件夹，直接拒绝，避免全部链接被误判断链后清空清单
+    ' V10：网页路径底稿（SharePoint/OneDrive）无法定位本地台账，直接拒绝
     If IsWebPathWorkbook(wb) Then
         DeleteAttachmentCoreInner = "失败：底稿保存在网页路径（SharePoint/OneDrive 网页版），无法执行附件删除。请先把底稿另存到本地磁盘或局域网共享盘。"
         Exit Function
     End If
 
-    ' 附件夹从 wb 自推导（不信任调用方），GetAbsolutePathName 规范化防 ../ 与重复分隔符
-    Dim attachDir As String
-    attachDir = fso.GetAbsolutePathName(wb.Path & "\" & ATTACH_FOLDER_NAME)
-
-    Dim linkArr() As String, pathArr() As String
+    Dim linkArr() As String
     linkArr = Split(linksJoined, vbLf)
-    pathArr = Split(pathsJoined, vbLf)
-    If UBound(linkArr) < 0 Or UBound(linkArr) <> UBound(pathArr) Then
-        DeleteAttachmentCoreInner = "失败：删除内部数据不一致，未执行任何删除。"
+    If UBound(linkArr) < 0 Then
+        DeleteAttachmentCoreInner = "失败：未提供要移除的链接，未执行任何删除。"
         Exit Function
     End If
-
-    ' ---- 预检：全部通过才开始删除；任一项不合法 → 整体拒绝、零删除 ----
-    Dim i As Long, p As Variant, norm As String
-    For i = 0 To UBound(pathArr)
-        p = pathArr(i)
-        If Len(CStr(p)) = 0 Then
-            DeleteAttachmentCoreInner = "失败：第 " & (i + 1) & " 项路径为空，未执行任何删除。"
-            Exit Function
-        End If
-        ' 拒绝换行/NUL 注入（不用 Asc 逐字符扫描：中文字符的 ANSI 码转换会假阳性）
-        If InStr(CStr(p), vbCr) > 0 Or InStr(CStr(p), vbLf) > 0 Or InStr(CStr(p), Chr$(0)) > 0 Then
-            DeleteAttachmentCoreInner = "失败：第 " & (i + 1) & " 项路径含换行/NUL 字符，未执行任何删除。"
-            Exit Function
-        End If
-        norm = fso.GetAbsolutePathName(CStr(p))
-        If Not IsSubPathOf(norm, attachDir) Or StrComp(norm, attachDir, vbTextCompare) = 0 Then
-            DeleteAttachmentCoreInner = "失败：第 " & (i + 1) & " 项越界（不在当前底稿附件文件夹内或为附件夹根），未执行任何删除：" & vbCrLf & norm
-            Exit Function
-        End If
-        pathArr(i) = norm
-    Next i
+    Dim i As Long
     For i = 0 To UBound(linkArr)
         If InStr(CStr(linkArr(i)), "|") = 0 Then
             DeleteAttachmentCoreInner = "失败：第 " & (i + 1) & " 项链接引用格式非法，未执行任何删除。"
@@ -2515,69 +2337,22 @@ Private Function DeleteAttachmentCoreInner(ByVal wb As Object, ByVal linksJoined
         End If
     Next i
 
-    ' V4：共享文件二次确认——同内容复用让多处链接指向同一文件成为常态；删除之前
-    ' 扫描全部工作表（清单表除外），找出「指向本次目标文件但不在删除范围内」的链接。
-    ' 存在且未经 confirmShared 确认 → 不删除，如实返回需确认清单（界面列进确认框）
-    If Not confirmShared Then
-        Dim sharedCnt As Long, sharedList As String
-        Dim wsX As Object, hlX As Object, fullX As String, refX As String
-        For Each wsX In wb.Worksheets
-            If StrComp(wsX.Name, INDEX_SHEET_NAME, vbTextCompare) <> 0 Then
-                For Each hlX In wsX.Hyperlinks
-                    If IsAttachmentLink(hlX, fso, wb.Path) Then
-                        fullX = fso.GetAbsolutePathName(ResolveLinkPath(fso, wb.Path, hlX.Address))
-                        If IsSubPathOf(fullX, attachDir) And StrComp(fullX, attachDir, vbTextCompare) <> 0 Then
-                            If PathInArray(fullX, pathArr) Then
-                                refX = hlX.Range.Address(False, False) & "|" & wsX.Name
-                                If Not RefInArray(refX, linkArr) Then
-                                    sharedCnt = sharedCnt + 1
-                                    If sharedCnt <= 10 Then
-                                        sharedList = sharedList & vbCrLf & "· " & wsX.Name & "!" & hlX.Range.Address(False, False)
-                                    End If
-                                End If
-                            End If
-                        End If
-                    End If
-                Next hlX
-            End If
-        Next wsX
-        If sharedCnt > 0 Then
-            Dim sharedMore As String
-            If sharedCnt > 10 Then sharedMore = vbCrLf & "· ……另有 " & (sharedCnt - 10) & " 处（未逐一列出）"
-            DeleteAttachmentCoreInner = "需确认：要删除的文件还被其它 " & sharedCnt & " 处链接引用：" & vbCrLf & _
-                Mid$(sharedList, 3) & sharedMore & vbCrLf & _
-                "删除文件后这些链接会断开（日后可用「附件断链修复」找回）。" & vbCrLf & _
-                "如只想移除当前选中的链接、保留文件，请点「取消」。"
-            Exit Function
-        End If
-    End If
-
-    Dim delCnt As Long, delFail As Long
     Dim linkDelCnt As Long, linkDelFail As Long
     Dim cleanFail As Long
-    Dim missCnt As Long
-    Dim dupCnt As Long      ' 同一次删除里，后面的链接指向前面已删掉的同一文件（不记成「本就不存在」）
-
-    ' V8b：先删链接并确认成功，再删文件——链接删不掉（表受保护）时该条文件必须
-    ' 保留，绝不再现「文件已永久删除、链接还在」的半截状态
-    Dim linkOkArr() As Boolean
-    ReDim linkOkArr(0 To UBound(linkArr))
-    Dim delPaths As Collection
-    Set delPaths = New Collection
-    Dim protCnt As Long, protList As String
 
     ' 1) 删链接 + 清内容（保留单元格边框/填充格式；清除超链接字体样式和文本）
-    '    字符串引用 "地址|表名" 在此解析重定位（Split 限 2 段，表名含 | 不受影响）
+    '    字符串引用 "地址|表名" 在此解析（Split 限 2 段，表名含 | 不受影响）
     Dim cellRef As Object, wsRef As Object
     Dim refParts() As String
     Dim addr As String, sheetName As String
     Dim remaining As Long, itemErr As Long, cleanErr As Long
+    Dim atList As Collection
+    Set atList = New Collection
     For i = UBound(linkArr) To 0 Step -1
         Set cellRef = Nothing: Set wsRef = Nothing
         Erase refParts
         addr = "": sheetName = ""
         remaining = -1: itemErr = 0: cleanErr = 0
-        linkOkArr(i) = False
         On Error Resume Next
         refParts = Split(CStr(linkArr(i)), "|", 2)
         If UBound(refParts) = 1 Then
@@ -2612,7 +2387,7 @@ Private Function DeleteAttachmentCoreInner(ByVal wb As Object, ByVal linksJoined
                 linkDelFail = linkDelFail + 1
             Else
                 linkDelCnt = linkDelCnt + 1
-                linkOkArr(i) = True
+                atList.Add wb.Name & "!" & sheetName & "!" & addr
                 ' 用 Value="" 而非 ClearContents（为规避宿主兼容差异沿用 Value=""）；
                 ' 每步单独记录错误，避免后续成功调用掩盖前一步失败
                 Err.Clear
@@ -2634,103 +2409,36 @@ Private Function DeleteAttachmentCoreInner(ByVal wb As Object, ByVal linksJoined
         On Error GoTo 0
     Next i
 
-    ' 2) 删除文件/文件夹——仅链接已确认删除的条目才动文件（missCnt 在此自行统计，
-    '    不信任调用方预计算）；链接未删成的条目文件保留，汇总如实说明
-    For i = 0 To UBound(pathArr)
-        If Not linkOkArr(i) Then
-            protCnt = protCnt + 1
-            If protCnt <= 10 Then protList = protList & "、" & fso.GetFileName(CStr(pathArr(i)))
-            GoTo NextDelPath
+    ' 2) 撤台账登记（链接移除成功的格子才撤；台账失败只提示，链接已移除，
+    '    残留登记由归档端按 at 对账清理——引用模型下归档预检本来就要逐格核对）
+    Dim ledgerFail As Long, ledgerNote As String, recErr As String
+    Dim itA As Variant
+    For Each itA In atList
+        recErr = ""
+        If Not LedgerRemoveCell(fso, wb, CStr(itA), recErr) Then
+            ledgerFail = ledgerFail + 1
+            If Len(ledgerNote) = 0 Then ledgerNote = recErr
         End If
-        p = pathArr(i)
-        Err.Clear
-        On Error Resume Next
-        If fso.FileExists(p) Then
-            Err.Clear
-            fso.DeleteFile p, True
-            If Err.Number = 0 Then
-                delCnt = delCnt + 1
-                delPaths.Add CStr(p)
-            Else
-                delFail = delFail + 1: Err.Clear
-            End If
-        ElseIf fso.FolderExists(p) Then
-            Err.Clear
-            fso.DeleteFolder p, True
-            If Err.Number = 0 Then
-                delCnt = delCnt + 1
-                delPaths.Add CStr(p)
-            Else
-                delFail = delFail + 1: Err.Clear
-            End If
-        Else
-            If PathInDeleted(p, delPaths) Then
-                ' 多处链接指向同一文件：前面的条目已把它删掉，那是本次删除造成的，不能记成「本就不存在」
-                dupCnt = dupCnt + 1
-            Else
-                ' 断链：目标本就不存在，不算文件删除失败
-                missCnt = missCnt + 1
-            End If
-        End If
-        Err.Clear
-        On Error GoTo 0
-NextDelPath:
-    Next i
+    Next itA
 
-    ' 3) 清基线：文件删自身键；文件夹连带删除 "文件夹\..." 全部后代键
-    '    严格加载（oracle 复核 #3）：区分「基线文件不存在」与「读取失败」——
-    '    读取失败必须如实报 baseReadFail，且绝不把部分字典回写（防覆盖丢键）；
-    '    写回失败单独报 baseWriteFail（写回失败不保证文件未改动，措辞区分）
-    '    V8b：只清理确实已删除的路径（链接未删成的条目键保留）
-    Dim base As Object, key As Variant
-    Dim baseStatus As Long
-    Dim baseReadFail As Boolean, baseWriteFail As Boolean
-    Set base = LoadBaselineStrict(fso, attachDir, baseStatus)
-    If baseStatus = 2 Then
-        baseReadFail = True
-    ElseIf base.Count > 0 Then
-        Dim newBase As Object
-        Set newBase = CreateObject("Scripting.Dictionary")
-        Dim found As Boolean, rel As String
-        For Each key In base.Keys
-            found = False
-            For Each p In delPaths
-                rel = LCase$(Mid$(CStr(p), Len(attachDir) + 2))
-                If StrComp(CStr(key), rel, vbTextCompare) = 0 Then
-                    found = True
-                ElseIf StrComp(Left$(CStr(key), Len(rel) + 1), rel & "\", vbTextCompare) = 0 Then
-                    found = True
-                End If
-                If found Then Exit For
-            Next p
-            If Not found Then newBase.Add key, base(key)
-        Next key
-        If Not SaveBaseline(fso, attachDir, newBase) Then baseWriteFail = True
-    End If
-
-    ' 4) 如实汇总：不以链接总数冒充链接成功数
+    ' 3) 如实汇总：不以链接总数冒充链接成功数
     Dim msg As String
-    If delFail > 0 Or linkDelFail > 0 Or cleanFail > 0 Or baseReadFail Or baseWriteFail Or protCnt > 0 Then
-        msg = "附件删除结束（部分失败）："
+    If linkDelFail > 0 Or cleanFail > 0 Or ledgerFail > 0 Then
+        msg = "附件移除结束（部分失败）："
     Else
-        msg = "附件删除完成："
+        msg = "附件移除完成："
     End If
-    msg = msg & "已删除 " & delCnt & " 个文件/文件夹、" & linkDelCnt & " 个链接"
-    If dupCnt > 0 Then msg = msg & "（其中 " & dupCnt & " 处链接指向同一文件，文件只删除一次）"
-    If delFail > 0 Then msg = msg & "，" & delFail & " 个文件/文件夹删除失败"
-    If linkDelFail > 0 Then msg = msg & "，" & linkDelFail & " 个链接删除失败"
+    msg = msg & "已移除 " & linkDelCnt & " 个链接（未删除任何文件——原文件是你自己的源文件）"
+    If linkDelFail > 0 Then msg = msg & "，" & linkDelFail & " 个链接移除失败"
     If cleanFail > 0 Then msg = msg & "，" & cleanFail & " 个单元格内容/样式清理失败"
-    If baseReadFail Then msg = msg & "，基线读取失败（文件未改动，未执行基线清理，请人工核对）"
-    If baseWriteFail Then msg = msg & "，基线清理结果保存失败（请人工核对）"
-    If missCnt > 0 Then msg = msg & "，" & missCnt & " 个链接目标本就不存在"
-    If protCnt > 0 Then
-        msg = msg & "，" & protCnt & " 个工作表受保护，链接未能删除，文件已保留（" & Mid$(protList, 2) & "）"
-    End If
+    If ledgerFail > 0 Then msg = msg & "，" & ledgerFail & " 条台账登记未能撤销（" & ledgerNote & _
+        "；归档端按 at 对账时会跳过已失效项，不影响归档）"
     DeleteAttachmentCoreInner = msg
     Exit Function
 Fail:
     DeleteAttachmentCoreInner = "失败：删除附件时出错 - " & Err.Description
 End Function
+
 
 Private Function PathInDeleted(ByVal p As String, ByVal col As Collection) As Boolean
     ' 本次删除已删掉的路径里是否有 p（不区分大小写）。多处链接指向同一文件时，后处理的链接
@@ -2774,11 +2482,7 @@ Public Sub AttachLink_InsertCrossRef()
 
     Dim fso As Object
     Set fso = CreateObject("Scripting.FileSystemObject")
-    ' R5：附件夹前置检查提到入口（三项校验之后、选目标底稿之前）——用户在选
-    ' 文件之前就知道底稿副本将归档到哪里，可当场退出；取消即退出，不打开目标底稿
-    Dim attachDir As String
-    attachDir = EnsureAttachDirPrompted(fso, wb, "crossref", "本次插入的底稿副本将归档复制到该文件夹")
-    If Len(attachDir) = 0 Then Exit Sub
+    ' 引用模型（2.0）：不再前置建附件夹——链接直指目标底稿原文件，副本由归档侧建立
 
     ' 第一步：选择底稿文件
     Dim fd As Object
@@ -2892,9 +2596,7 @@ Public Sub AttachLink_InsertCrossRef()
     If autoSecSet Then Application.AutomationSecurity = prevAutoSec
     stateCaptured = False
 
-    ' 第三步：归档目标底稿并插入链接（附件夹已在入口前置检查创建/核对；
-    ' Core 与「插入附件链接」同一身份规则：
-    ' 同名同内容复用、同名异内容自动另存、插入即登记基线；自包含原则不变）
+    ' 第三步：插入引用链接（引用模型：直指目标底稿原文件；Core 登记源文件台账）
     Dim cellList As Collection
     Set cellList = FlattenSelection(Selection)
     If cellList.Count = 0 Then
@@ -2933,10 +2635,8 @@ Fail:
     MsgBox "插入底稿引用时出错：" & failDesc, vbCritical, "AttachLink"
 End Sub
 
-' 底稿引用核心（无对话框，供自动化直调）：把目标底稿归档入附件夹并插入带
-' SubAddress 的链接。归档与「插入附件链接」共用同一身份判定（ArchiveFileEx）：
-' 同名同内容静默复用、同名异内容自动另存 主名(n).ext（不覆盖原副本、不弹窗）、
-' 插入即登记内容基线。返回汇总文本；「失败：」前缀=未插入。
+' 底稿引用核心（无对话框，供自动化直调）：引用模型（2.0）下链接直指目标底稿原文件、
+' 带 SubAddress 跳转，不复制文件；源登记进源文件台账。返回汇总文本；「失败：」前缀=未插入。
 ' O-06/V2 重入防护包装：忙碌时直接失败返回；出错兜底——任何出口都复位标志，
 ' Inner 抛未处理错误如实转「失败：<过程名> - <原因>」
 Public Function AttachLink_InsertCrossRefCore(ByVal targetPath As String, ByVal targetSheet As String, _
@@ -2970,9 +2670,9 @@ Private Function InsertCrossRefCoreInner(ByVal targetPath As String, ByVal targe
         InsertCrossRefCoreInner = "失败：活动工作簿尚未保存。"
         Exit Function
     End If
-    ' V10：网页路径底稿（SharePoint/OneDrive）下无法创建本地附件文件夹
+    ' V10：网页路径底稿（SharePoint/OneDrive）下无法登记源文件记录
     If IsWebPathWorkbook(wb) Then
-        InsertCrossRefCoreInner = "失败：底稿保存在网页路径（SharePoint/OneDrive 网页版），无法创建本地附件文件夹。请先把底稿另存到本地磁盘或局域网共享盘。"
+        InsertCrossRefCoreInner = "失败：底稿保存在网页路径（SharePoint/OneDrive 网页版），无法登记源文件记录。请先把底稿另存到本地磁盘或局域网共享盘。"
         Exit Function
     End If
     If targetCell Is Nothing Then
@@ -3005,32 +2705,14 @@ Private Function InsertCrossRefCoreInner(ByVal targetPath As String, ByVal targe
     End If
     Dim attachDir As String
     attachDir = wb.Path & "\" & ATTACH_FOLDER_NAME
-    If Not EnsureFolder(fso, attachDir) Then
-        InsertCrossRefCoreInner = "失败：无法创建附件文件夹：" & attachDir
-        Exit Function
-    End If
+    ' 引用模型（2.0）：不复制目标底稿——链接直指原文件（绝对地址，保存时 Excel 自行
+    ' 相对化）；副本与基线改由归档侧（Re-Filing）在归档时建立/生成。台账目录由 LedgerSave 自建
     ResetHashCache
-    Dim baseStatus As Long, baseRO As Boolean
-    Dim base As Object
-    Set base = LoadBaselineEx(fso, attachDir, baseStatus, baseRO)
-    ' O-04：基线损坏 = 失败关闭——在归档复制之前返回
-    If baseStatus = 2 Then
-        InsertCrossRefCoreInner = "失败：基线文件损坏或无法读取（" & lastBaselineError & _
-                                  "），为避免绕过附件身份校验，本次未插入底稿引用。请先人工核对或重建基线。"
-        Exit Function
-    End If
-    Dim baseDirty As Boolean, cat As Long, det As String
-    Dim destFinal As String
-    destFinal = ArchiveFileEx(fso, targetPath, attachDir, base, baseDirty, cat, det)
-    If Len(destFinal) = 0 Then
-        InsertCrossRefCoreInner = "失败：目标底稿未能归档（同名冲突确认中取消或无法写入）。"
-        Exit Function
-    End If
 
-    ' 插入链接：Address=附件夹内相对路径，SubAddress=工作表!A1
+    ' 插入链接：Address=目标底稿绝对路径，SubAddress=工作表!A1
     If targetCell.Hyperlinks.Count > 0 Then targetCell.Hyperlinks(1).Delete
     Dim relAddr As String, subAddr As String, dispName As String
-    relAddr = ATTACH_FOLDER_NAME & "\" & fso.GetFileName(destFinal)
+    relAddr = fso.GetAbsolutePathName(targetPath)
     dispName = fso.GetBaseName(targetPath) & "-" & targetSheet
     ' SubAddress 转义（oracle 复核）：统一单引号包裹（Excel 对简单表名同样合法），
     ' 表名内的单引号按 Excel 规则双写——空格/引号/括号/数字开头等全部安全
@@ -3041,7 +2723,7 @@ Private Function InsertCrossRefCoreInner(ByVal targetPath As String, ByVal targe
     Dim srcNote As String, srcFail As String, srcOk As Boolean, oneRec As Collection
     srcNote = ""
     Set oneRec = New Collection
-    oneRec.Add Array(targetCell, targetPath, fso.GetFileName(destFinal), dispName)
+    oneRec.Add Array(targetCell, targetPath, fso.GetFileName(targetPath), dispName)   ' arch 预填预期副本名，归档时校正
     srcOk = False
     On Error Resume Next
     srcFail = ""
@@ -3055,27 +2737,13 @@ Private Function InsertCrossRefCoreInner(ByVal targetPath As String, ByVal targe
         srcNote = vbCrLf & "■ 源文件台账未写入（" & srcFail & "）。归档程序 Re-Filing 核对源文件时会缺这条记录。"
     End If
 
-    Dim persistNote As String
-    If baseDirty Then
-        If Not SaveBaseline(fso, attachDir, base) Then
-            persistNote = vbCrLf & "■ 基线登记未持久化（" & lastBaselineError & "），" & BaselinePersistNote(lastBaselineError) & "。"
-        End If
-    End If
-
     Dim msg As String
     msg = "底稿引用已插入：" & vbCrLf & _
           "  显示名：" & dispName & vbCrLf & _
-          "  底稿副本：" & relAddr & vbCrLf & _
-          "  工作表：" & targetSheet
-    If cat = CAT_RENAMED Then
-        msg = msg & vbCrLf & "  注意：附件夹内已有同名但内容不同的副本，已另存为 " & det & "（原副本未被覆盖）。"
-    ElseIf cat = CAT_REUSED Then
-        msg = msg & vbCrLf & "  附件夹内已有内容相同的副本，已直接复用（未重复复制）。"
-    ElseIf cat = CAT_ANOMALY Then
-        ' O-05：副本与基线不一致未复用（体检会标红），det 为完整说明句
-        msg = msg & vbCrLf & "  注意：" & det & "。"
-    End If
-    msg = msg & vbCrLf & "点击链接即打开副本并跳转到该工作表。" & persistNote & srcNote
+          "  指向：" & relAddr & vbCrLf & _
+          "  工作表：" & targetSheet & vbCrLf & _
+          "点击链接即打开原目标底稿并跳转到该工作表（未复制任何文件；源已登记进源文件台账，" & _
+          "归档时 Re-Filing 统一复制并改写为相对地址）。" & srcNote
     InsertCrossRefCoreInner = msg
     Exit Function
 Fail:
@@ -4503,7 +4171,7 @@ End Function
 '   （不写、只提示）——Re-Filing 读到坏文件会静默从空台账重来（rf_ledger_load），不能让半截文件出在我们这边。
 ' 这是维护者 2026-11-27 定的「中介机制必须独立在编辑中的账套文件之外」的落点：指纹不写进链接，改存
 '   这份账套之外的记录；归档后 Re-Filing 按副本名（arch）与源哈希（key）与底稿对上。
-' 只登记「归集」（建立链接）。附件版本更新 / 附件删除不改动台账（会留下过期条目，由 Re-Filing 的
+' 只登记「归集」（建立链接）。附件删除同步撤登记（2.0 起）；附件版本更新暂不改动台账（会留下过期条目，由 Re-Filing 的
 '   forget / check 口径兜住）；归档迁移时台账随附件夹一起走、单元格位置不变，无需改动。
 
 ' 台账路径：<附件夹>\_history\RFsource_ledger.json
@@ -4848,6 +4516,83 @@ Private Sub LedgerForgetCell(ByVal root As Object, ByVal cellNode As Object, ByV
     cellNode("source") = ""
     If Len(oldKey) > 0 Then LedgerDropRef root, oldKey, at
 End Sub
+
+' 引用模型（2.0）：为本工作簿读出台账（附件夹下的 _history 台账；不存在/读取失败 → Nothing，
+' 调用方按「无登记」处理，不得因此阻断）
+Private Function LedgerLoadForWb(ByVal fso As Object, ByVal wb As Object) As Object
+    On Error Resume Next
+    Dim attachDir As String
+    attachDir = fso.GetAbsolutePathName(wb.Path & "\" & ATTACH_FOLDER_NAME)
+    Set LedgerLoadForWb = LedgerLoad(fso, LedgerPath(attachDir), wb.Path)
+End Function
+
+' 台账里是否存在某一格的有效登记（at = 底稿名!表名!单元格；source 为空的格子不算，规格 7.9）
+Private Function LedgerHasCellAt(ByVal ledger As Object, ByVal wbName As String, ByVal cell As Object) As Boolean
+    If ledger Is Nothing Then Exit Function
+    Dim at As String, docs As Collection, i As Long, v As Variant, cellNode As Object
+    at = wbName & "!" & cell.Worksheet.Name & "!" & cell.Address(False, False)
+    Set docs = ObjColl(ledger, "docs")
+    For i = 1 To docs.Count
+        CollGet docs, i, v
+        If VarType(v) = vbObject Then
+            If StrComp(JsonStr(JsonGet(v, "file")), wbName, vbBinaryCompare) = 0 Then
+                Set cellNode = LedgerFindCell(v, at)
+                If Not cellNode Is Nothing Then
+                    If Len(JsonStr(JsonGet(cellNode, "source"))) > 0 Then
+                        LedgerHasCellAt = True
+                        Exit Function
+                    End If
+                End If
+            End If
+        End If
+    Next i
+End Function
+
+' 从台账移除某一格的登记：撤 refs（refs 空的条目随 LedgerDropRef 一并删除）、删格子节点。
+' 台账读不了/写不了时返回 False 并给原因（链接已移除；残留登记由归档端按 at 对账清理）
+Private Function LedgerRemoveCell(ByVal fso As Object, ByVal wb As Object, ByVal at As String, ByRef errText As String) As Boolean
+    On Error GoTo Fail
+    errText = ""
+    Dim attachDir As String, p As String, root As Object
+    attachDir = fso.GetAbsolutePathName(wb.Path & "\" & ATTACH_FOLDER_NAME)
+    p = LedgerPath(attachDir)
+    Set root = LedgerLoad(fso, p, wb.Path)
+    If root Is Nothing Then
+        errText = lastLedgerError
+        Exit Function
+    End If
+    Dim doc As Object, cellNode As Object
+    Set doc = LedgerFindDoc(ObjColl(root, "docs"), wb.Name)
+    If doc Is Nothing Then
+        LedgerRemoveCell = True: Exit Function          ' 无登记视为已清
+    End If
+    Dim cells As Collection, i As Long, v As Variant, found As Boolean
+    Set cells = ObjColl(doc, "cells")
+    For i = 1 To cells.Count
+        CollGet cells, i, v
+        If VarType(v) = vbObject Then
+            If StrComp(JsonStr(JsonGet(v, "at")), at, vbBinaryCompare) = 0 Then
+                Set cellNode = v
+                found = True
+                Exit For
+            End If
+        End If
+    Next i
+    If Not found Then
+        LedgerRemoveCell = True: Exit Function          ' 无登记视为已清
+    End If
+    LedgerForgetCell root, cellNode, at                 ' 撤 refs（refs 空的条目一并删除）
+    cells.Remove i
+    If Not LedgerSave(fso, p, root, wb.Path) Then
+        errText = lastLedgerError
+        Exit Function
+    End If
+    LedgerRemoveCell = True
+    Exit Function
+Fail:
+    errText = "错误 " & Err.Number & "：" & Err.Description
+    LedgerRemoveCell = False
+End Function
 
 ' 把「cell 上的链接 ← 原始源 srcPath（附件副本 archName、显示文字 disp）」并进台账（规格第 7 节）。
 ' 先取齐源文件签名再动树：签名取不到时树保持原样、返回 False 并说明是哪一条。

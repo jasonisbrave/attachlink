@@ -211,12 +211,12 @@ try {
     $ver = [string]$xl.Run('AttachLink_GetVersion')
     $basText = [IO.File]::ReadAllText($basSrc, [Text.Encoding]::UTF8)
     $expectVer = [regex]::Match($basText, 'ATTACHLINK_VERSION As String = "([0-9.]+)"').Groups[1].Value
-    Check ($ver -eq '1.8.1' -and $expectVer -eq '1.8.1') "GetVersion=1.8.1（实际 $ver，源码 $expectVer）"
+    Check ($ver -eq '1.9.0' -and $expectVer -eq '1.9.0') "GetVersion=1.9.0（实际 $ver，源码 $expectVer）"
 
     '--- 1) 首次插入（一批两文件）：位置 / 字节样式 / 结构 ---'
     $s = [string]$xl.Run('AttachLink_InsertCore', "$srcA|$srcB", $ws.Range('A1:B1'))
     "    $($s -replace "`r`n", ' | ')"
-    Check ($s -notlike '*源文件台账*') '汇总不带台账失败提示'
+    Check ($s -notlike '*台账未完整写入*') '汇总不带台账失败提示（引用模型：成功提示含「源文件台账」字样，只查失败标记）'
     Check (Test-Path $logPath) "台账在 <附件夹>\_history\RFsource_ledger.json"
     $log = Read-Ledger
     Assert-ByteFormat $log '首次写入'
@@ -246,12 +246,12 @@ try {
     }
 
     '--- 2) at 与合并语义 ---'
-    # 2a 同名异内容 → 副本另存 a(2).pdf；条目与单元格都记实际副本名
+    # 2a 同名异内容：引用模型不复制——各自直指原文件，arch 预填源文件名（归档时校正）
     $null = $xl.Run('AttachLink_InsertCore', $srcSubA, $ws.Range('C1'))
     $led = (Read-Ledger).Led
-    Check (Test-Path "$attDir\a(2).pdf") '2a 副本另存为 a(2).pdf'
-    Assert-Item (Find-ItemByKey $led (Sha $srcSubA)) $srcSubA 'a(2).pdf' @("$wbAName!$sheetOld!C1") '2a 条目（同名异内容）'
-    Assert-Cell (Find-Cell (Find-Doc $led $wbAName) "$wbAName!$sheetOld!C1") "$wbAName!$sheetOld!C1" (Sha $srcSubA) 'a(2)' 'a(2).pdf' '2a 单元格'
+    Check (-not (Test-Path "$attDir\a(2).pdf") -and -not (Test-Path "$attDir\a.pdf")) '2a 不复制副本（同名异内容各自直指原文件）'
+    Assert-Item (Find-ItemByKey $led (Sha $srcSubA)) $srcSubA 'a.pdf' @("$wbAName!$sheetOld!C1") '2a 条目（同名异内容）'
+    Assert-Cell (Find-Cell (Find-Doc $led $wbAName) "$wbAName!$sheetOld!C1") "$wbAName!$sheetOld!C1" (Sha $srcSubA) 'a' 'a.pdf' '2a 单元格'
     # 2b 同内容再插一格 → 共用同一条目，refs 追加
     $null = $xl.Run('AttachLink_InsertCore', $srcA, $ws.Range('D1'))
     $led = (Read-Ledger).Led
@@ -330,7 +330,7 @@ try {
     $wbB.Activate()
     $s = [string]$xl.Run('AttachLink_InsertCrossRefCore', $srcT, 'Sheet1', $wsB.Range('A1'))
     "    $($s -replace "`r`n", ' | ')"
-    Check ($s -notlike '*源文件台账*') '3b 底稿引用汇总不带台账失败提示'
+    Check ($s -notlike '*台账未写入*') '3b 底稿引用汇总不带台账失败提示'
     $led = (Read-Ledger).Led
     $docB = Find-Doc $led $wbBName
     Assert-Cell (Find-Cell $docB "$wbBName!Sheet1!A1") "$wbBName!Sheet1!A1" (Sha $srcT) ($srcTName -replace '\.xlsx$', '-Sheet1') $srcTName '3b .xls 底稿的底稿引用'

@@ -12,6 +12,15 @@ param([string]$Python = 'C:\Python314\python.exe')
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
+# ---------------------------------------------------------------------
+# 2.0 引用模型（1.9.0 预研）：插入不再复制入附件夹，本套件所测的「源文件更新
+# 同步（受控替换附件夹副本）」失去前提，随特性一并挂起：待 J5（附件版本更新 /
+# 同步的去留与重定义）决策后重写或移除。当前直接跳过，不计入失败。
+# 详见 docs\AttachLink-1.9.0预研-引用登记与归档一次切换模型.md §3。
+# ---------------------------------------------------------------------
+Write-Host 'SKIP: 源文件更新同步（SyncSourceUpdates）建立在插入即复制模型上；2.0 引用模型下挂起，待 J5 决策后重写或移除。'
+exit 0
+
 $attach = [string]([char]0x9644 + [char]0x4EF6)   # 附件
 $base = Join-Path $env:TEMP 'opencode\sourcessynctest'
 $proj = "$base\proj"
