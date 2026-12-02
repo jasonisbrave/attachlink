@@ -1,20 +1,21 @@
 ﻿# =====================================================================
-# AttachLink 附件清单内容基线（SHA-256）功能测试
+# AttachLink 附件清单归档操作记录（auditlog.jsonl，SHA-256）功能测试
 # ---------------------------------------------------------------------
-# 生命周期：登记基线 -> 篡改附件 -> 体检红字警示且基线不被洗白
-#           -> 删除基线文件重建 -> 恢复一致。另测断链行不受影响。
+# 生命周期：登记（归集 v1）-> 篡改附件 -> 体检红字警示且记录不被洗白
+#           -> 删除记录文件重建 -> 恢复一致。另测断链行不受影响。
 # 用法：powershell -ExecutionPolicy Bypass -File test-hash.ps1
 # 期望末行：RESULT: PASS（夹具自动清理；FAIL 保留现场）
 # 注意：含中文，必须 UTF-8 with BOM。
 # =====================================================================
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'testlib\AuditFixture.ps1')
 $attach = [string]([char]0x9644 + [char]0x4EF6)   # 附件
 $idxName = $attach + [string]([char]0x6E05) + [string]([char]0x5355)   # 附件清单 = 附件 + 清 + 单
 $base = Join-Path $env:TEMP 'opencode\hashtest'
 $wbDir = "$base\proj"                             # 底稿所在目录
 $attDir = "$wbDir\$attach"
 $xlam = Join-Path $PSScriptRoot '..\dist\AttachLink.xlam'
-$baseline = "$attDir\_attachlink_baseline.csv"
+$auditLog = Get-AuditLogPath $attDir
 
 Remove-Item $base -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $attDir | Out-Null
@@ -34,12 +35,12 @@ $ws = $wb.Worksheets.Item(1)
 $names = @('a', 'b', 'broken')
 foreach ($i in 0..2) {
     $addr = $attach + '\' + $names[$i] + '.pdf'
-    $null = $ws.Hyperlinks.Add($ws.Cells.Item($i + 1, 1), $addr, '', ('L' + ($i + 1)))
+    $null = $ws.Hyperlinks.Add($ws.Cells.Item($i + 1, 1), $addr, '', '', ('L' + ($i + 1)))   # 第4参=ScreenTip、第5参=TextToDisplay（缺省会把地址当显示文本）
 }
 $wb.SaveAs("$wbDir\main.xlsx", 51)
 
 function ColF($xl, $path) {
-    # 打开底稿跑清单核心，读取 F 列（内容基线）状态与汇总文本
+    # 打开底稿跑清单核心，读取 F 列（归档操作记录）状态与汇总文本
     $w = $xl.Workbooks.Open($path)
     $summary = $xl.Run('AttachLink_BuildIndexCore', $w)
     $sheet = $w.Worksheets.Item($idxName)
@@ -58,34 +59,41 @@ function ColF($xl, $path) {
 $ok = $true
 function Check($cond, $label) { if (-not $cond) { $script:ok = $false; "FAIL: $label" } else { "pass: $label" } }
 
-'--- 1) 首次体检：登记基线 ---'
+'--- 1) 首次体检：登记（归集 v1） ---'
 $r1 = ColF $xl "$wbDir\main.xlsx"
 $r1.summary
-Check (Test-Path $baseline)                                '基线文件已生成'
-Check ($r1.vals["$attach\a.pdf"] -eq '已登记 v1')           'a.pdf 登记基线'
-Check ($r1.vals["$attach\b.pdf"] -eq '已登记 v1')          'b.pdf 登记基线'
-Check ($r1.vals["$attach\broken.pdf"] -eq '—')             '断链行不参与基线（—）'
-$h1 = (Get-Content $baseline) -join '|'
-Check ($h1 -match 'a\.pdf\|[0-9a-f]{64}')                  '基线含 a.pdf 的64位哈希'
+Check (Test-Path $auditLog)                                '归档操作记录已生成（_history\auditlog.jsonl）'
+Check ($r1.vals["$attach\a.pdf"] -eq '已登记 v1')           'a.pdf 登记 v1'
+Check ($r1.vals["$attach\b.pdf"] -eq '已登记 v1')          'b.pdf 登记 v1'
+Check ($r1.vals["$attach\broken.pdf"] -eq '—')             '断链行不参与登记（—）'
+Check ((Test-Utf8NoBom $auditLog) -and (Test-EndsWithCRLF $auditLog) -and (Test-OnlyCRLF $auditLog)) '记录文件 UTF-8 无 BOM、CRLF、末尾换行'
+$snap1 = Get-AuditSnapshot $attDir
+Check (Test-AuditKeys $snap1['a.pdf'])                     '事件 15 个键齐全且顺序固定'
+Check ([string]$snap1['a.pdf'].action -eq '归集' -and [int]$snap1['a.pdf'].ver -eq 1 -and [string]$snap1['a.pdf'].new -eq (Get-Sha256Hex "$attDir\a.pdf") -and [string]$snap1['a.pdf'].note -eq '（AttachLink 体检新登记）') '首登事件：归集 / v1 / new=64位小写哈希 / 备注（AttachLink 体检新登记）'
+Check ([string]$snap1['a.pdf'].tool -eq 'AttachLink v1.9.1' -and (Test-AuditBy ([string]$snap1['a.pdf'].by)) -and (Test-Iso ([string]$snap1['a.pdf'].at)) -and ([string]$snap1['a.pdf'].created -eq [string]$snap1['a.pdf'].at) -and ([string]$snap1['a.pdf'].updated -eq [string]$snap1['a.pdf'].at)) '首登事件：tool=AttachLink v1.9.1、by=本机用户、created=updated=at（ISO）'
+Check ([string]$snap1['a.pdf'].cell -eq 'main.xlsx!Sheet1!A1' -and [string]$snap1['a.pdf'].display -eq 'L1' -and [string]$snap1['a.pdf'].arch -eq 'a.pdf' -and [string]$snap1['a.pdf'].arch_text -eq 'a.pdf' -and [string]$snap1['a.pdf'].src -eq '') '首登事件：cell/display/arch/arch_text/src 口径'
+Check (@(Read-AuditLog $attDir).Count -eq 2)               '两个附件各一条事件（共 2 行）'
 
 '--- 2) 模拟同步端同名静默覆盖（篡改 a.pdf）---'
 Set-Content "$attDir\a.pdf" -Value 'CLOBBERED-by-sync'
 $r2 = ColF $xl "$wbDir\main.xlsx"
 Check ($r2.vals["$attach\a.pdf"] -eq '■ 内容变更')          '篡改被红字警示'
 Check ($r2.vals["$attach\b.pdf"] -eq '一致 v1')                '未动文件仍一致'
-$h2 = (Get-Content $baseline) -join '|'
-Check ($h1 -eq $h2)                                        '基线未被篡改洗白（哈希保持登记时值）'
+$snap2 = Get-AuditSnapshot $attDir
+Check ([string]$snap2['a.pdf'].new -eq [string]$snap1['a.pdf'].new) '记录未被篡改洗白（哈希保持登记时值）'
+Check (@(Read-AuditLog $attDir).Count -eq 2)               '内容变更不追加事件（仍 2 行）'
 Check ($r2.summary -match '内容变更 1')                     '汇总计入内容变更 1'
 
-'--- 3) 有意替换：删基线重建 ---'
-Remove-Item $baseline -Force
+'--- 3) 有意替换：删除记录文件重建 ---'
+Remove-Item $auditLog -Force
 $r3 = ColF $xl "$wbDir\main.xlsx"
-Check ($r3.vals["$attach\a.pdf"] -eq '已登记 v1')          '重建基线后重新登记'
+Check ($r3.vals["$attach\a.pdf"] -eq '已登记 v1')          '重建记录后重新登记'
 
 '--- 4) 二次体检全部一致 ---'
 $r4 = ColF $xl "$wbDir\main.xlsx"
 Check ($r4.vals["$attach\a.pdf"] -eq '一致 v1')                'a.pdf 一致'
 Check ($r4.vals["$attach\b.pdf"] -eq '一致 v1')                'b.pdf 一致'
+Check (@(Read-AuditLog $attDir).Count -eq 2)               '一致体检不追加事件（仍 2 行）'
 
 '--- 5) 哈希引擎矩阵（R4：CAPI 主路径 / certutil / 纯 VBA 回退 / 生产分派） ---'
 $engDir = "$base\eng"

@@ -3,6 +3,7 @@
 # 注意：只 Quit 自己拉起的 COM 实例，不动用户已开的 WPS
 # =====================================================================
 $ErrorActionPreference = 'Continue'
+. (Join-Path $PSScriptRoot 'testlib\AuditFixture.ps1')
 $attach = [string]([char]0x9644 + [char]0x4EF6)
 $idxName = $attach + [string]([char]0x6E05) + [string]([char]0x5355)
 $base = "$env:TEMP\opencode\wpstest"
@@ -33,7 +34,9 @@ try {
     $r = $wps.Run('AttachLink_SelfTest')
     Check ($r -eq $true) 'SelfTest（晚绑定改造后可编译）'
     $v = $wps.Run('AttachLink_GetVersion')
-    Check ("$v" -eq '1.8.1') "GetVersion=1.8.1（实际 $v）"
+    $basSrc = Join-Path $PSScriptRoot '..\src\AttachLink.bas'
+    $expectVer = [regex]::Match([IO.File]::ReadAllText($basSrc, [Text.Encoding]::UTF8), 'ATTACHLINK_VERSION\s+As\s+String\s*=\s*"([^"]+)"').Groups[1].Value
+    Check ("$v" -eq '1.9.1' -and $expectVer -eq '1.9.1') "GetVersion=1.9.1（实际 $v，源码 $expectVer）"
 } catch { Check $false "打开/SelfTest 失败: $($_.Exception.Message.Split("`n")[0])" }
 
 '--- 2) 清单/体检（含标记回退） ---'
@@ -56,7 +59,7 @@ try {
             $row++
         }
         Check ($vals["$attach\a.pdf"].E -eq '正常')          '存在性检查正常'
-        Check ($vals["$attach\a.pdf"].F -like '*v1*')         "基线登记（实际 [$($vals["$attach\a.pdf"].F)]）"
+        Check ($vals["$attach\a.pdf"].F -like '*v1*')         "登记 v1（实际 [$($vals["$attach\a.pdf"].F)]）"
         Check ($vals["$attach\missing.pdf"].E -eq '断链')     '断链检查'
     }
     "--- 汇总: $($summary -replace "`r`n", ' | ')"
@@ -72,14 +75,13 @@ try {
 
 '--- 3) 插入文件夹核心 ---'
 try {
+    $cntBefore = @(Read-AuditLog $attDir).Count
     $r3 = $wps.Run('AttachLink_InsertFolderCore', $srcDir)
     "    raw 返回: [$r3]"
     Check ($r3 -and $r3 -notlike '失败：*') 'InsertFolderCore 执行'
     Check (Test-Path "$attDir\证据包\子目录\发票.pdf") '文件夹复制+子目录'
-    Check (Test-Path "$attDir\_attachlink_baseline.csv") '基线文件生成'
-    if (Test-Path "$attDir\_attachlink_baseline.csv") {
-        Check ((Get-Content "$attDir\_attachlink_baseline.csv" -Encoding UTF8) -match '子目录') '基线含子目录文件'
-    }
+    Check (@(Read-AuditLog $attDir).Count -eq $cntBefore) '插入文件夹引用不追加归档操作记录（由体检登记）'
+    Check (-not (Test-Path "$attDir\_attachlink_baseline.csv")) '旧基线 CSV 不再生成'
     "--- 汇总: $($r3 -replace "`r`n", ' | ')"
 } catch { Check $false "文件夹失败: $($_.Exception.Message.Split("`n")[0])" }
 

@@ -9,7 +9,7 @@
 # =====================================================================
 param(
     [switch]$TestKit,
-    [string]$ReFilingExe = ''   # 随包分发的第三方 Re-Filing 工具 exe；缺省自动取 vendor\Re-Filing\ → shake-hand\ 下版本最新的 Re-Filing*.exe
+    [string]$ReFilingExe = ''   # 随包分发的第三方 Re-Filing 工具 exe；缺省自动取 vendor\Re-Filing\ → shake-hand\（含一层子目录 v1\、v2\…）下版本最新的 Re-Filing*.exe
 )
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
@@ -37,9 +37,10 @@ function Compare-RefilingNums([long[]]$a, [long[]]$b) {
 }
 if (-not $ReFilingExe) {
     $rfCands = @()
+    # shake-hand\ 自 2026-12-02 起按版本分子目录（v1\、v2\…），所以向下多找一层；vendor\Re-Filing 仍是首选位置
     foreach ($rfBase in @((Join-Path $root 'vendor\Re-Filing'), (Join-Path $root 'shake-hand'))) {
         if (Test-Path -LiteralPath $rfBase) {
-            $rfCands += @(Get-ChildItem -LiteralPath $rfBase -Filter 'Re-Filing*.exe' -File -ErrorAction SilentlyContinue)
+            $rfCands += @(Get-ChildItem -LiteralPath $rfBase -Filter 'Re-Filing*.exe' -File -Recurse -Depth 1 -ErrorAction SilentlyContinue)
         }
     }
     $best = $null; $bestNums = $null
@@ -53,7 +54,7 @@ if (-not $ReFilingExe) {
     if ($best) { $ReFilingExe = $best.FullName }
 }
 if (-not ($ReFilingExe -and (Test-Path -LiteralPath $ReFilingExe))) {
-    throw ("未找到 Re-Filing 工具：请把 Re-Filing*.exe 放到 vendor\Re-Filing\ 或 shake-hand\ 目录下（会自动取版本最新的），" +
+    throw ("未找到 Re-Filing 工具：请把 Re-Filing*.exe 放到 vendor\Re-Filing\ 或 shake-hand\（含其一层子目录，如 shake-hand\v2\）下（会自动取版本最新的），" +
            "或用 -ReFilingExe <exe 路径> 显式指定")
 }
 Write-Host "Re-Filing 工具：$ReFilingExe"

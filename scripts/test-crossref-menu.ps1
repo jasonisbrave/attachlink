@@ -50,6 +50,17 @@ Check ($bodyInsert -match '直指原文件')                   '插入附件：�
 Check ($bodyFolder -match 'linkAddr = srcDir')            '插入文件夹：链接地址回退为源文件夹绝对路径'
 Check (-not $src.Contains('lastNotifiedAttachDir'))     '全模块：旧单变量记录 lastNotifiedAttachDir 已移除'
 
+'--- 0b) 静态守卫：归档操作记录 auditlog.jsonl（v1.9.1）——旧基线锚点退役、新锚点在位 ---'
+Check ($src -notmatch '_attachlink_baseline\.csv')        '全模块：不再引用 _attachlink_baseline.csv'
+Check ($src -notmatch 'SaveBaseline\(')                   '全模块：SaveBaseline( 已移除'
+Check ($src -notmatch 'ParseBaselineFile\(')              '全模块：ParseBaselineFile( 已移除'
+Check ($src -notmatch 'LoadBaselineEx\(')                 '全模块：LoadBaselineEx( 已移除'
+Check ($src -match 'AUDITLOG_FILE')                       '常量 AUDITLOG_FILE 在位'
+Check ($src -match 'AUDITLOCK_FILE')                      '常量 AUDITLOCK_FILE 在位'
+foreach ($fn in 'AuditLoadEx', 'AuditFlush', 'AuditAppend', 'AuditKeyOf', 'AuditRelay') {
+    Check ($src.Contains($fn))                            "函数 $fn 在位"
+}
+
 # ---- Excel 实例（隐藏）。打开加载项之前没有 EXCEL7 窗口，常驻看门狗不会附着；打开之后加载项自带一个隐藏
 #      文档窗口，看门狗会看到并按「隐藏窗口」跳过——下面还第一时间装载 dist 副本，它更不会抢装 ----
 Add-Type -Namespace WM -Name U32 -MemberDefinition '[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint p);'

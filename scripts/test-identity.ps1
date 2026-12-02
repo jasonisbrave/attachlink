@@ -2,12 +2,13 @@
 # AttachLink 2.0 引用模型测试：插入去复制化 + 台账登记 + 断链修复回归
 # （原 T2/T3 复制身份规则的断言随复制模型移出，将由归档侧（Re-Filing）
 #   的归档实现重新覆盖；本套件保留：插入直指原文件 / 台账登记语义 /
-#   # 拒绝 / 断链修复七场景与哈希去重 / 体检基线读取稳健性 / O-04 修复失败关闭）
+#   # 拒绝 / 断链修复七场景与哈希去重 / 体检记录读取稳健性 / O-04 修复失败关闭）
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File test-identity.ps1
 # 期望末行：RESULT: PASS（夹具自动清理；FAIL 保留现场）
 # 注意：含中文，必须 UTF-8 with BOM。
 # =====================================================================
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'testlib\AuditFixture.ps1')
 $attach = [string]([char]0x9644 + [char]0x4EF6)   # 附件
 $idxName = $attach + [string]([char]0x6E05) + [string]([char]0x5355)   # 附件清单
 $base = Join-Path $env:TEMP 'opencode\identitytest'
@@ -23,7 +24,7 @@ function SrcKey($p) { Sha $p }
 
 # ---- 夹具 ----
 Remove-Item $base -Recurse -Force -ErrorAction SilentlyContinue
-$wbDir = "$base\proj";  $attDir = "$wbDir\$attach";  $baseline = "$attDir\_attachlink_baseline.csv"
+$wbDir = "$base\proj";  $attDir = "$wbDir\$attach"
 $ledger = "$attDir\_history\RFsource_ledger.json"
 $srcA = "$base\srcA"; $srcB = "$base\srcB"; $srcC = "$base\srcC"; $srcD = "$base\srcD"
 New-Item -ItemType Directory -Force -Path $wbDir, $srcA, $srcB, $srcC, $srcD | Out-Null
@@ -73,7 +74,7 @@ try {
     $s1 = [string]$xl.Run('AttachLink_InsertCore', "$srcA\new1.pdf", $ws1.Range('A1'))
     "    $s1"
     Check (-not (Test-Path "$attDir\new1.pdf"))                        '1: 无副本（不复制）'
-    Check (-not (Test-Path $baseline))                                 '1: 不生成内容基线（基线改由归档侧生成）'
+    Check (-not (Test-Path (Get-AuditLogPath $attDir)))                '1: 不生成归档操作记录（记录由体检/归档侧生成）'
     $hl1 = $ws1.Cells.Item(1, 1).Hyperlinks.Item(1)
     Check ($hl1.Address -ieq "$srcA\new1.pdf")                          '1: 链接地址为原文件绝对路径'
     Check ($s1 -like '*已插入 1*' -and $s1 -like '*直指原文件*')          '1: 汇总明示直指原文件'
@@ -117,7 +118,7 @@ try {
     Check ((Read-LedgerJ).items.Count -eq 2)                           '5: 台账无新增（拒绝在登记之前）'
 
     # ================= 断链修复（proj2，夹具手工构建自包含态） =================
-    $wbDir2 = "$base\proj2"; $attDir2 = "$wbDir2\$attach"; $baseline2 = "$attDir2\_attachlink_baseline.csv"
+    $wbDir2 = "$base\proj2"; $attDir2 = "$wbDir2\$attach"
     $repDir = "$base\repair"
     New-Item -ItemType Directory -Force -Path $attDir2, $repDir, "$base\foldersrc\foldC", "$base\foldersrc\foldA" | Out-Null
     $wb2 = $xl.Workbooks.Add()
@@ -136,7 +137,7 @@ try {
     $null = $ws2.Hyperlinks.Add($ws2.Cells.Item(6, 1), ($attach + '\rf.pdf'), '', 'RF')
     $null = $ws2.Hyperlinks.Add($ws2.Cells.Item(7, 1), ($attach + '\dup.pdf'), '', 'DUP')
     $null = $ws2.Hyperlinks.Add($ws2.Cells.Item(8, 1), ($attach + '\dup.pdf'), '', 'DUP2')
-    # 文件夹：foldC（将一致）、foldA（将不符）手工放置；foldB 无基线
+    # 文件夹：foldC（将一致）、foldA（将不符）手工放置；foldB 无登记
     New-Item -ItemType Directory -Force -Path "$attDir2\foldC", "$attDir2\foldA" | Out-Null
     Set-Content "$base\foldersrc\foldC\c1.pdf" -Value 'FC-content'
     Set-Content "$base\foldersrc\foldA\f1.pdf" -Value 'FA-orig'
@@ -145,12 +146,12 @@ try {
     $null = $ws2.Hyperlinks.Add($ws2.Cells.Item(9, 1), ($attach + '\foldC'), '', 'FC')
     $null = $ws2.Hyperlinks.Add($ws2.Cells.Item(10, 1), ($attach + '\foldA'), '', 'FA')
     $null = $ws2.Hyperlinks.Add($ws2.Cells.Item(11, 1), ($attach + '\foldB'), '', 'FB')
-    $null = $xl.Run('AttachLink_BuildIndexCore', $wb2)                  # 全量登记基线（生产同路径）
+    $null = $xl.Run('AttachLink_BuildIndexCore', $wb2)                  # 全量登记（生产同路径）
     $ws2.Cells.Item(1, 1).Hyperlinks.Item(1).TextToDisplay = 'RA-显示名'
     $dispBefore = $ws2.Cells.Item(1, 1).Hyperlinks.Item(1).TextToDisplay
 
     # 修复源目录：同名同内容 ra/dup；rb 同名异内容 + 同内容异名候选；rc 只有同名异内容；
-    # rd 两个同内容异名候选；re 无基线按名；foldC 一致 / foldA 不符 / foldB 无基线
+    # rd 两个同内容异名候选；re 无登记按名；foldC 一致 / foldA 不符 / foldB 无登记
     Set-Content "$repDir\ra.pdf" -Value 'ra-original-content'
     Set-Content "$repDir\rb.pdf" -Value 'RB-DIFFERENT'
     Set-Content "$repDir\renamed-rb.pdf" -Value 'rb-original-content'
@@ -164,7 +165,7 @@ try {
     Set-Content "$repDir\foldA\f1.pdf" -Value 'FA-TAMPERED'
     Set-Content "$repDir\foldB\f2.pdf" -Value 'FB-content'
 
-    # 制造断链：移走附件（保持基线）
+    # 制造断链：移走附件（保持登记）
     foreach ($n in 'ra', 'rb', 'rc', 'rd', 're', 'dup') { Remove-Item "$attDir2\$n.pdf" -Force }
     Remove-Item "$attDir2\foldA", "$attDir2\foldB", "$attDir2\foldC" -Recurse -Force -ErrorAction SilentlyContinue
 
@@ -185,16 +186,17 @@ try {
     Check (Test-Path "$attDir2\re.pdf")                                 '6e: re.pdf 已落回'
     Check ($ws2.Cells.Item(5, 1).Hyperlinks.Item(1).Address -eq "$attach\re.pdf") '6e: 链接已重连'
     Check ($s6 -like '*未校验*')                                        '6e: 汇总标注未校验'
-    $blR = [string]([IO.File]::ReadAllText($baseline2))
-    Check ($blR -match '(?m)^re\.pdf\|[0-9a-f]{64}\|1\|')               '6e: 基线登记 v1（建立身份）'
+    $snapR = Get-AuditSnapshot $attDir2
+    Check ($snapR.ContainsKey('re.pdf') -and [int]$snapR['re.pdf'].ver -eq 1 -and [string]$snapR['re.pdf'].new -match '^[0-9a-f]{64}$') '6e: 记录登记 v1（建立身份）'
     Check ($ws2.Cells.Item(6, 1).Hyperlinks.Item(1).Address -eq "$attach\rf.pdf") '6f: 链接已改指本附件夹'
     Check ($s6 -like '*仅改指*')                                        '6f: 汇总含「仅改指」'
     Check (Test-Path "$attDir2\foldC\c1.pdf")                           '6g: foldC 内容一致已合并'
-    Check (-not (Test-Path "$attDir2\foldA"))                           '6g: foldA 与基线不符未合并'
-    Check (Test-Path "$attDir2\foldB\f2.pdf")                           '6g: foldB 无基线按名重连'
-    Check ($s6 -like '*与基线不符未合并 1*')                            '6g: 汇总计数（不符 1）'
-    $blR2 = [string]([IO.File]::ReadAllText($baseline2))
-    Check ($blR2 -match ('(?m)^' + [regex]::Escape('foldb\f2.pdf') + '\|')) '6g: foldB 文件已登记基线'
+    Check (-not (Test-Path "$attDir2\foldA"))                           '6g: foldA 与记录不符未合并'
+    Check (Test-Path "$attDir2\foldB\f2.pdf")                           '6g: foldB 无登记按名重连'
+    Check ($s6 -like '*不符未合并 1*')                                  '6g: 汇总计数（不符 1）'
+    $snapR2 = Get-AuditSnapshot $attDir2
+    Check ($snapR2.ContainsKey('foldb\f2.pdf'))                            '6g: foldB 文件已登记（foldb\f2.pdf）'
+    Check ([string]$snapR2['foldb\f2.pdf'].note -eq '（AttachLink 断链修复登记）') '6g: foldB 登记备注（AttachLink 断链修复登记）'
 
     '--- 7) 显示名在重连前后不变 ---'
     Check ($ws2.Cells.Item(1, 1).Hyperlinks.Item(1).TextToDisplay -eq $dispBefore) '7: 显示名不变'
@@ -231,7 +233,7 @@ try {
     Copy-Item "$srcA\dup2.pdf" "$attDir4\dup2.pdf"
     $null = $ws4.Hyperlinks.Add($ws4.Cells.Item(1, 1), ($attach + '\dup2.pdf'), '', 'D1')
     $null = $ws4.Hyperlinks.Add($ws4.Cells.Item(2, 1), ($attach + '\dup2.pdf'), '', 'D2')
-    $null = $xl.Run('AttachLink_BuildIndexCore', $wb4)                  # 登记基线
+    $null = $xl.Run('AttachLink_BuildIndexCore', $wb4)                  # 登记
     Remove-Item "$attDir4\dup2.pdf" -Force
     Set-Content "$repDir4\dup2.pdf" -Value 'dup2-content'
     $null = $xl.Run('AttachLink_ResetHashCount')
@@ -242,8 +244,8 @@ try {
     Check ((Test-Path "$attDir4\dup2.pdf") -and ($ws4.Cells.Item(2, 1).Hyperlinks.Item(1).Address -eq "$attach\dup2.pdf")) '9: 两条断链均已重连'
     $wb4.Close($true)
 
-    '--- 10) O-04：基线损坏 = 修复失败关闭（插入已不读基线，不再失败关闭） ---'
-    $wbDir5 = "$base\proj5"; $attDir5 = "$wbDir5\$attach"; $baseline5 = "$attDir5\_attachlink_baseline.csv"
+    '--- 10) O-04：归档操作记录不可读 = 修复失败关闭（插入不读记录，不再失败关闭） ---'
+    $wbDir5 = "$base\proj5"; $attDir5 = "$wbDir5\$attach"; $auditLog5 = Get-AuditLogPath $attDir5
     New-Item -ItemType Directory -Force -Path $attDir5 | Out-Null
     Set-Content "$srcA\m1.pdf" -Value 'M1-content'
     Copy-Item "$srcA\m1.pdf" "$attDir5\m1.pdf"
@@ -251,19 +253,30 @@ try {
     $ws5 = $wb5.Worksheets.Item(1)
     $wb5.SaveAs("$wbDir5\main5.xlsx", 51)
     $null = $ws5.Hyperlinks.Add($ws5.Cells.Item(1, 1), ($attach + '\m1.pdf'), '', 'M1')
-    Add-Content $baseline5 -Value 'bad|three|fields' -Encoding UTF8       # 制造损坏基线
-    $snap10 = [IO.File]::ReadAllBytes($baseline5)
-    $s10 = [string]$xl.Run('AttachLink_RepairCore', $wb5, $srcA)
-    "    $($s10 -split "`n" | Select-Object -First 1)"
-    Check ($s10 -like '失败：基线文件损坏或无法读取*')                       '10: 修复被失败关闭'
-    Check ([Convert]::ToBase64String([IO.File]::ReadAllBytes($baseline5)) -eq [Convert]::ToBase64String($snap10)) '10: 损坏基线未被覆盖'
-    # 对照：插入不读基线 → 损坏基线不影响插入（引用模型）
-    $s10b = [string]$xl.Run('AttachLink_InsertCore', "$srcA\m1.pdf", $ws5.Range('A2'))
-    Check ($s10b -like '已插入 1*')                                      '10b: 插入不受损坏基线影响（不再读基线）'
+    # 预置一条正常登记（m1 归集 v1），再独占锁定 → 整个文件不可读（C7 唯一的「损坏」语义）
+    Write-AuditLog -AttachDir $attDir5 -Lines @((New-AuditEvent -Arch 'm1.pdf' -New (Get-Sha256Hex "$attDir5\m1.pdf") -Cell "$($wb5.Name)!Sheet1!A1" -Display 'M1'))
+    $snap10 = [IO.File]::ReadAllBytes($auditLog5)
+    $lock10 = [IO.File]::Open($auditLog5, 'Open', 'Read', 'None')
+    try {
+        $s10 = [string]$xl.Run('AttachLink_RepairCore', $wb5, $srcA)
+        "    $($s10 -split "`n" | Select-Object -First 1)"
+        Check ($s10 -like '失败：归档操作记录无法读取*')                     '10: 修复被失败关闭'
+    } finally { $lock10.Close() }
+    Check ([Convert]::ToBase64String([IO.File]::ReadAllBytes($auditLog5)) -eq [Convert]::ToBase64String($snap10)) '10: 不可读记录未被覆盖'
+    # 对照①：坏行（无法解析的 JSON）只跳过、不失败关闭
+    Add-AuditRawLines -AttachDir $attDir5 -Lines @('{ this is not json')
+    $s10c = [string]$xl.Run('AttachLink_RepairCore', $wb5, $srcA)
+    Check ($s10c -notlike '失败：归档操作记录无法读取*')                    '10c: 坏行跳过、不失败关闭'
+    # 对照②：插入不读记录 → 不可读记录不影响插入（引用模型）
+    $lock10b = [IO.File]::Open($auditLog5, 'Open', 'Read', 'None')
+    try {
+        $s10b = [string]$xl.Run('AttachLink_InsertCore', "$srcA\m1.pdf", $ws5.Range('A2'))
+    } finally { $lock10b.Close() }
+    Check ($s10b -like '已插入 1*')                                      '10b: 插入不受记录不可读影响（不读记录）'
     $wb5.Close($true)
 
     '--- 11) O-02：子目录断链不回退借根目录同名键（防张冠李戴；读侧逻辑未变） ---'
-    $wbDir7 = "$base\proj7"; $attDir7 = "$wbDir7\$attach"; $baseline7 = "$attDir7\_attachlink_baseline.csv"; $repDir11 = "$base\repair16"
+    $wbDir7 = "$base\proj7"; $attDir7 = "$wbDir7\$attach"; $repDir11 = "$base\repair16"
     New-Item -ItemType Directory -Force -Path "$attDir7\sub", $repDir11 | Out-Null
     Set-Content "$attDir7\a.pdf" -Value 'ROOT-content'
     Set-Content "$attDir7\sub\a.pdf" -Value 'SUB-original-content'
@@ -272,9 +285,10 @@ try {
     $null = $ws7.Hyperlinks.Add($ws7.Cells.Item(1, 1), ($attach + '\a.pdf'), '', 'ROOT')
     $null = $ws7.Hyperlinks.Add($ws7.Cells.Item(2, 1), ($attach + '\sub\a.pdf'), '', 'SUB')
     $wb7.SaveAs("$wbDir7\main7.xlsx", 51)
-    $null = $xl.Run('AttachLink_BuildIndexCore', $wb7)                       # 登记 root 与 sub 两条键
-    $bl11 = Get-Content $baseline7 -Encoding UTF8 | Where-Object { $_ -notlike 'sub\*' }
-    Set-Content $baseline7 -Value $bl11 -Encoding UTF8
+    # 只登记 root 键（sub 键不登记：等价于旧场景「登记后删 sub 键」的终态——修复不得借 root 键张冠李戴）
+    Write-AuditLog -AttachDir $attDir7 -Lines @(
+        (New-AuditEvent -Arch 'a.pdf' -New (Get-Sha256Hex "$attDir7\a.pdf") -Cell "$($wb7.Name)!Sheet1!A1" -Display 'ROOT')
+    )
     Remove-Item "$attDir7\sub\a.pdf" -Force                                  # 子目录断链
     Set-Content "$repDir11\a.pdf" -Value 'ROOT-content'                      # 修复源只有「根目录内容」同名文件
     $s11 = [string]$xl.Run('AttachLink_RepairCore', $wb7, $repDir11)

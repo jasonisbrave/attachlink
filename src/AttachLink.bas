@@ -12,9 +12,9 @@ Attribute VB_Name = "AttachLink"
 '   1c. 重命名链接显示名：只改超链接显示文本（应对收到的文件命名不规
 '      范），不改动文件本身与链接地址
 '   2. 附件清单/体检：按底稿 sheet 分组编号（sheet名-01），
-'      检查每个附件是否存在（断链红字）+ SHA-256 内容基线校验
-'      （基线存附件夹内 _attachlink_baseline.csv，随附件夹迁移/同步；
-'        内容被替换/篡改/同步同名覆盖时红字「■ 内容变更」持续警示）
+'      检查每个附件是否存在（断链红字）+ SHA-256 内容校验
+'      （校验依据 = 附件夹内 _history\auditlog.jsonl 归档操作记录（v1.9.1 起，与 Re-Filing 共写，
+'        取代旧版的内容基线 csv 文件）；内容被替换/篡改/同步同名覆盖时红字「■ 内容变更」持续警示）
 '   3. 断链修复：指定附件文件夹当前位置，按文件名自动重连
 '   4. 清除链接：清除选区内的附件链接并恢复单元格字体格式
 '   5. 保存保护：保存时自动把被 Excel 改写为绝对路径的附件链接
@@ -61,6 +61,18 @@ Public Const HOTKEY_INDEX As String = "^+k"     ' Ctrl+Shift+K
 Public Const INDEX_SHEET_NAME As String = "附件清单"
 
 ' 版本号（单一事实源：安装器/看门狗日志/支持排障都以此为准；语义化递增）
+' 1.9.1：预研·归档操作记录 auditlog.jsonl（不发版；按联合作者 2026-12-02 定稿的共通字段规格
+'       shake-hand\v2\归档操作记录_共通字段规格.md，与 Re-Filing v0.3.0 共写一份留痕）——
+'       ① 旧版的内容基线 csv 文件废弃，不再读写；内容校验的依据改为 <附件夹>\_history\auditlog.jsonl
+'         （UTF-8 无 BOM、CRLF、一行一条 JSON、15 字段，只追加不覆盖），体检按 arch（小写文件名）分组、
+'         取该组最后一条还原快照；坏行跳过、CRLF/LF 都认、tool 带不带版本号都能显示；
+'       ② 版本接力改为哈希驱动（与 action 无关）：首次出现 v1、哈希不变沿用、哈希变了 +1，created 永不变；
+'         AttachLink 写 归集（体检/断链修复新登记）、受控替换（源文件更新同步 / 附件版本更新）、
+'         只登记更替（副本已是源文件当前内容）三类事件，SyncOne 不再无条件 +1；
+'       ③ 写入经 _history\RFsync.lock 互斥（独占创建，超 60 秒视为陈旧锁），体检/修复的登记先缓冲、
+'         取消即丢弃；会话级 syncMarks 删除，清单「更替记录」直接读流水的 note；
+'       ④ 清理插入即复制时代的死代码（ArchiveFileEx / SaveAsAnomalyCopy / FolderCopiesMatch /
+'         NextFolderCopyName / EnsureAttachDirPrompted / BaselineMismatch）
 ' 1.9.0：预研·引用登记与归档一次切换（不发版；维护者 2026-12-01 定：插入不再复制入附件夹，只统一登记中介
 '       JSON；归档时 Re-Filing 按登记统一复制入附件夹并把链接改写为相对链接，方便传递）。第一批（插入侧 + 删除侧）：
 '       ① 三个插入入口去复制化：链接直指原文件/原文件夹（绝对地址，保存时 Excel 自行相对化）；不再复制副本、
@@ -127,22 +139,31 @@ Public Const INDEX_SHEET_NAME As String = "附件清单"
 ' 1.2.1：风险处置（Issue #1）——看门狗父进程白名单（配置化默认开放）+ 装载版本日志
 ' 1.2.0：文件夹引用（复制入附件夹+夹内基线）/ 重命名链接显示名 / 插入对话框记忆上次源目录 / 右键菜单二级化
 ' ■ 发布流程约定：版本发布（GitHub Release + git push）必须先经用户确认
-Public Const ATTACHLINK_VERSION As String = "1.9.0"
+Public Const ATTACHLINK_VERSION As String = "1.9.1"
 '=====================================================================
 
 Private Const MENU_TAG As String = "AttachLinkCtx"
-' 内容基线文件名（位于附件文件夹内，随附件夹整体迁移/同步；UTF-8，格式：相对子路径|SHA-256）
-Private Const BASELINE_FILE As String = "_attachlink_baseline.csv"
-' Re-Filing 对接：源文件台账——位置、结构、合并规则以 shake-hand\Re-Filing_源文件记录日志_对接规格(1).md 为准
+' 归档操作记录（v1.9.1，与 Re-Filing 共写的唯一留痕契约；规格见 shake-hand\v2\归档操作记录_共通字段规格.md）：
+' 位置 <附件夹>\_history\auditlog.jsonl，UTF-8 无 BOM，一行一条 JSON（15 字段），只追加、永不覆盖。
+' 旧版的内容基线 csv 文件自本版起废弃，不再读写。
+Private Const AUDITLOG_FILE As String = "auditlog.jsonl"
+' 写入互斥锁（规格第八节第 4 条）：独占创建；存在且超过 AUDITLOCK_STALE_SEC 秒未更新视为陈旧锁、可打破
+Private Const AUDITLOCK_FILE As String = "RFsync.lock"
+Private Const AUDITLOCK_STALE_SEC As Long = 60
+' AttachLink 写入 note 字段的固定来源说明（规格：受控替换写「（源文件更新，经同步）」含括号）
+Private Const NOTE_REGISTER_INDEX As String = "（AttachLink 体检新登记）"
+Private Const NOTE_REGISTER_REPAIR As String = "（AttachLink 断链修复登记）"
+Private Const NOTE_SYNC_REPLACED As String = "（源文件更新，经同步）"
+Private Const NOTE_SYNC_ALREADY As String = "（副本已是源文件当前内容，已登记更替）"
+Private Const NOTE_VERSION_UPDATE As String = "（附件版本更新）"
+' Re-Filing 对接：源文件台账——位置、结构、合并规则以 shake-hand\v1\Re-Filing_源文件记录日志_对接规格(1).md 为准
 Private Const LEDGER_DIR As String = "_history"
 Private Const LEDGER_FILE As String = "RFsource_ledger.json"
 ' 台账最近一次写入失败的原因（LedgerLoad / LedgerSave 写入，调用方带进提示；"" = 最近一次成功）
 Private lastLedgerError As String
-' v1.8.1（Issue #3）源文件更新同步：候选种类与本会话内经同步更替过的附件（键 = 附件夹内相对子路径小写 → 源文件修改时间），
-' 清单「更替记录」据此注明「源文件更新」
+' v1.8.1（Issue #3）源文件更新同步的候选种类（快照与「更替记录」改为直接读归档操作记录，见「归档操作记录」一节）
 Private Const SYNC_SRC_CHANGED As Long = 1     ' 副本完好、源文件内容已变 → 用源文件替换副本
-Private Const SYNC_ALREADY As Long = 2         ' 副本已是源文件当前内容、基线未登记 → 只登记更替
-Private syncMarks As Object
+Private Const SYNC_ALREADY As Long = 2         ' 副本已是源文件当前内容、流水未登记 → 只登记更替
 ' 通用 JSON 解析 / 输出的会话状态（单线程使用；每次 JsonParse 复位，JsonDump 复位 jOut）
 Private jText As String
 Private jPos As Long
@@ -168,6 +189,12 @@ End Type
 Private Declare PtrSafe Function GetFileAttributesExW Lib "kernel32.dll" (ByVal lpFileName As LongPtr, ByVal fInfoLevelId As Long, ByRef lpFileInformation As FILE_ATTRIBUTE_DATA) As Long
 #Else
 Private Declare Function GetFileAttributesExW Lib "kernel32.dll" (ByVal lpFileName As Long, ByVal fInfoLevelId As Long, ByRef lpFileInformation As FILE_ATTRIBUTE_DATA) As Long
+#End If
+' 归档操作记录写锁的等待（v1.9.1）：锁被占用时每次重试前 Sleep 100 毫秒；同样按 #If Win64 双分支
+#If Win64 Then
+Private Declare PtrSafe Sub Sleep Lib "kernel32.dll" (ByVal dwMilliseconds As Long)
+#Else
+Private Declare Sub Sleep Lib "kernel32.dll" (ByVal dwMilliseconds As Long)
 #End If
 
 ' ■ VBA 位置规则：模块级 Declare 必须放在【第一条过程之前】（本声明区）。
@@ -212,8 +239,11 @@ Private capiState As Long
 Private notifiedAttachDirs As Object
 ' 上次选取附件/文件夹的源目录（会话级记忆：插入对话框优先定位到这里，不再每次落在附件夹）
 Private lastSourceDir As String
-' 基线最近一次解析/写入失败原因（SaveBaseline/LoadBaselineEx 写入，调用方带进提示）
+' 归档操作记录 / 文件替换最近一次读写失败的原因（AuditLoadEx / AuditFlush / ReplaceFileSafely 写入，调用方带进提示）
 Private lastBaselineError As String
+' 归档操作记录的操作者（by 字段）会话缓存：首次写入时读一次 Re-Filing 的归档人姓名
+Private auditOpCache As String
+Private auditOpLoaded As Boolean
 ' 单次 Core 运行内的哈希缓存（按完整路径小写去重；各 Core 入口开始时重置，T14 去重基础）
 Private hashCache As Object
 ' Sha256File 真实计算次数（缓存命中不计；诊断用，经 AttachLink_GetHashCount 读取）
@@ -245,56 +275,9 @@ Private testCancelInFolder As Long
 ' 测试钩子（仅测试使用）：>0 时 InsertCoreInner 开头抛未处理错误，验证
 ' O-06/V2 包装器出错兜底（忙碌标志复位 + 「失败：<过程名> - <原因>」）。生产恒 0。
 Private testThrowAtInsert As Long
-' 测试钩子（仅测试使用）：>0 时 ArchiveFileEx 首次复制完成后向源文件追加字节
-' （源大小变化），验证 V11b 复制后校验以目标实际哈希登记。生产恒 0。
+' 测试钩子（仅测试脚本使用；保留供编译探针清单调用，v1.9.1 起已无消费者——它原属插入即复制的 ArchiveFileEx）
+' >0 时原本表示复制完成后向源文件追加字节。生产路径恒为 0。
 Private testGrowAfterCopy As Long
-
-' 归档判定类别（ArchiveFileEx 的 category 输出）
-Private Const CAT_NEW As Long = 1       ' 目标不存在，已复制并登记
-Private Const CAT_INSITU As Long = 2    ' 源文件已在附件夹内（不复制）
-Private Const CAT_REUSED As Long = 3    ' 同名同内容，静默复用
-Private Const CAT_RENAMED As Long = 4   ' 同名异内容，自动另存 主名(n).ext
-Private Const CAT_POPUP As Long = 5     ' 哈希不可用，退回弹窗确认路径
-Private Const CAT_ANOMALY As Long = 6   ' 副本与既有基线不一致（疑似被篡改），未复用、已另存（O-05）
-
-' O-05：三方哈希一致性闸——夹内已有副本要被「复用/仅改指」扩散新链接前，必须
-' copy==baseline==source。基线已登记且副本哈希与基线不符（副本疑似被篡改，体检会
-' 标红）时返回 True：调用方不得复用，必须另存新名（新副本自带一致基线）。
-Private Function BaselineMismatch(ByVal base As Object, ByVal key As String, ByVal hCopy As String) As Boolean
-    If Len(hCopy) = 0 Then Exit Function
-    If base.Exists(key) Then
-        If StrComp(hCopy, Split(base(key), "|")(0), vbTextCompare) <> 0 Then BaselineMismatch = True
-    End If
-End Function
-
-' O-05：副本与基线不一致时的安全另存——沿用「主名(n).ext」不覆盖任何既有文件，
-' 新副本登记后自身基线三方一致。knownHash 传副本预期哈希（ByRef 回传目标实际
-' 哈希，V11b 复制后校验）。返回另存路径；失败返回 ""。
-Private Function SaveAsAnomalyCopy(ByVal fso As Object, ByVal srcPath As String, _
-        ByVal attachDir As String, ByVal fName As String, ByRef category As Long, _
-        ByRef detail As String, ByRef knownHash As String) As String
-    Dim baseName As String, extName As String, n As Long, cand As String
-    Dim szA As Variant, mtA As Variant
-    baseName = fso.GetBaseName(fName)
-    extName = fso.GetExtensionName(fName)
-    n = 2
-    Do
-        cand = attachDir & "\" & baseName & "(" & n & ")" & IIf(Len(extName) > 0, "." & extName, "")
-        If Not fso.FileExists(cand) Then
-            SnapshotSrcFile fso, srcPath, szA, mtA
-            fso.CopyFile srcPath, cand, False
-            knownHash = VerifyCopiedHash(fso, srcPath, cand, szA, mtA, knownHash)
-            If Len(knownHash) = 0 Then knownHash = Sha256File(cand)
-            category = CAT_ANOMALY
-            detail = fName & "（附件夹内副本与其内容基线不一致，体检会标红），本次未复用，已另存为 " & fso.GetFileName(cand)
-            SaveAsAnomalyCopy = cand
-            Exit Function
-        End If
-        n = n + 1
-    Loop While n < 1000
-    category = 0
-    SaveAsAnomalyCopy = ""
-End Function
 
 '============================ 注册与注销 ==============================
 Public Sub Auto_Open()
@@ -657,11 +640,11 @@ End Function
 
 '======================== 2. 附件清单 / 体检 ==========================
 ' 状态列（E）：正常 / 断链（文件不存在）
-' 内容基线列（F）：一致 / ■ 内容变更 / 已登记基线 / 校验不可用
-'   内容基线 = 附件夹内 _attachlink_baseline.csv（文件名|SHA-256，UTF-8），
-'   随附件夹一起归档迁移/网盘同步。哈希不一致（附件被替换、篡改或同步端
-'   同名覆盖）持续红字警示且【不自动更新基线】；确为有意替换时，删除该
-'   基线文件后重新生成清单即可重建。
+' 内容基线列（F）：一致 / ■ 内容变更 / 已登记 / 校验不可用 / ■ 记录损坏 / ■ 版本冲突
+'   校验依据 = 附件夹内 _history\auditlog.jsonl 归档操作记录（v1.9.1 起，与 Re-Filing 共写；
+'   旧版的内容基线 csv 文件不再读写）。哈希不一致（附件被替换、篡改或同步端
+'   同名覆盖）持续红字警示且【不写流水】；确为有意替换时走「附件版本更新」或源文件
+'   更新同步登记留痕。记录只追加、不覆盖，不存在「删除重建」。
 Public Sub AttachLink_BuildIndex()
     On Error GoTo Fail
     Dim wb As Object
@@ -744,17 +727,22 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
     ' O-03：附件夹路径规范化（与链接解析路径同一坐标系，前缀/边界判定才可靠）
     attachDir = fso.GetAbsolutePathName(wb.Path & "\" & ATTACH_FOLDER_NAME)
 
-    ' 内容基线（SHA-256；单文件失败显示「校验不可用」，不影响清单）
-    ' 统一解析器：状态 2（损坏）时只做存在性检查，内容列红字「■ 基线损坏」且绝不落盘；
-    ' readOnly（含更新版本字段）时可正常比对，但新登记无法持久化（SaveBaseline 拒绝覆盖）
+    ' 归档操作记录快照（按 arch 分组取最后一条；SHA-256；单文件失败显示「校验不可用」，不影响清单）
+    ' 状态 2（文件无法读取）时只做存在性检查，内容列红字「■ 记录损坏」且绝不写入；坏行在读取时跳过，不算损坏
     ResetHashCache
-    Dim baseStatus As Long, baseRO As Boolean
+    Dim baseStatus As Long
     Dim base As Object
-    Set base = LoadBaselineEx(fso, attachDir, baseStatus, baseRO)
-    Dim baseDirty As Boolean
+    Set base = AuditLoadEx(fso, attachDir, baseStatus)
+    Dim evs As Collection
+    Set evs = New Collection                       ' 本次体检的新登记（先缓冲：取消即丢弃，结束时一次写入）
+    Dim regRun As Object
+    Set regRun = CreateObject("Scripting.Dictionary")   ' 本次体检登记过的键（同一附件的其余单元格行同样显示「已登记」）
     Dim baseBroken As Boolean, baseErrText As String
     baseBroken = (baseStatus = 2)
     baseErrText = lastBaselineError
+    ' 台账条目（写归集事件时取源文件的可移植路径；读不了就写空串，不影响体检）
+    Dim ledgerItems As Collection
+    Set ledgerItems = AuditLedgerItems(fso, attachDir)
     ' v1.8.1（Issue #3）：按台账比对【登记路径上的源文件】与附件副本——只产出候选清单供本清单标注与汇总，
     ' 不改动任何文件（执行走 AttachLink_SyncSourceUpdatesCore）。基线损坏时无从判断，不做
     Dim syncCands As Collection, syncStale As Long, syncUnavail As Long, syncNote As String
@@ -810,9 +798,9 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
     End With
     wsIdx.Range("A2").Value = "生成时间：" & Format(Now, "yyyy-mm-dd hh:nn")
     If baseBroken Then
-        ' 清单顶部醒目说明：基线损坏，本次未做内容比对与登记
+        ' 清单顶部醒目说明：归档操作记录不可读，本次未做内容比对与登记
         wsIdx.Range("A2").Value = "生成时间：" & Format(Now, "yyyy-mm-dd hh:nn") & _
-            "　■ 基线损坏（" & baseErrText & "），本次仅检查文件存在性，未做内容比对与登记"
+            "　■ 归档操作记录不可读（" & baseErrText & "），本次仅检查文件存在性，未做内容比对与登记"
         wsIdx.Range("A2").Font.Color = RGB(192, 0, 0)
         wsIdx.Range("A2").Font.Bold = True
     End If
@@ -820,9 +808,10 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
 
     Dim ws As Object, hl As Object
     Dim r As Long, total As Long, brokenCnt As Long, changedCnt As Long, unavailCnt As Long
-    Dim cnt As Long, g As Long, absCnt As Long
+    Dim cnt As Long, g As Long, absCnt As Long, conflictCnt As Long
     Dim linkPath As String, ok As Boolean
-    Dim h As String, key As String, cellF As String, cellG As String, meta() As String
+    Dim h As String, key As String, cellF As String, cellG As String
+    Dim cellRef As String, dispText As String, archText As String
     ' 注意：错误处理变量名不得与 VBA 关键字同形（不区分大小写）——eNum 即 Enum，
     ' 会报「语法错误」；故用 errNum/errDesc
     Dim errNum As Long, errDesc As String
@@ -876,6 +865,9 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
                         ok = fso.FileExists(linkPath)
                         cellF = "—"
                         cellG = ""
+                        ' 归档操作记录事件用：底稿位置 / 显示文字（规格第三节 cell、display）
+                        cellRef = wb.Name & "!" & ws.Name & "!" & hl.Range.Address(False, False)
+                        dispText = LinkDisplayText(hl)
                         Dim isFolder As Boolean
                         isFolder = False
                         If Not ok Then isFolder = fso.FolderExists(linkPath)
@@ -884,15 +876,16 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
                             wsIdx.Cells(r, 5).Font.Color = RGB(0, 102, 204)
                             ' O-03：边界判定（前缀匹配会把「附件2\…」误判为夹内）
                             If Not IsSubPathOf(linkPath, attachDir) Then
-                                ' 外部文件夹（如归档前的指回链接）：仅查存在性，不校验基线（键无从落在本附件夹内）
+                                ' 外部文件夹（如归档前的指回链接）：仅查存在性，不校验记录（键无从落在本附件夹内）
                                 cellF = "外部，未校验"
                             ElseIf baseBroken Then
-                                cellF = "■ 基线损坏"
+                                cellF = "■ 记录损坏"
                             Else
-                                ' 夹内全部文件的内容基线体检（缺失自动登记 v1；哈希/遍历失败计入不可用）
+                                ' 夹内全部文件的内容校验（缺失即登记归集 v1；哈希/遍历失败计入不可用）
                                 Dim fCnt As Long, fReg As Long, fBad As Long, fFail As Long
                                 fCnt = 0: fReg = 0: fBad = 0: fFail = 0
-                                CheckFolderBaseline fso, base, linkPath, attachDir, fReg, fCnt, fBad, fFail, baseDirty
+                                CheckFolderBaseline fso, base, evs, linkPath, attachDir, fReg, fCnt, fBad, fFail, _
+                                    cellRef, dispText, AuditSrcOf(ledgerItems, fso.GetFileName(linkPath))
                                 If fBad > 0 Then
                                     ' oracle #2：内容变更优先于校验不可用——篡改红字绝不被遮蔽
                                     cellF = "■ 内容变更"
@@ -925,42 +918,46 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
                                     absCnt = absCnt + 1
                                 End If
                             End If
-                            ' 内容基线校验（SHA-256；值=哈希|版本|登记时间|更新时间）
-                            ' 键=附件夹内相对子路径；指向外部附件夹的链接
-                            ' （迁移前形态）按文件名兜底。O-03：边界判定防「附件2\…」误判
+                            ' 内容校验（SHA-256）。键：夹内文件 = 小写文件名（规格第四节；子目录文件 = 小写相对子路径），
+                            ' 指向外部附件夹的链接同样按文件名。O-03：边界判定防「附件2\…」误判
                             If IsSubPathOf(linkPath, attachDir) Then
-                                key = LCase$(Mid$(linkPath, Len(attachDir) + 2))
+                                key = AuditKeyOf(fso, linkPath, attachDir)
+                                archText = AuditArchTextOf(fso, linkPath, attachDir)
                             Else
                                 key = LCase$(fso.GetFileName(linkPath))
+                                archText = fso.GetFileName(linkPath)
                             End If
                             cellG = ""
                             If baseBroken Then
-                                ' 基线损坏：绝不显示「一致」或「已登记」，红字提示人工处置
-                                cellF = "■ 基线损坏"
+                                ' 记录不可读：绝不显示「一致」或「已登记」，红字提示人工处置
+                                cellF = "■ 记录损坏"
                             Else
                             h = HashFileCached(linkPath)
                             If Len(h) = 0 Then
                                 cellF = "校验不可用"
                                 unavailCnt = unavailCnt + 1
                             ElseIf Not base.Exists(key) Then
-                                base.Add key, h & "|1|" & Format$(Now, "yyyy-mm-dd hh:nn") & "|" & Format$(Now, "yyyy-mm-dd hh:nn")
-                                baseDirty = True
-                                cellF = "已登记 v1"
+                                AuditQueue base, evs, key, archText, "归集", h, "", NOTE_REGISTER_INDEX, _
+                                    cellRef, dispText, AuditSrcOf(ledgerItems, archText)
+                                regRun(key) = True
+                                cellF = "已登记 v" & SnapVer(base, key)
+                            ElseIf SnapConflict(base, key) Then
+                                ' 规格第六节：同一版本出现两个哈希 → 标红人工处理，不自动选、不自动覆盖
+                                cellF = "■ 版本冲突"
+                                conflictCnt = conflictCnt + 1
                             Else
-                                meta = Split(base(key), "|")
-                                If StrComp(meta(0), h, vbTextCompare) = 0 Then
-                                    cellF = "一致 v" & meta(1)
+                                If regRun.Exists(key) Then
+                                    ' 同一附件的其余单元格：本次体检刚登记过，同样显示「已登记」（不写第二条）
+                                    cellF = "已登记 v" & SnapVer(base, key)
+                                ElseIf StrComp(SnapHash(base, key), h, vbTextCompare) = 0 Then
+                                    cellF = "一致" & SnapVerText(base, key)
                                 Else
-                                    ' 不更新基线：持续警示，直到走「附件版本更新」或人工重建基线
+                                    ' 不写流水：持续警示，直到走「附件版本更新」或源文件更新同步登记
                                     cellF = "■ 内容变更"
                                     changedCnt = changedCnt + 1
                                 End If
-                                    ' 更替记录：版本 >=2 的附件显式备注最近一次替换动作（审计留痕）；v1.8.1：本会话内经同步的注明来源
-                                    If IsNumeric(meta(1)) Then
-                                        If CLng(meta(1)) >= 2 Then
-                                            cellG = "v" & (CLng(meta(1)) - 1) & "→v" & meta(1) & " " & meta(3) & SyncMarkNote(key)
-                                        End If
-                                    End If
+                                ' 更替记录：版本 >=2 的附件显式备注最近一次替换（审计留痕）；来源直接取流水的 note
+                                cellG = SnapHistoryText(base, key)
                             End If
                             End If
                             ' v1.8.1（Issue #3）：登记路径上的源文件已变化 → 内容基线列标注
@@ -984,7 +981,7 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
                             ' v1.8.1：副本完好、源文件已变——橙色提示（不是篡改红字），确认后同步
                             wsIdx.Cells(r, 6).Font.Color = RGB(192, 102, 0)
                             wsIdx.Cells(r, 6).Font.Bold = True
-                        ElseIf Left$(cellF, 6) = "■ 内容变更" Or Left$(cellF, 6) = "■ 基线损坏" Then
+                        ElseIf Left$(cellF, 6) = "■ 内容变更" Or Left$(cellF, 6) = "■ 记录损坏" Or Left$(cellF, 6) = "■ 版本冲突" Then
                             wsIdx.Cells(r, 6).Font.Color = RGB(192, 0, 0)
                             wsIdx.Cells(r, 6).Font.Bold = True
                         ElseIf Left$(cellF, 2) = "一致" Or Left$(cellF, 3) = "已登记" Then
@@ -1007,10 +1004,10 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
         End If
     Next ws
 
-    ' 基线落盘（有新登记才写；损坏时不写）。失败时汇总警告（登记未持久化，下次体检将重新登记）
+    ' 新登记一次写入归档操作记录（只追加；取消路径不到这里；不可读时不写）。失败时汇总警告（登记未持久化，下次体检将重新登记）
     Dim persistFail As Boolean, persistErr As String
-    If baseDirty And Not baseBroken Then
-        If Not SaveBaseline(fso, attachDir, base) Then
+    If evs.Count > 0 And Not baseBroken Then
+        If Not AuditFlush(fso, attachDir, evs, base) Then
             persistFail = True
             persistErr = lastBaselineError
         End If
@@ -1022,7 +1019,8 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
     Else
         wsIdx.Cells(r + 1, 1).Value = "合计 " & total & " 个附件：正常 " & (total - brokenCnt) & _
             "，断链 " & brokenCnt & IIf(brokenCnt > 0, "（可用右键菜单「附件断链修复」处理）", "") & _
-            IIf(changedCnt > 0, "，内容变更 " & changedCnt, "") & IIf(syncShown > 0, "，源文件已更新 " & syncShown, "")
+            IIf(changedCnt > 0, "，内容变更 " & changedCnt, "") & IIf(conflictCnt > 0, "，版本冲突 " & conflictCnt, "") & _
+            IIf(syncShown > 0, "，源文件已更新 " & syncShown, "")
         wsIdx.Cells(r + 1, 1).Font.Bold = True
     End If
 
@@ -1054,24 +1052,31 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
         msg = "附件清单已更新：共 " & total & " 个附件，正常 " & (total - brokenCnt) & "，断链 " & brokenCnt
         If changedCnt > 0 Then
             msg = msg & "，内容变更 " & changedCnt & " 个（红字标注——未经「附件版本更新」流程的替换/篡改/同步同名覆盖）。" & vbCrLf & _
-                "如确为有意的版本更替，请选中该附件链接单元格，使用右键「附件版本更新」登记（留痕）；" & _
-                "全部重建基线才需删除附件夹内 " & BASELINE_FILE & " 后重新生成清单。"
+                "如确为有意的版本更替，请选中该附件链接单元格，使用右键「附件版本更新」登记（留痕），或按体检提示同步源文件更新；" & _
+                "归档操作记录（_history\" & AUDITLOG_FILE & "）只追加、不覆盖，无需也不应删除重建。"
+        ElseIf conflictCnt > 0 Then
+            msg = msg & "，■ 版本冲突 " & conflictCnt & " 个：归档操作记录里同一版本出现了两个不同的内容标记，" & _
+                "请人工核对附件夹内 _history\" & AUDITLOG_FILE & "。"
         ElseIf brokenCnt > 0 Then
             msg = msg & "。可用右键菜单「附件断链修复」重连。"
         ElseIf unavailCnt > 0 Then
             msg = msg & "，内容校验不可用 " & unavailCnt & " 个（SHA-256 计算失败）。"
         ElseIf baseBroken Then
-            ' V9：基线损坏时不得再以「内容基线全部一致」收尾（同一提示框前后矛盾）
-            msg = msg & "，■ 基线文件损坏，本次未做内容比对、未写入任何登记。"
+            ' V9：记录不可读时不得再以「内容全部一致」收尾（同一提示框前后矛盾）
+            msg = msg & "，■ 归档操作记录不可读，本次未做内容比对、未写入任何登记。"
         Else
             msg = msg & "，内容基线全部一致。"
+        End If
+        If conflictCnt > 0 And changedCnt > 0 Then
+            msg = msg & vbCrLf & "■ 版本冲突 " & conflictCnt & " 个：归档操作记录里同一版本出现了两个不同的内容标记，" & _
+                "请人工核对附件夹内 _history\" & AUDITLOG_FILE & "。"
         End If
     End If
     ' v1.8.1（Issue #3）：登记路径上的源文件已变化 → 提示；右键体检的界面包装随后询问是否同步
     If syncShown > 0 Then
         msg = msg & vbCrLf & "■ 登记路径上的文件发生变化 " & syncCands.Count & " 个（" & SyncCandNames(syncCands) & "）：" & _
                "源文件已被新版覆盖，或副本已被同步但未登记更替。下一步会询问是否同步——按受控替换流程处理" & _
-               "（链接地址不变、基线版本 +1、记下更替时间，不另存副本）。"
+               "（链接地址不变、归档操作记录里版本 +1 并记下更替时间，不另存副本）。"
     End If
     If syncStale > 0 Then msg = msg & vbCrLf & "登记路径失效 " & syncStale & " 个（源文件被移动、改名或删除，已跳过）。"
     If Not syncOk Then msg = msg & vbCrLf & "■ " & syncNote
@@ -1080,26 +1085,26 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
               "这些链接保存时未能归一化为相对路径，工作表受保护或只读时会发生；搬移底稿后会断链，解除保护后重新保存（Ctrl+S）即可自动修正。"
     End If
     If baseBroken Then
-        msg = "■ 基线损坏（" & baseErrText & "）：本次仅检查文件存在性，未做内容比对与登记；" & _
-              "请人工修复或删除附件夹内 " & BASELINE_FILE & " 后重新生成清单重建基线。" & vbCrLf & msg
+        msg = "■ 归档操作记录不可读（" & baseErrText & "）：本次仅检查文件存在性，未做内容比对与登记；" & _
+              "请检查附件夹内 _history\" & AUDITLOG_FILE & "（被其他程序占用时请先关闭占用程序；个别坏行不影响读取，无需修复）。" & vbCrLf & msg
     End If
-    ' N-01：落盘失败按原因区分提示（损坏/未来格式只读不写「体检将补登记」、不提示检查写权限）
+    ' N-01：写入失败按原因区分提示
     If persistFail Then
-        msg = msg & vbCrLf & "■ 基线文件写入失败：本次新登记未持久化（" & persistErr & "）。" & BaselinePersistNote(persistErr)
+        msg = msg & vbCrLf & "■ 归档操作记录写入失败：本次新登记未持久化（" & persistErr & "）。" & AuditPersistNote(persistErr)
     End If
     BuildIndexInner = msg
     Exit Function
 Cancelled:
-    ' T14 取消路径：不保存基线（丢弃本次登记）；清单表清空后 A1 红字说明；还原运行环境
+    ' T14 取消路径：不写归档操作记录（丢弃本次登记）；清单表清空后 A1 红字说明；还原运行环境
     On Error Resume Next
     Application.StatusBar = False
     If cancelKeyOk Then Application.EnableCancelKey = prevCancelKey
     Application.ScreenUpdating = prevScreenUpdating
     wsIdx.Cells.Clear
-    wsIdx.Range("A1").Value = "体检已取消（已处理 " & total & "/" & totalLinks & " 个附件）。基线未改动。"
+    wsIdx.Range("A1").Value = "体检已取消（已处理 " & total & "/" & totalLinks & " 个附件）。归档操作记录未改动。"
     wsIdx.Range("A1").Font.Color = RGB(192, 0, 0)
     wsIdx.Range("A1").Font.Bold = True
-    BuildIndexInner = "已取消：已处理 " & total & "/" & totalLinks & " 个附件，基线未改动。"
+    BuildIndexInner = "已取消：已处理 " & total & "/" & totalLinks & " 个附件，归档操作记录未改动。"
     Exit Function
 Fail:
     If Err.Number = 18 Then GoTo Cancelled          ' 用户按 Esc / Ctrl+Break
@@ -1191,7 +1196,9 @@ End Sub
 ' O-01：本附件夹已有同名文件夹时逐文件比对（修复源↔本地、本地↔基线），任一
 '       同名文件缺失/不一致/哈希不可用即整项不动；全部一致仅改指不复制；
 '       本地多出修复源没有的文件不算冲突，但在汇总里如实说明。
-' O-04：基线损坏 = 失败关闭（任何复制/合并/改指之前返回）。
+' O-04：归档操作记录不可读 = 失败关闭（任何复制/合并/改指之前返回）。
+' v1.9.1：期望哈希与新登记都走 _history\auditlog.jsonl（基线键 = 小写相对子路径，与体检同一规则），
+'       新登记先缓冲、结束时一次追加（归集，note「（AttachLink 断链修复登记）」）。
 ' O-06：重入防护包装——忙碌时直接失败返回，包装器保证任何出口都复位标志。
 Public Function AttachLink_RepairCore(ByVal wb As Object, ByVal srcDir As String) As String
     If coreBusy Then
@@ -1230,17 +1237,21 @@ Private Function RepairCoreInner(ByVal wb As Object, ByVal srcDir As String) As 
     ResetHashCache
     Dim attachDir As String
     attachDir = fso.GetAbsolutePathName(wb.Path & "\" & ATTACH_FOLDER_NAME)
-    ' O-04：基线损坏 = 失败关闭——不得绕过附件身份校验按「无基线」乱连
-    Dim baseStatus As Long, baseRO As Boolean
+    ' O-04：归档操作记录不可读 = 失败关闭——不得绕过附件身份校验按「无记录」乱连
+    Dim baseStatus As Long
     Dim base As Object
-    Set base = LoadBaselineEx(fso, attachDir, baseStatus, baseRO)
+    Set base = AuditLoadEx(fso, attachDir, baseStatus)
     If baseStatus = 2 Then
-        RepairCoreInner = "失败：基线文件损坏或无法读取（" & lastBaselineError & _
-                          "），为避免绕过附件身份校验，本次未执行任何修复。请先人工核对或重建基线。"
+        RepairCoreInner = "失败：归档操作记录无法读取（" & lastBaselineError & _
+                          "），为避免绕过附件身份校验，本次未执行任何修复。请先关闭占用 _history\" & AUDITLOG_FILE & " 的程序后重试。"
         Exit Function
     End If
     EnsureFolder fso, attachDir
-    Dim baseDirty As Boolean
+    ' 本次修复的新登记（先缓冲，结束时一次写入归档操作记录）
+    Dim evs As Collection
+    Set evs = New Collection
+    ' 断链链接的底稿位置 / 显示文字（归集事件用）
+    Dim cellRef As String, dispText As String
 
     ' 收集断链（规范化后判存在性：「附件\..\x」这类逃逸形态解析到夹外，按断链进入主循环，
     ' 再由 O-03 闸口归类为「链接路径异常」，绝不复制/改指）
@@ -1300,7 +1311,7 @@ Private Function RepairCoreInner(ByVal wb As Object, ByVal srcDir As String) As 
         End If
         relSub = "": key = "": expected = ""
         If ResolveAttachTarget(fso, wb.Path, attachDir, hl.Address, relSub) <> "" Then
-            ' 链接解析路径在本附件夹内：基线键 = 完整相对子路径（O-02，不再回退借根目录同名键）
+            ' 链接解析路径在本附件夹内：记录键 = 完整相对子路径（O-02，不再回退借根目录同名键）
             key = LCase$(relSub)
         ElseIf isRelClaim Then
             ' 自称「附件\」却解析到附件夹外（如 附件\..\outside.pdf）：路径异常，不复制/不改指/不登记
@@ -1311,7 +1322,16 @@ Private Function RepairCoreInner(ByVal wb As Object, ByVal srcDir As String) As 
             relSub = fName
             key = LCase$(fName)
         End If
-        If base.Exists(key) Then expected = Split(base(key), "|")(0)
+        If Len(key) > 0 Then
+            If base.Exists(key) Then expected = SnapHash(base, key)
+        End If
+        ' 归集事件用的底稿位置 / 显示文字（取不到就写空串，不影响修复）
+        cellRef = "": dispText = ""
+        On Error Resume Next
+        cellRef = wb.Name & "!" & hl.Range.Worksheet.Name & "!" & hl.Range.Address(False, False)
+        dispText = LinkDisplayText(hl)
+        Err.Clear
+        On Error GoTo Fail
         If Len(relSub) = 0 Then GoTo NextLink
         localPath = attachDir & "\" & relSub
         relAddr = ATTACH_FOLDER_NAME & "\" & relSub
@@ -1347,10 +1367,10 @@ Private Function RepairCoreInner(ByVal wb As Object, ByVal srcDir As String) As 
                         fBad = True
                         Exit For
                     End If
-                    ' 本地文件对不上基线也算冲突（已登记文件被改动）
+                    ' 本地文件对不上记录也算冲突（已登记文件被改动）
                     foldKey = LCase$(relSub & "\" & rel)
                     If base.Exists(foldKey) Then
-                        If StrComp(hLocal, Split(base(foldKey), "|")(0), vbTextCompare) <> 0 Then
+                        If StrComp(hLocal, SnapHash(base, foldKey), vbTextCompare) <> 0 Then
                             fBad = True
                             Exit For
                         End If
@@ -1382,8 +1402,8 @@ Private Function RepairCoreInner(ByVal wb As Object, ByVal srcDir As String) As 
                     End If
                 End If
             Else
-                ' 本附件夹尚无同名文件夹：先核对修复源与基线（O-01 前缀用完整相对子路径），
-                ' 有基线条目且任一不符 → 不合并；全部一致或无基线 → 合并复制并补登记
+                ' 本附件夹尚无同名文件夹：先核对修复源与记录（O-01 前缀用完整相对子路径），
+                ' 有记录条目且任一不符 → 不合并；全部一致或无记录 → 合并复制并补登记
                 fAny = False: fBad = False
                 For Each k In base.Keys
                     If Left$(k, Len(relSub) + 1) = LCase$(relSub) & "\" Then
@@ -1398,7 +1418,7 @@ Private Function RepairCoreInner(ByVal wb As Object, ByVal srcDir As String) As 
                             fBad = True
                             Exit For
                         End If
-                        If StrComp(hF, Split(base(k), "|")(0), vbTextCompare) <> 0 Then
+                        If StrComp(hF, SnapHash(base, k), vbTextCompare) <> 0 Then
                             fBad = True
                             Exit For
                         End If
@@ -1418,8 +1438,7 @@ Private Function RepairCoreInner(ByVal wb As Object, ByVal srcDir As String) As 
                         Err.Clear
                     Else
                         rg = 0: fc = 0: ff = 0
-                        RegisterFolderFilesBaseline fso, base, localPath, attachDir, rg, fc, ff
-                        If rg > 0 Then baseDirty = True
+                        RegisterFolderAudit fso, base, evs, localPath, attachDir, rg, fc, ff, cellRef, dispText
                         If TryRepoint(hl, relAddr, repErr) Then
                             If fAny Then
                                 cFoldOk = cFoldOk + 1
@@ -1461,7 +1480,7 @@ Private Function RepairCoreInner(ByVal wb As Object, ByVal srcDir As String) As 
                     End If
                 Else
                     If TryRepoint(hl, relAddr, repErr) Then
-                        EnsureBaselineKey base, LCase$(relSub), HashFileCached(localPath), baseDirty
+                        AuditEnsure base, evs, LCase$(relSub), relSub, HashFileCached(localPath), NOTE_REGISTER_REPAIR, cellRef, dispText, ""
                         cUnver = cUnver + 1
                         If cUnver <= 10 Then lUnver = lUnver & "、" & fName
                     Else
@@ -1508,7 +1527,7 @@ Private Function RepairCoreInner(ByVal wb As Object, ByVal srcDir As String) As 
                                     If cFail <= 10 Then lFail = lFail & "、" & fName & "（复制后校验失败）"
                                 Else
                                     CacheHash localPath, hV
-                                    EnsureBaselineKey base, LCase$(relSub), hV, baseDirty
+                                    AuditEnsure base, evs, LCase$(relSub), relSub, hV, NOTE_REGISTER_REPAIR, cellRef, dispText, ""
                                     If TryRepoint(hl, relAddr, repErr) Then
                                         cUnver = cUnver + 1
                                         If cUnver <= 10 Then lUnver = lUnver & "、" & fName
@@ -1543,7 +1562,7 @@ Private Function RepairCoreInner(ByVal wb As Object, ByVal srcDir As String) As 
                                         If cFail <= 10 Then lFail = lFail & "、" & fName & "（复制后校验失败）"
                                     Else
                                         CacheHash localPath, hV
-                                        EnsureBaselineKey base, LCase$(relSub), hV, baseDirty
+                                        AuditEnsure base, evs, LCase$(relSub), relSub, hV, NOTE_REGISTER_REPAIR, cellRef, dispText, ""
                                         If TryRepoint(hl, relAddr, repErr) Then
                                             cSame = cSame + 1
                                             If cSame <= 10 Then lSame = lSame & "、" & fName
@@ -1600,7 +1619,7 @@ Private Function RepairCoreInner(ByVal wb As Object, ByVal srcDir As String) As 
                                 If cFail <= 10 Then lFail = lFail & "、" & fName & "（复制后校验失败）"
                             Else
                                 CacheHash localPath, hV
-                                EnsureBaselineKey base, LCase$(relSub), hV, baseDirty
+                                AuditEnsure base, evs, LCase$(relSub), relSub, hV, NOTE_REGISTER_REPAIR, cellRef, dispText, ""
                                 If TryRepoint(hl, relAddr, repErr) Then
                                     cContent = cContent + 1
                                     If cContent <= 10 Then lContent = lContent & "、" & fName & "←" & fso.GetFileName(hits(1))
@@ -1648,11 +1667,11 @@ NextLink:
     Next i
     On Error GoTo Fail
 
-    ' 重连成功的登记整批一次落盘（失败原因经 BaselinePersistNote 按 N-01 区分措辞）
+    ' 重连成功的登记整批一次写入归档操作记录（只追加；失败原因经 AuditPersistNote 区分措辞）
     Dim persistNote As String
-    If baseDirty Then
-        If Not SaveBaseline(fso, attachDir, base) Then
-            persistNote = vbCrLf & "■ 基线登记未持久化（" & lastBaselineError & "），" & BaselinePersistNote(lastBaselineError) & "。"
+    If evs.Count > 0 Then
+        If Not AuditFlush(fso, attachDir, evs, base) Then
+            persistNote = vbCrLf & "■ 归档操作记录写入未完成（" & lastBaselineError & "），本次新登记未留痕，" & AuditPersistNote(lastBaselineError) & "。"
         End If
     End If
 
@@ -2005,76 +2024,6 @@ Private Function InsertFolderCoreInner(ByVal srcDir As String) As String
 Fail:
     InsertFolderCoreInner = "失败：插入文件夹引用未完成 - " & Err.Description
 End Function
-
-' V1：文件夹引用复用判定——源与既有副本逐文件三方比对：每个源文件在副本同相对
-' 路径存在、哈希相同，且（已有基线键时）副本哈希与基线一致；任一缺失/不一致/
-' 哈希不可用即 False（保守不复用）。副本多出文件不算冲突，数量经 extraCnt 输出
-' 供汇总如实说明。srcFiles 为源目录递归文件集合（调用方已收集）。
-Private Function FolderCopiesMatch(ByVal fso As Object, ByVal base As Object, _
-        ByVal srcFiles As Collection, ByVal attachDir As String, _
-        ByVal srcRoot As String, ByVal locRoot As String, _
-        ByRef extraCnt As Long) As Boolean
-    Dim locAll As Collection, f As Variant, rel As String, locPath As String
-    Dim hS As String, hL As String, key As String
-    Set locAll = New Collection
-    CollectFilesRecursive fso, locRoot, locAll
-    extraCnt = locAll.Count - srcFiles.Count
-    If srcFiles.Count = 0 Then Exit Function          ' 空源文件夹不复用，走另存
-    For Each f In srcFiles
-        rel = Mid$(CStr(f), Len(srcRoot) + 2)
-        locPath = locRoot & "\" & rel
-        If Not fso.FileExists(locPath) Then Exit Function
-        hS = HashFileCached(CStr(f))
-        hL = HashFileCached(locPath)
-        If Len(hS) = 0 Or Len(hL) = 0 Then Exit Function
-        If StrComp(hS, hL, vbTextCompare) <> 0 Then Exit Function
-        key = LCase$(Mid$(locPath, Len(attachDir) + 2))
-        If BaselineMismatch(base, key, hL) Then Exit Function
-    Next f
-    FolderCopiesMatch = True
-End Function
-
-' V1：文件夹整夹另存的下一个可用名（名(2)、名(3)…，与单文件另存同规则）；
-' 同名文件或文件夹均视为占用。用尽返回 ""。
-Private Function NextFolderCopyName(ByVal fso As Object, ByVal attachDir As String, ByVal fName As String) As String
-    Dim n As Long, cand As String
-    n = 2
-    Do
-        cand = attachDir & "\" & fName & "(" & n & ")"
-        If Not fso.FileExists(cand) And Not fso.FolderExists(cand) Then
-            NextFolderCopyName = cand
-            Exit Function
-        End If
-        n = n + 1
-    Loop While n < 1000
-    NextFolderCopyName = ""
-End Function
-
-' 递归登记文件夹内全部文件到基线（仅缺失键）；同时统计文件总数与失败数（哈希/遍历错误）
-Private Sub RegisterFolderFilesBaseline(ByVal fso As Object, ByVal base As Object, _
-                                        ByVal folderPath As String, ByVal attachDir As String, _
-                                        ByRef regCnt As Long, ByRef fileCnt As Long, ByRef failCnt As Long)
-    Dim f As Object, sf As Object, key As String, h As String
-    On Error Resume Next
-    For Each f In fso.GetFolder(folderPath).Files
-        fileCnt = fileCnt + 1
-        key = LCase$(Mid$(f.Path, Len(attachDir) + 2))
-        If Not base.Exists(key) Then
-            h = HashFileCached(f.Path)
-            If Len(h) > 0 Then
-                base.Add key, h & "|1|" & Format$(Now, "yyyy-mm-dd hh:nn") & "|" & Format$(Now, "yyyy-mm-dd hh:nn")
-                regCnt = regCnt + 1
-            Else
-                failCnt = failCnt + 1
-            End If
-        End If
-    Next f
-    If Err.Number <> 0 Then failCnt = failCnt + 1: Err.Clear
-    For Each sf In fso.GetFolder(folderPath).SubFolders
-        RegisterFolderFilesBaseline fso, base, sf.Path, attachDir, regCnt, fileCnt, failCnt
-    Next sf
-    If Err.Number <> 0 Then failCnt = failCnt + 1: Err.Clear
-End Sub
 
 ' 子路径边界判断（大小写不敏感）：child 等于 parent 或位于 parent 之内
 Private Function IsSubPathOf(ByVal child As String, ByVal parent As String) As Boolean
@@ -3139,35 +3088,35 @@ Public Sub AttachLink_UpdateVersion()
     If Not fso.FileExists(fullPath) Then
         If fso.FolderExists(fullPath) Then
             MsgBox "「附件版本更新」暂不支持文件夹引用。" & vbCrLf & _
-                   "如需更换文件夹内容：清除该链接后删除附件夹内的旧文件夹，重新「插入文件夹引用」，" & vbCrLf & _
-                   "并删除附件夹内 " & BASELINE_FILE & " 后重新生成清单重建基线（注意：仅重插不重建基线，" & vbCrLf & _
-                   "内容差异仍会显示「■ 内容变更」）。", vbInformation, "AttachLink"
+                   "如需更换文件夹内容：清除该链接后删除附件夹内的旧文件夹，重新「插入文件夹引用」；" & vbCrLf & _
+                   "归档后夹内文件会由体检重新登记（记录只追加，旧条目保留在 _history\" & AUDITLOG_FILE & "）。", vbInformation, "AttachLink"
         Else
             MsgBox "附件文件不存在（断链）：请先用「附件断链修复」恢复后再更新版本。", vbExclamation, "AttachLink"
         End If
         Exit Sub
     End If
 
-    ' 基线必须已登记（版本号与历史来自基线）；损坏/只读基线如实拒绝，不得静默
+    ' 归档操作记录必须已登记这个附件（版本号与历史来自流水）；不可读如实拒绝，不得静默
     Dim base As Object, key As Variant, meta() As String
-    Dim baseStatus As Long, baseRO As Boolean
-    Set base = LoadBaselineEx(fso, attachDir, baseStatus, baseRO)
+    Dim baseStatus As Long
+    Set base = AuditLoadEx(fso, attachDir, baseStatus)
     If baseStatus = 2 Then
-        MsgBox "基线文件损坏（" & lastBaselineError & "），无法执行版本更新。" & vbCrLf & _
-               "请人工修复，或删除附件夹内 " & BASELINE_FILE & " 后重新生成清单重建基线。", vbCritical, "AttachLink"
+        MsgBox "归档操作记录无法读取（" & lastBaselineError & "），无法执行版本更新。" & vbCrLf & _
+               "请关闭占用附件夹内 _history\" & AUDITLOG_FILE & " 的程序后重试。", vbCritical, "AttachLink"
         Exit Sub
     End If
-    If baseRO Then
-        MsgBox "基线含更新版本字段，本版不能执行版本更新（不会覆盖该基线）。请升级 AttachLink。", vbExclamation, "AttachLink"
-        Exit Sub
-    End If
-    key = LCase$(Mid$(fullPath, Len(attachDir) + 2))
+    key = AuditKeyOf(fso, fullPath, attachDir)
     If Not base.Exists(key) Then
-        MsgBox "该附件尚未登记内容基线。请先运行「附件清单 / 体检」登记基线，再进行版本更新。", vbExclamation, "AttachLink"
+        MsgBox "该附件尚未登记。请先运行「附件清单 / 体检」登记，再进行版本更新。", vbExclamation, "AttachLink"
         Exit Sub
     End If
-    meta = Split(base(key), "|")
-    ' meta: 0=哈希 1=版本 2=登记时间 3=更新时间
+    If SnapConflict(base, key) Then
+        MsgBox "归档操作记录里这个附件同一版本出现了两个不同的内容标记（版本冲突），请先人工核对 _history\" & AUDITLOG_FILE & "。", vbExclamation, "AttachLink"
+        Exit Sub
+    End If
+    meta = Split(base(key), "|", 6)
+    ' meta: 0=哈希 1=版本 2=登记时间 3=更新时间 4=冲突标记 5=备注（AuditLoadEx 的快照格式）
+    If SnapVer(base, key) < 1 Then meta(1) = "1"
 
     ' 选择新文件
     Dim fd As Object
@@ -3202,7 +3151,7 @@ Public Sub AttachLink_UpdateVersion()
     If MsgBox("附件版本更替确认：" & vbCrLf & vbCrLf & _
               "附件：" & fName & vbCrLf & _
               "版本：v" & meta(1) & " → v" & (CLng(meta(1)) + 1) & vbCrLf & _
-              "旧版本文件将被【替换】（更替动作将记入体检清单与基线，可留痕追溯）。" & vbCrLf & vbCrLf & _
+              "旧版本文件将被【替换】（更替动作将记入体检清单与归档操作记录，可留痕追溯）。" & vbCrLf & vbCrLf & _
               "「是」执行更替　　「否」取消", vbYesNo + vbExclamation, "AttachLink 附件版本更新") <> vbYes Then Exit Sub
 
     ' N-07：文件更替与基线更新收敛到 Core（可自动化直调、可失败注入测试）；
@@ -3216,7 +3165,7 @@ Public Sub AttachLink_UpdateVersion()
     End If
     Exit Sub
 Fail:
-    MsgBox "附件版本更新时出错（文件可能被占用，请关闭相关程序后重试；基线未被修改）：" & Err.Description, vbCritical, "AttachLink"
+    MsgBox "附件版本更新时出错（文件可能被占用，请关闭相关程序后重试；归档操作记录未被修改）：" & Err.Description, vbCritical, "AttachLink"
 End Sub
 
 ' N-07：附件版本更替核心（无对话框，供 UI 与自动化直调共用）。
@@ -3280,26 +3229,27 @@ Private Function UpdateVersionCoreInner(ByVal fullPath As String, ByVal newPath 
         UpdateVersionCoreInner = "失败：新版本文件不存在：" & newPath
         Exit Function
     End If
-    ' 基线必须已登记（版本号与历史来自基线）；损坏/只读基线如实拒绝，不得静默
+    ' 归档操作记录必须已登记（版本号与历史来自流水）；不可读如实拒绝，不得静默
     Dim base As Object, key As Variant, meta() As String
-    Dim baseStatus As Long, baseRO As Boolean
-    Set base = LoadBaselineEx(fso, attachDir, baseStatus, baseRO)
+    Dim baseStatus As Long
+    Set base = AuditLoadEx(fso, attachDir, baseStatus)
     If baseStatus = 2 Then
-        UpdateVersionCoreInner = "失败：基线文件损坏（" & lastBaselineError & "），无法执行版本更新。" & vbCrLf & _
-                   "请人工修复，或删除附件夹内 " & BASELINE_FILE & " 后重新生成清单重建基线。"
+        UpdateVersionCoreInner = "失败：归档操作记录无法读取（" & lastBaselineError & "），无法执行版本更新。" & vbCrLf & _
+                   "请关闭占用附件夹内 _history\" & AUDITLOG_FILE & " 的程序后重试。"
         Exit Function
     End If
-    If baseRO Then
-        UpdateVersionCoreInner = "失败：基线含更新版本字段，本版不能执行版本更新（不会覆盖该基线）。请升级 AttachLink。"
-        Exit Function
-    End If
-    key = LCase$(Mid$(fullPath, Len(attachDir) + 2))
+    key = AuditKeyOf(fso, fullPath, attachDir)
     If Not base.Exists(key) Then
-        UpdateVersionCoreInner = "失败：该附件尚未登记内容基线。请先运行「附件清单 / 体检」登记基线，再进行版本更新。"
+        UpdateVersionCoreInner = "失败：该附件尚未登记。请先运行「附件清单 / 体检」登记，再进行版本更新。"
         Exit Function
     End If
-    meta = Split(base(key), "|")
-    ' meta: 0=哈希 1=版本 2=登记时间 3=更新时间
+    If SnapConflict(base, key) Then
+        UpdateVersionCoreInner = "失败：归档操作记录里这个附件同一版本出现了两个不同的内容标记（版本冲突），请先人工核对 _history\" & AUDITLOG_FILE & "。"
+        Exit Function
+    End If
+    meta = Split(base(key), "|", 6)
+    ' meta: 0=哈希 1=版本 2=登记时间 3=更新时间 4=冲突标记 5=备注（AuditLoadEx 的快照格式）
+    If CLng(Val(meta(1))) < 1 Then meta(1) = "1"
     If StrComp(fso.GetAbsolutePathName(newPath), fullPath, vbTextCompare) = 0 Then
         UpdateVersionCoreInner = "失败：选择的还是当前附件本身，无需更替。"
         Exit Function
@@ -3308,7 +3258,7 @@ Private Function UpdateVersionCoreInner(ByVal fullPath As String, ByVal newPath 
     Dim hNew As String
     hNew = Sha256File(newPath)
     If Len(hNew) = 0 Then
-        UpdateVersionCoreInner = "失败：新文件 SHA-256 校验不可用（读取失败），已取消，原附件与基线均未改动。"
+        UpdateVersionCoreInner = "失败：新文件 SHA-256 校验不可用（读取失败），已取消，原附件与归档操作记录均未改动。"
         Exit Function
     End If
     If StrComp(hNew, meta(0), vbTextCompare) = 0 Then
@@ -3324,7 +3274,7 @@ Private Function UpdateVersionCoreInner(ByVal fullPath As String, ByVal newPath 
     Err.Clear
     fso.CopyFile newPath, tmpPath, False
     If Err.Number <> 0 Then
-        UpdateVersionCoreInner = "失败：新版本文件读取/复制失败（" & Err.Description & "），已取消，原附件与基线均未改动。"
+        UpdateVersionCoreInner = "失败：新版本文件读取/复制失败（" & Err.Description & "），已取消，原附件与归档操作记录均未改动。"
         On Error Resume Next
         fso.DeleteFile tmpPath, True
         Err.Clear
@@ -3333,7 +3283,7 @@ Private Function UpdateVersionCoreInner(ByVal fullPath As String, ByVal newPath 
     ' N-06 同款：临时副本先与源哈希比对，防复制截断/被截获
     hTmp = Sha256File(tmpPath)
     If Len(hTmp) = 0 Or StrComp(hTmp, hNew, vbTextCompare) <> 0 Then
-        UpdateVersionCoreInner = "失败：新版本文件读取校验不一致，已取消，原附件与基线均未改动。"
+        UpdateVersionCoreInner = "失败：新版本文件读取校验不一致，已取消，原附件与归档操作记录均未改动。"
         On Error Resume Next
         fso.DeleteFile tmpPath, True
         Err.Clear
@@ -3341,36 +3291,37 @@ Private Function UpdateVersionCoreInner(ByVal fullPath As String, ByVal newPath 
     End If
     On Error GoTo Fail
     If Not ReplaceFileSafely(fso, tmpPath, fullPath) Then
-        ' 清理临时副本，不留半截文件（与 SaveBaseline 的 tmp 契约一致）
+        ' 清理临时副本，不留半截文件（与 ReplaceFileSafely 的 tmp 契约一致）
         On Error Resume Next
         fso.DeleteFile tmpPath, True
         Err.Clear
-        UpdateVersionCoreInner = "失败：替换旧版本失败（" & lastBaselineError & "），原附件与基线均未改动。"
+        UpdateVersionCoreInner = "失败：替换旧版本失败（" & lastBaselineError & "），原附件与归档操作记录均未改动。"
         Exit Function
     End If
 
-    Dim tCreate As String
-    tCreate = meta(2)
-    If Len(tCreate) = 0 Then tCreate = Format$(Now, "yyyy-mm-dd hh:nn")
-    base(key) = hNew & "|" & (CLng(meta(1)) + 1) & "|" & tCreate & "|" & Format$(Now, "yyyy-mm-dd hh:nn")
-    If Not SaveBaseline(fso, attachDir, base) Then
-        ' 文件已替换但基线写失败：必须明说（体检将显示「■ 内容变更」），不得静默
-        UpdateVersionCoreInner = "附件文件已替换为 v" & (CLng(meta(1)) + 1) & "，但基线写入失败：" & lastBaselineError & vbCrLf & _
-                   "体检将显示「■ 内容变更」。请人工核对附件夹内 " & BASELINE_FILE & " 后重新运行「附件清单 / 体检」。"
+    ' 文件已替换 → 追加「受控替换」事件（规格第五节：old = 上一版哈希、new = 新哈希、ver 按哈希接力 +1、note 注明来源）
+    Dim cellRef As String, dispText As String, archText As String
+    archText = AuditArchTextOf(fso, fullPath, attachDir)
+    AuditFirstLinkCell wb, fso, fullPath, cellRef, dispText           ' 尽力而为：找不到链接就写空串
+    If Not AuditAppend(base, fso, attachDir, key, archText, "受控替换", hNew, meta(0), NOTE_VERSION_UPDATE, _
+                       cellRef, dispText, AuditSrcOf(AuditLedgerItems(fso, attachDir), archText)) Then
+        ' 文件已替换但流水写失败：必须明说（体检将显示「■ 内容变更」），不得静默
+        UpdateVersionCoreInner = "附件文件已替换为 v" & (CLng(meta(1)) + 1) & "，但归档操作记录写入失败：" & lastBaselineError & vbCrLf & _
+                   "体检将显示「■ 内容变更」。请检查附件夹内 _history\" & AUDITLOG_FILE & " 后重新运行「附件清单 / 体检」。"
         Exit Function
     End If
 
-    UpdateVersionCoreInner = "附件版本更新完成：" & fso.GetFileName(fullPath) & " 已更替为 v" & (CLng(meta(1)) + 1) & "。" & vbCrLf & _
+    UpdateVersionCoreInner = "附件版本更新完成：" & fso.GetFileName(fullPath) & " 已更替为 v" & SnapVer(base, key) & "。" & vbCrLf & _
            "链接地址不变（同名替换）。建议重新运行「附件清单 / 体检」核对。"
     Exit Function
 Fail:
-    UpdateVersionCoreInner = "失败：附件版本更新时出错（文件可能被占用，请关闭相关程序后重试；基线未被修改）：" & Err.Description
+    UpdateVersionCoreInner = "失败：附件版本更新时出错（文件可能被占用，请关闭相关程序后重试；归档操作记录未被修改）：" & Err.Description
 End Function
 
 '============================ 自检 ====================================
 ' 构建脚本用：确认模块可以编译
 Public Function AttachLink_SelfTest() As Boolean
-    AttachLink_SelfTest = (Len(ATTACH_FOLDER_NAME) > 0) And (Len(BASELINE_FILE) > 0) And (Len(ATTACHLINK_VERSION) > 0)
+    AttachLink_SelfTest = (Len(ATTACH_FOLDER_NAME) > 0) And (Len(AUDITLOG_FILE) > 0) And (Len(ATTACHLINK_VERSION) > 0)
 End Function
 
 ' 版本探针：供安装器/看门狗日志经 Application.Run 查询（与 ATTACHLINK_VERSION 常量同源）。
@@ -3544,7 +3495,8 @@ Public Sub AttachLink_TestThrowAtInsert(ByVal n As Long)
     testThrowAtInsert = n
 End Sub
 
-' 测试钩子（仅测试脚本使用）：n>0 时 ArchiveFileEx 接下来 n 次复制完成后向源文件
+' 测试钩子（仅测试脚本使用；v1.9.1 起已无消费者，保留只为编译探针清单仍能调用）：n>0 时原本表示
+' 插入即复制时代的归档复制在完成后向源文件追加字节。生产路径恒为 0。
 ' 追加字节（源大小变化），验证 V11b 复制后校验以目标实际哈希登记。生产恒 0。
 Public Sub AttachLink_TestGrowAfterCopy(ByVal n As Long)
     testGrowAfterCopy = n
@@ -3556,17 +3508,18 @@ Public Function AttachLink_TestWebPathGate(ByVal pathText As String) As String
     AttachLink_TestWebPathGate = WebPathGateText(pathText)
 End Function
 
-' 落盘失败附注（N-01：按失败原因区分措辞，不得张冠李戴）——
-'   损坏        → 人工核对或删除后重新体检（体检并不会补登记）
-'   未来格式只读 → 明确「本次未写入新登记」（不写「体检将补登记」，不提示检查写权限）
-'   其它（权限/锁定/替换失败）→ 提示检查写权限或文件锁定
-Private Function BaselinePersistNote(ByVal errText As String) As String
-    If InStr(errText, "损坏") > 0 Then
-        BaselinePersistNote = "基线文件损坏，请人工核对或删除后重新体检"
-    ElseIf InStr(errText, "更新版本字段") > 0 Or InStr(errText, "只读") > 0 Then
-        BaselinePersistNote = "基线为更新版本格式（本版只读），本次未写入新登记"
+' 写入失败附注（N-01：按失败原因区分措辞，不得张冠李戴）——
+'   锁被占用 → 说明 RFsync.lock 与 60 秒陈旧锁，下次体检补登记
+'   读取失败 → 检查 _history 目录占用（本次未写入新登记）
+'   其它（权限/写入失败）→ 检查写权限，下次体检会重新登记
+Private Function AuditPersistNote(ByVal errText As String) As String
+    If InStr(errText, AUDITLOCK_FILE) > 0 Or InStr(errText, "锁") > 0 Then
+        AuditPersistNote = "归档操作记录正被其他程序写入（" & AUDITLOCK_FILE & "），稍后重新体检即可补登记；锁文件超 " & _
+            AUDITLOCK_STALE_SEC & " 秒未更新会被视为陈旧并自动打破"
+    ElseIf InStr(errText, "读取失败") > 0 Then
+        AuditPersistNote = "归档操作记录读不出来，请检查附件夹 _history 目录是否被占用；本次未写入新登记"
     Else
-        BaselinePersistNote = "请检查附件夹写权限或文件锁定"
+        AuditPersistNote = "请检查附件夹 _history 目录的写权限或文件锁定，下次体检会重新登记"
     End If
 End Function
 
@@ -3608,15 +3561,6 @@ Private Function TryRepoint(ByVal hl As Object, ByVal newAddr As String, ByRef e
         TryRepoint = True
     End If
 End Function
-
-' 确保基线已登记 key（仅缺失键登记 v1，不改既有版本/哈希）；哈希为空不登记
-Private Sub EnsureBaselineKey(ByVal base As Object, ByVal key As String, ByVal h As String, ByRef dirty As Boolean)
-    If Len(h) = 0 Then Exit Sub
-    If Not base.Exists(key) Then
-        base.Add key, h & "|1|" & Format$(Now, "yyyy-mm-dd hh:nn") & "|" & Format$(Now, "yyyy-mm-dd hh:nn")
-        dirty = True
-    End If
-End Sub
 
 ' 宿主判定：WPS 安装路径含 kingsoft/wps（Application.Name 在 WPS 伪装为 Excel 不可靠）
 Private Function IsWpsHost() As Boolean
@@ -3956,164 +3900,530 @@ Private Function ToHex8(ByVal x As Long) As String
     Next i
     ToHex8 = s
 End Function
-' 统一基线解析内核（LoadBaseline / LoadBaselineStrict / SaveBaseline 共用）：
-' status 返回 0=正常（可能为空字典）/ 1=基线文件不存在 / 2=读取或解析失败。
-' 逐行规则：
-'   2 字段（v1）       → 视作 哈希|1||；
-'   5 字段（v2）       → 正常；
-'   >5 字段（将来版本）→ 前 5 字段按 v2 语义读取（键/哈希/版本非空即可比对），
-'                        但 isReadOnly=True——本版不得覆盖写该文件；
-'   其它字段数、空键/空哈希/空版本、归一化后重复键 → status=2（errDetail 注明行号）。
-' 任何异常（含文件被独占锁定、流读取失败）都如实上报 status=2，绝不把
-' 「读取失败」伪装成「空基线」回写覆盖（oracle 复核 #3）。
-Private Function ParseBaselineFile(ByVal fso As Object, ByVal filePath As String, _
-                                   ByRef status As Long, ByRef isReadOnly As Boolean, _
-                                   ByRef errDetail As String) As Object
-    Dim d As Object
+'==================== 归档操作记录 auditlog.jsonl（v1.9.1，与 Re-Filing 共写）====================
+' 规格见 shake-hand\v2\归档操作记录_共通字段规格.md（2026-12-02 定稿）。要点：
+'   · 文件：<附件夹>\_history\auditlog.jsonl，UTF-8 无 BOM，一行一条 JSON（15 字段），只追加、永不覆盖；
+'   · 键 arch = 小写文件名（规格第四节）。夹内子目录的文件（文件夹引用归档后的形态）本版用小写相对子路径——
+'     规格把子目录列为后续议题，先这样处理可避免不同子目录里的同名文件互相覆盖；Re-Filing 只按它自己写的
+'     arch 查找，不受影响；
+'   · 读取（规格第七节）：逐行解析，坏行（解析失败 / 不是对象 / 没有 arch）跳过不中断，CRLF 与 LF 都认；
+'     按 arch 分组、最后一条为当前状态，new 取组内最后一个非空哈希，ver 取组内最大值（与 Re-Filing 的
+'     rf_op_log_state 同口径）；只有整份文件读不出来（被独占、无法访问）才算「不可读」，调用方失败关闭；
+'   · 版本接力（规格第六节）只看哈希：首次出现 v1；与最近的 new 相同则 ver / created / updated 沿用；
+'     不同则 ver = 最大 ver + 1、updated = 本次时间；created 首次出现后永不变。组内同一版本出现两个不同哈希
+'     即标为「版本冲突」——清单标红、只读不写（规格：标红人工处理，不自动选、不自动覆盖）；
+'   · 写入（规格第八节）：事件先在内存里排队（体检 / 修复的登记整批一次写，取消即丢弃），落盘时持
+'     _history\RFsync.lock（独占创建；等不到 10 秒放弃；锁超 60 秒视为陈旧、打破），锁内重读快照再算版本，
+'     以二进制方式追加到文件末尾（不重写既有内容、不做整文件覆盖），最后删锁。Re-Filing 当前版本尚未加锁
+'     （规格第八节第 4 条已知缺口），本锁只保证 AttachLink 自身不会两行交错。
+' 快照字典（本节各函数的 base）：键 = arch，值 = "new|ver|created|updated|conflict|note"（Split(…, "|", 6) 取段；
+'   note 里的 "|" 已剔除，保证恰好 6 段）。
+' AttachLink 写三类事件（规格第五节）：归集（体检 / 断链修复新登记）、受控替换（源文件更新同步 / 附件版本更新）、
+'   只登记更替（副本已是源文件当前内容）；tool 写 "AttachLink v<版本>"（规格允许带版本号，读取方不得精确匹配）；
+'   by 与 Re-Filing 的 rf_operator_label 同口径（有归档人姓名时「姓名（电脑用户名）」）。
+
+Private Function AuditPath(ByVal attachDir As String) As String
+    AuditPath = attachDir & "\" & LEDGER_DIR & "\" & AUDITLOG_FILE
+End Function
+
+Private Function AuditLockPath(ByVal attachDir As String) As String
+    AuditLockPath = attachDir & "\" & LEDGER_DIR & "\" & AUDITLOCK_FILE
+End Function
+
+' 记录键：夹内根目录文件 = 小写文件名；夹内子目录文件 = 小写相对子路径（反斜杠）
+Private Function AuditKeyOf(ByVal fso As Object, ByVal fullPath As String, ByVal attachDir As String) As String
+    Dim rel As String
+    rel = Mid$(fullPath, Len(attachDir) + 2)
+    If InStr(rel, "\") > 0 Then
+        AuditKeyOf = LCase$(rel)
+    Else
+        AuditKeyOf = LCase$(fso.GetFileName(fullPath))
+    End If
+End Function
+
+' arch_text（附件名原文）：夹内 = 原大小写的文件名 / 相对子路径；夹外链接 = 文件名
+Private Function AuditArchTextOf(ByVal fso As Object, ByVal fullPath As String, ByVal attachDir As String) As String
+    If IsSubPathOf(fullPath, attachDir) And StrComp(fullPath, attachDir, vbTextCompare) <> 0 Then
+        AuditArchTextOf = Mid$(fullPath, Len(attachDir) + 2)
+    Else
+        AuditArchTextOf = fso.GetFileName(fullPath)
+    End If
+End Function
+
+' ---- 快照取值（调用方先确认 base.Exists(key)）----
+Private Function SnapHash(ByVal base As Object, ByVal key As String) As String
+    SnapHash = Split(base(key), "|", 6)(0)
+End Function
+
+Private Function SnapVer(ByVal base As Object, ByVal key As String) As Long
+    SnapVer = CLng(Val(Split(base(key), "|", 6)(1)))
+End Function
+
+Private Function SnapConflict(ByVal base As Object, ByVal key As String) As Boolean
+    SnapConflict = (Split(base(key), "|", 6)(4) = "1")
+End Function
+
+Private Function SnapCreated(ByVal base As Object, ByVal key As String) As String
+    SnapCreated = Split(base(key), "|", 6)(2)
+End Function
+
+Private Function SnapUpdated(ByVal base As Object, ByVal key As String) As String
+    SnapUpdated = Split(base(key), "|", 6)(3)
+End Function
+
+' 版本的清单显示：有版本 → " vN"（前面带空格，拼在「一致」后）；旧数据没有 ver → 「（版本未记录）」（规格第十一节：不自动回填）
+Private Function SnapVerText(ByVal base As Object, ByVal key As String) As String
+    Dim v As Long
+    v = SnapVer(base, key)
+    If v >= 1 Then
+        SnapVerText = " v" & v
+    Else
+        SnapVerText = "（版本未记录）"
+    End If
+End Function
+
+' 清单「更替记录」列：版本 >= 2 时 "v(N-1)→vN <最近更替时间> <note>"（note 非空才带）
+Private Function SnapHistoryText(ByVal base As Object, ByVal key As String) As String
+    Dim parts() As String, v As Long
+    parts = Split(base(key), "|", 6)
+    v = CLng(Val(parts(1)))
+    If v < 2 Then Exit Function
+    SnapHistoryText = "v" & (v - 1) & "→v" & v & " " & Replace(parts(3), "T", " ")
+    If Len(parts(5)) > 0 Then SnapHistoryText = SnapHistoryText & " " & parts(5)
+End Function
+
+' ---- 读取 ----
+' 读快照：status 0 = 正常（可能为空字典）/ 1 = 文件不存在 / 2 = 无法读取（lastBaselineError 带原因）。
+' 坏行不构成失败——只有整份文件读不出来才返回 2（此时返回空字典，调用方失败关闭、不得写）
+Private Function AuditLoadEx(ByVal fso As Object, ByVal attachDir As String, ByRef status As Long) As Object
+    Dim d As Object, p As String
     Set d = CreateObject("Scripting.Dictionary")
-    status = 0: isReadOnly = False: errDetail = ""
-    If Not fso.FileExists(filePath) Then
+    status = 0
+    lastBaselineError = ""
+    p = AuditPath(attachDir)
+    If Not fso.FileExists(p) Then
         status = 1
-        Set ParseBaselineFile = d
+        Set AuditLoadEx = d
         Exit Function
     End If
     On Error GoTo BadRead
-    Dim stm As Object, text As String, lines() As String, i As Long
-    Dim line As String, parts() As String, verS As String, tC As String, tU As String
-    Set stm = CreateObject("ADODB.Stream")
-    With stm
-        .Type = 2                                   ' adTypeText
-        .Charset = "UTF-8"
-        .Open
-        .LoadFromFile filePath
-        .Position = 0
-        text = .ReadText
-        .Close
-    End With
+    Dim text As String, lines() As String, i As Long
+    text = ReadTextFileUtf8(fso, p)
     lines = Split(text, vbLf)
-    Dim keyN As String
     For i = 0 To UBound(lines)
-        line = Replace(lines(i), vbCr, "")
-        If Len(line) > 0 Then
-            parts = Split(line, "|")
-            If UBound(parts) = 1 Then
-                verS = "1": tC = "": tU = ""
-            ElseIf UBound(parts) = 4 Then
-                verS = parts(2): tC = parts(3): tU = parts(4)
-            ElseIf UBound(parts) > 4 Then
-                ' 将来版本写入：按 v2 前缀读取比对，标记只读（本版不得覆盖写）
-                verS = parts(2): tC = parts(3): tU = parts(4)
-                isReadOnly = True
-            Else
-                errDetail = "第 " & (i + 1) & " 行无法解析（字段数 " & (UBound(parts) + 1) & "）"
-                GoTo BadFormat
-            End If
-            If Len(parts(0)) = 0 Or Len(parts(1)) = 0 Or Len(verS) = 0 Then
-                errDetail = "第 " & (i + 1) & " 行无法解析（空键/空哈希/空版本）"
-                GoTo BadFormat
-            End If
-            keyN = LCase$(parts(0))
-            If d.Exists(keyN) Then
-                errDetail = "第 " & (i + 1) & " 行无法解析（重复键 " & parts(0) & "）"
-                GoTo BadFormat
-            End If
-            d(keyN) = parts(1) & "|" & verS & "|" & tC & "|" & tU
-        End If
+        AuditApplyLine Replace(lines(i), vbCr, ""), d
     Next i
-    Set ParseBaselineFile = d
+    Set AuditLoadEx = d
     Exit Function
 BadRead:
-    errDetail = "读取失败：" & Err.Description
-BadFormat:
     status = 2
+    lastBaselineError = "读取失败：" & Err.Description
+    Err.Clear
     Set d = CreateObject("Scripting.Dictionary")
-    Set ParseBaselineFile = d
+    Set AuditLoadEx = d
 End Function
 
-' 基线加载（带状态）：status / isReadOnly 语义见 ParseBaselineFile；
-' status=2 时 lastBaselineError 带原因，供调用方如实提示
-Private Function LoadBaselineEx(ByVal fso As Object, ByVal attachDir As String, _
-                                ByRef status As Long, ByRef isReadOnly As Boolean) As Object
-    Dim det As String
-    Set LoadBaselineEx = ParseBaselineFile(fso, attachDir & "\" & BASELINE_FILE, status, isReadOnly, det)
-    If status = 2 Then lastBaselineError = det
+' arch 的归一（与 Re-Filing 的 rf_log_arch_key 同规则，读取时再做一遍以防对方写出带说明的 arch）：
+' 含 → 取箭头后最后一段；去掉结尾的（……）补充说明；两端空白；整体小写
+Private Function AuditNormArch(ByVal s As String) As String
+    Dim p As Long
+    s = Trim$(s)
+    p = InStr(s, "→")
+    If p > 0 Then s = Trim$(Mid$(s, p + 1))
+    If Len(s) > 1 Then
+        If Right$(s, 1) = "）" Then
+            p = InStrRev(s, "（")
+            If p > 0 Then s = Trim$(Left$(s, p - 1))
+        End If
+    End If
+    AuditNormArch = LCase$(s)
 End Function
 
-' 兼容包装：调用方不区分状态时使用（需要状态请用 LoadBaselineEx）
-Private Function LoadBaseline(ByVal fso As Object, ByVal attachDir As String) As Object
-    Dim st As Long, ro As Boolean
-    Set LoadBaseline = LoadBaselineEx(fso, attachDir, st, ro)
+' 一行事件并入快照（规格第七节：按文件顺序，后者覆盖前者；new 取最后一个非空；ver 取最大；created 保留首次值）
+Private Sub AuditApplyLine(ByVal ln As String, ByVal snap As Object)
+    ln = Trim$(ln)
+    If Len(ln) = 0 Then Exit Sub
+    Dim root As Variant, errText As String
+    If Not JsonParse(ln, root, errText) Then Exit Sub            ' 坏行：跳过，不中断
+    If VarType(root) <> vbObject Then Exit Sub
+    If TypeName(root) <> "Dictionary" Then Exit Sub
+    Dim arch As String
+    arch = AuditNormArch(JsonStr(JsonGet(root, "arch")))
+    If Len(arch) = 0 Then Exit Sub
+    Dim newH As String, ver As Long, created As String, updated As String, at As String, note As String
+    newH = LCase$(Trim$(JsonStr(JsonGet(root, "new"))))
+    ver = CLng(Val(Trim$(JsonStr(JsonGet(root, "ver")))))
+    created = Trim$(JsonStr(JsonGet(root, "created")))
+    updated = Trim$(JsonStr(JsonGet(root, "updated")))
+    at = Trim$(JsonStr(JsonGet(root, "at")))
+    note = Replace(JsonStr(JsonGet(root, "note")), "|", "")
+    Dim sNew As String, sVer As Long, sCreated As String, sUpdated As String, sConflict As Long
+    Dim p() As String
+    If snap.Exists(arch) Then
+        p = Split(snap(arch), "|", 6)
+        sNew = p(0)
+        sVer = CLng(Val(p(1)))
+        sCreated = p(2)
+        sUpdated = p(3)
+        sConflict = CLng(Val(p(4)))
+    End If
+    If Len(newH) > 0 Then
+        ' 规格第六节：同一版本出现两个不同的哈希 → 冲突（只标记，不自动选）
+        If Len(sNew) > 0 Then
+            If ver > 0 And ver = sVer Then
+                If StrComp(newH, sNew, vbTextCompare) <> 0 Then sConflict = 1
+            End If
+        End If
+    End If
+    If ver > sVer Then sVer = ver
+    If Len(sCreated) = 0 Then
+        If Len(created) > 0 Then sCreated = created Else sCreated = at
+    End If
+    If Len(updated) > 0 Then
+        sUpdated = updated
+    ElseIf Len(sUpdated) = 0 Then
+        sUpdated = at
+    End If
+    If Len(newH) > 0 Then sNew = newH
+    snap(arch) = sNew & "|" & sVer & "|" & sCreated & "|" & sUpdated & "|" & sConflict & "|" & note
+End Sub
+
+' ---- 版本接力（规格第六节，只看哈希，与 action 无关）----
+' 返回 "ver|created|updated"。snapV = "" 表示首次出现
+Private Function AuditRelay(ByVal snapV As String, ByVal newHash As String, ByVal at As String) As String
+    Dim p() As String, sNew As String, ver As Long, created As String, updated As String
+    If Len(snapV) = 0 Then
+        AuditRelay = "1|" & at & "|" & at
+        Exit Function
+    End If
+    p = Split(snapV, "|", 6)
+    sNew = p(0)
+    ver = CLng(Val(p(1)))
+    created = p(2)
+    updated = p(3)
+    If ver < 1 Then ver = 1
+    If Len(created) = 0 Then created = at
+    If StrComp(newHash, sNew, vbTextCompare) = 0 Then
+        If Len(updated) = 0 Then updated = at
+        AuditRelay = ver & "|" & created & "|" & updated
+    Else
+        AuditRelay = (ver + 1) & "|" & created & "|" & at
+    End If
 End Function
 
-' 严格版基线加载（删除等破坏性路径专用，oracle 复核 #3）：status 0/1/2 语义同上
-Private Function LoadBaselineStrict(ByVal fso As Object, ByVal attachDir As String, ByRef status As Long) As Object
-    Dim ro As Boolean
-    Set LoadBaselineStrict = LoadBaselineEx(fso, attachDir, status, ro)
+' 把一个新事件应用到快照（版本接力），返回 ver。冲突标记沿用快照里的值
+Private Function AuditApplyEvent(ByVal base As Object, ByVal key As String, ByVal newHash As String, _
+                                 ByVal note As String, ByVal at As String) As Long
+    Dim snapV As String, conflict As Long, r() As String
+    snapV = ""
+    conflict = 0
+    If base.Exists(key) Then
+        snapV = base(key)
+        conflict = CLng(Val(Split(snapV, "|", 6)(4)))
+    End If
+    r = Split(AuditRelay(snapV, newHash, at), "|")
+    base(key) = newHash & "|" & r(0) & "|" & r(1) & "|" & r(2) & "|" & conflict & "|" & Replace(note, "|", "")
+    AuditApplyEvent = CLng(r(0))
 End Function
 
-' 基线安全落盘（UTF-8）。返回 True=成功；False=失败且原因写入 lastBaselineError
-' （调用方不得报告登记完成——oracle #3：静默吞错会让未持久化登记被当作已完成）。
-' 安全契约：
-'   (a) 已有基线先严格读取——损坏（status=2）或含更新版本字段（只读）时绝不覆盖；
-'   (b) 先写 临时文件（…csv.tmp），不直接动正式文件；
-'   (c) 写后严格回读临时文件，条目数须等于字典条目数，否则返回 False 且原文件保持完整；
-'   (d) 任何失败路径都清理临时文件，不留半截正式文件。
-Private Function SaveBaseline(ByVal fso As Object, ByVal attachDir As String, ByVal d As Object) As Boolean
+' ---- 事件排队与落盘 ----
+' 事件数组（Collection evs 的元素）：Array(arch键, arch_text, action, new, old, note, cell, display, src)
+' 排队时先按内存快照做一次版本接力（后续判断立即可见，同一附件不会重复登记）；落盘（AuditFlush）时在锁内
+' 重读快照再算一遍，所以即使别的程序在中间写过，版本也不会虚增
+Private Sub AuditQueue(ByRef base As Object, ByVal evs As Collection, ByVal key As String, ByVal archText As String, _
+                       ByVal action As String, ByVal newHash As String, ByVal oldHash As String, ByVal note As String, _
+                       ByVal cellRef As String, ByVal dispText As String, ByVal srcText As String)
+    If evs Is Nothing Then Exit Sub
+    If Len(key) = 0 Then Exit Sub
+    evs.Add Array(key, archText, action, newHash, oldHash, Replace(note, "|", ""), cellRef, dispText, srcText)
+    AuditApplyEvent base, key, newHash, note, IsoLocalNow()
+End Sub
+
+' 落盘：持锁 → 重读快照 → 逐事件算版本 → 追加 → 删锁。成功 True；失败 False 且 lastBaselineError 带原因。
+' 成功后 base 替换为锁内重读（含本次事件）的快照，调用方后续判断以磁盘为准
+Private Function AuditFlush(ByVal fso As Object, ByVal attachDir As String, ByVal evs As Collection, ByRef base As Object) As Boolean
     lastBaselineError = ""
+    If evs Is Nothing Then
+        AuditFlush = True
+        Exit Function
+    End If
+    If evs.Count = 0 Then
+        AuditFlush = True
+        Exit Function
+    End If
     On Error GoTo Fail
-    If Not EnsureFolder(fso, attachDir) Then
-        lastBaselineError = "无法创建附件文件夹"
+    Dim p As String
+    p = AuditPath(attachDir)
+    If Not EnsureFolderDeep(fso, fso.GetParentFolderName(p)) Then
+        lastBaselineError = "无法创建 " & LEDGER_DIR & " 目录"
         Exit Function
     End If
-    Dim p As String, tmp As String
-    p = attachDir & "\" & BASELINE_FILE
-    If fso.FileExists(p) Then
-        Dim st As Long, ro As Boolean, det As String, chk As Object
-        Set chk = ParseBaselineFile(fso, p, st, ro, det)
-        If st = 2 Then
-            lastBaselineError = "基线文件损坏（" & det & "），未覆盖"
-            Exit Function
-        End If
-        If ro Then
-            lastBaselineError = "基线含更新版本字段，本版不覆盖，请升级 AttachLink"
-            Exit Function
-        End If
-    End If
-    tmp = p & ".tmp"
-    Dim stm As Object, k As Variant
-    Set stm = CreateObject("ADODB.Stream")
-    With stm
-        .Type = 2
-        .Charset = "UTF-8"
-        .Open
-    End With
-    For Each k In d.Keys
-        stm.WriteText k & "|" & d(k) & vbCrLf
-    Next k
-    stm.SaveToFile tmp, 2                                     ' adSaveCreateOverWrite
-    stm.Close
-    ' 写后严格回读校验（在替换正式文件之前）
-    Dim st2 As Long, ro2 As Boolean, det2 As String, chk2 As Object
-    Set chk2 = ParseBaselineFile(fso, tmp, st2, ro2, det2)
-    If st2 <> 0 Or chk2.Count <> d.Count Then
-        lastBaselineError = "临时文件回读校验失败（" & det2 & "），原基线未改动"
-        On Error Resume Next
-        fso.DeleteFile tmp, True
-        Exit Function
-    End If
-    ' 安全替换（先备份再替换；失败自动回滚，正式路径绝不两失）
-    If Not ReplaceFileSafely(fso, tmp, p) Then
-        On Error Resume Next
-        fso.DeleteFile tmp, True
-        Exit Function                                  ' lastBaselineError 已由 ReplaceFileSafely 写明
-    End If
-    SaveBaseline = True
+    If Not AuditLockAcquire(fso, attachDir) Then Exit Function      ' 原因已写入 lastBaselineError
+    Dim ok As Boolean, st As Long, fresh As Object, text As String, i As Long
+    Dim ev As Variant, at As String, ver As Long, k As String
+    ok = False
+    Set fresh = AuditLoadEx(fso, attachDir, st)
+    If st = 2 Then GoTo Done                                        ' 读不出来：不写（原因已在 lastBaselineError）
+    text = ""
+    For i = 1 To evs.Count
+        ev = evs(i)
+        k = CStr(ev(0))
+        at = IsoLocalNow()
+        ver = AuditApplyEvent(fresh, k, CStr(ev(3)), CStr(ev(5)), at)
+        text = text & AuditLine(at, "AttachLink v" & ATTACHLINK_VERSION, AuditOperator(), CStr(ev(2)), ver, _
+            SnapCreated(fresh, k), SnapUpdated(fresh, k), CStr(ev(6)), CStr(ev(7)), k, CStr(ev(1)), CStr(ev(8)), _
+            CStr(ev(4)), CStr(ev(3)), CStr(ev(5))) & vbCrLf
+    Next i
+    If Not AppendUtf8NoBom(fso, p, text) Then GoTo Done                     ' 原因已由 AppendUtf8NoBom 写入 lastBaselineError
+    Set base = fresh
+    ok = True
+Done:
+    AuditLockRelease fso, attachDir
+    AuditFlush = ok
     Exit Function
 Fail:
-    lastBaselineError = Err.Description
-    On Error Resume Next
-    If Len(tmp) > 0 Then fso.DeleteFile tmp, True
+    lastBaselineError = "写入失败：" & Err.Description
+    Err.Clear
+    AuditLockRelease fso, attachDir
 End Function
+
+' 单事件直接落盘（版本更新等「一个动作一条事件」的调用方）：排队 + 立即写入
+Private Function AuditAppend(ByRef base As Object, ByVal fso As Object, ByVal attachDir As String, ByVal key As String, _
+                             ByVal archText As String, ByVal action As String, ByVal newHash As String, _
+                             ByVal oldHash As String, ByVal note As String, ByVal cellRef As String, _
+                             ByVal dispText As String, ByVal srcText As String) As Boolean
+    Dim evs As Collection
+    Set evs = New Collection
+    AuditQueue base, evs, key, archText, action, newHash, oldHash, note, cellRef, dispText, srcText
+    AuditAppend = AuditFlush(fso, attachDir, evs, base)
+End Function
+
+' 确保归档操作记录已登记 key（仅缺失时追加一条「归集」v1，不改既有版本/哈希）；
+' 哈希为空、已登记时不写（规格第十节：先查流水，已存在就不再写）
+Private Sub AuditEnsure(ByRef base As Object, ByVal evs As Collection, ByVal key As String, ByVal archText As String, _
+                        ByVal h As String, ByVal note As String, ByVal cellRef As String, ByVal dispText As String, _
+                        ByVal srcText As String)
+    If Len(h) = 0 Then Exit Sub
+    If Len(key) = 0 Then Exit Sub
+    If base.Exists(key) Then Exit Sub
+    AuditQueue base, evs, key, archText, "归集", h, "", note, cellRef, dispText, srcText
+End Sub
+
+' 取锁：独占创建 _history\RFsync.lock（已存在即失败）。锁文件超 AUDITLOCK_STALE_SEC 秒未更新视为陈旧、删除后重试；
+' 最多等 10 秒。失败返回 False，lastBaselineError 带原因
+Private Function AuditLockAcquire(ByVal fso As Object, ByVal attachDir As String) As Boolean
+    On Error Resume Next
+    Dim lp As String, f As Object, t0 As Date, ageSec As Long
+    lp = AuditLockPath(attachDir)
+    t0 = Now
+    Do
+        Err.Clear
+        Set f = Nothing
+        Set f = fso.CreateTextFile(lp, False, False)      ' overwrite=False：已存在则报错
+        If Err.Number = 0 Then
+            f.Write "AttachLink v" & ATTACHLINK_VERSION & " " & IsoLocalNow() & " " & Environ$("USERNAME")
+            f.Close
+            If Err.Number = 0 Then
+                Err.Clear
+                AuditLockAcquire = True
+                Exit Function
+            End If
+            Err.Clear                                                   ' 写不进锁文件：当作没拿到，删除后重试
+            AuditLockRelease fso, attachDir
+        Else
+            Err.Clear
+            If fso.FileExists(lp) Then
+                ageSec = DateDiff("s", fso.GetFile(lp).DateLastModified, Now)
+                If ageSec > AUDITLOCK_STALE_SEC Or ageSec < -AUDITLOCK_STALE_SEC Then
+                    fso.DeleteFile lp, True                             ' 陈旧锁：打破
+                    Err.Clear
+                End If
+            End If
+        End If
+        If DateDiff("s", t0, Now) >= 10 Then Exit Do                  ' 等 10 秒仍拿不到锁
+        Sleep 100
+    Loop
+    lastBaselineError = "归档操作记录正被其他程序写入（" & AUDITLOCK_FILE & " 已存在且未超时），等待 10 秒未获得写入锁，本次未写入"
+End Function
+
+Private Sub AuditLockRelease(ByVal fso As Object, ByVal attachDir As String)
+    On Error Resume Next
+    fso.DeleteFile AuditLockPath(attachDir), True
+    Err.Clear
+End Sub
+
+' 操作者（规格第三节 by）：Re-Filing 的归档人姓名存在时「姓名（电脑用户名）」，否则仅电脑用户名
+' （与 Re-Filing 的 rf_operator_label 同口径：读 %USERPROFILE%\Documents\Re-Filing\archivist.json；读不到不影响）。会话内缓存
+Private Function AuditOperator() As String
+    Dim account As String, dispName As String, p As String, fso As Object, root As Variant, errText As String
+    If auditOpLoaded Then
+        AuditOperator = auditOpCache
+        Exit Function
+    End If
+    account = Environ$("USERNAME")
+    If Len(account) = 0 Then account = "未知用户"
+    dispName = ""
+    On Error Resume Next
+    p = Environ$("USERPROFILE") & "\Documents\Re-Filing\archivist.json"
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If fso.FileExists(p) Then
+        If JsonParse(ReadTextFileUtf8(fso, p), root, errText) Then
+            If VarType(root) = vbObject Then dispName = Trim$(JsonStr(JsonGet(root, "name")))
+        End If
+    End If
+    Err.Clear
+    If Len(dispName) > 0 And StrComp(dispName, account, vbTextCompare) <> 0 Then
+        auditOpCache = dispName & "（" & account & "）"
+    ElseIf Len(dispName) > 0 Then
+        auditOpCache = dispName
+    Else
+        auditOpCache = account
+    End If
+    auditOpLoaded = True
+    AuditOperator = auditOpCache
+End Function
+
+' JSON 字符串字面量（带引号；与 Python json.dumps(ensure_ascii=False) 同口径，中文原样）
+Private Function JStr(ByVal s As String) As String
+    JStr = """" & JsonEscape(s) & """"
+End Function
+
+' 一行事件：15 字段，顺序与规格第三节一致，分隔符 ", " 与 ": " 与 json.dumps 默认相同
+Private Function AuditLine(ByVal at As String, ByVal tool As String, ByVal byWhom As String, ByVal action As String, _
+                           ByVal ver As Long, ByVal created As String, ByVal updated As String, _
+                           ByVal cellRef As String, ByVal dispText As String, ByVal arch As String, _
+                           ByVal archText As String, ByVal srcText As String, ByVal oldH As String, _
+                           ByVal newH As String, ByVal note As String) As String
+    AuditLine = "{" & _
+        """at"": " & JStr(at) & ", ""tool"": " & JStr(tool) & ", ""by"": " & JStr(byWhom) & _
+        ", ""action"": " & JStr(action) & ", ""ver"": " & Trim$(Str$(ver)) & _
+        ", ""created"": " & JStr(created) & ", ""updated"": " & JStr(updated) & _
+        ", ""cell"": " & JStr(cellRef) & ", ""display"": " & JStr(dispText) & _
+        ", ""arch"": " & JStr(arch) & ", ""arch_text"": " & JStr(archText) & ", ""src"": " & JStr(srcText) & _
+        ", ""old"": " & JStr(oldH) & ", ""new"": " & JStr(newH) & ", ""note"": " & JStr(note) & "}"
+End Function
+
+' 追加 UTF-8（无 BOM）文本：VBA 原生二进制追加（Put 到文件末尾），不重写既有内容。
+' 既有文件末尾不是换行时（上一写入者中途崩溃）先补一个 CRLF，保证新行独占一行；既有字节一律不动。
+' 文件被别的程序以不允许写共享的方式打开时失败（FileShare.Read 锁定 → 追加失败，如实返回 False）
+Private Function AppendUtf8NoBom(ByVal fso As Object, ByVal p As String, ByVal text As String) As Boolean
+    On Error GoTo Fail
+    Dim bytes() As Byte, n As Long, lastB As Byte, pre() As Byte
+    If Len(text) = 0 Then
+        AppendUtf8NoBom = True
+        Exit Function
+    End If
+    bytes = Utf8Bytes(text)
+    n = FreeFile
+    Open p For Binary Access Read Write Lock Read Write As #n
+    If LOF(n) > 0 Then
+        Seek #n, LOF(n)
+        Get #n, , lastB
+        If lastB <> 10 Then
+            pre = Utf8Bytes(vbCrLf)
+            Put #n, LOF(n) + 1, pre
+        End If
+    End If
+    Put #n, LOF(n) + 1, bytes
+    Close #n
+    AppendUtf8NoBom = True
+    Exit Function
+Fail:
+    lastBaselineError = "写入失败：" & Err.Description      ' 调用方带进提示（AuditFlush 在本函数失败时不另设原因）
+    AppendUtf8NoBom = False
+    On Error Resume Next
+    Close #n
+    Err.Clear
+End Function
+
+' 台账条目集合（写事件的 src 字段用）；台账不存在或读不了 → Nothing（不影响调用方）
+Private Function AuditLedgerItems(ByVal fso As Object, ByVal attachDir As String) As Collection
+    Dim root As Object, p As String
+    On Error Resume Next
+    p = LedgerPath(attachDir)
+    If fso.FileExists(p) Then
+        Set root = LedgerLoad(fso, p, attachDir)
+        If Not root Is Nothing Then Set AuditLedgerItems = ObjColl(root, "items")
+    End If
+    Err.Clear
+End Function
+
+' 台账里某个附件名对应的源文件可移植路径（文件夹条目也算；找不到 → ""）
+Private Function AuditSrcOf(ByVal items As Variant, ByVal archName As String) As String
+    Dim i As Long, v As Variant, it As Object
+    If VarType(items) <> vbObject Then Exit Function
+    If items Is Nothing Then Exit Function
+    If Len(archName) = 0 Then Exit Function
+    For i = 1 To items.Count
+        CollGet items, i, v
+        If VarType(v) = vbObject Then
+            Set it = v
+            If StrComp(JsonStr(JsonGet(it, "arch")), archName, vbTextCompare) = 0 Then
+                AuditSrcOf = JsonStr(JsonGet(it, "path"))
+                Exit Function
+            End If
+        End If
+    Next i
+End Function
+
+' 工作簿里第一个指向 fullPath 的附件链接所在位置 / 显示文字（找不到或出错 → 空串）
+Private Sub AuditFirstLinkCell(ByVal wb As Object, ByVal fso As Object, ByVal fullPath As String, _
+                               ByRef cellRef As String, ByRef dispText As String)
+    Dim ws As Object, hl As Object, rp As String
+    cellRef = ""
+    dispText = ""
+    On Error Resume Next
+    For Each ws In wb.Worksheets
+        For Each hl In ws.Hyperlinks
+            rp = fso.GetAbsolutePathName(ResolveLinkPath(fso, wb.Path, hl.Address))
+            If StrComp(rp, fullPath, vbTextCompare) = 0 Then
+                cellRef = wb.Name & "!" & ws.Name & "!" & hl.Range.Address(False, False)
+                dispText = LinkDisplayText(hl)
+                Exit Sub
+            End If
+        Next hl
+    Next ws
+    Err.Clear
+End Sub
+
+' 链接显示文字（取不到 → 空串，不抛错）
+Private Function LinkDisplayText(ByVal hl As Object) As String
+    On Error Resume Next
+    LinkDisplayText = CStr(hl.TextToDisplay)
+    If Err.Number <> 0 Then
+        Err.Clear
+        LinkDisplayText = ""
+    End If
+End Function
+
+' 递归把文件夹内全部文件登记进归档操作记录（仅缺失键；键 = 小写相对子路径；note 注明断链修复）；
+' 同时统计文件总数与失败数（哈希/遍历错误）。整批事件由调用方结束时一次写入
+Private Sub RegisterFolderAudit(ByVal fso As Object, ByRef base As Object, ByVal evs As Collection, _
+                                ByVal folderPath As String, ByVal attachDir As String, _
+                                ByRef regCnt As Long, ByRef fileCnt As Long, ByRef failCnt As Long, _
+                                ByVal cellRef As String, ByVal dispText As String)
+    Dim f As Object, sf As Object, key As String, h As String, rel As String
+    On Error Resume Next
+    For Each f In fso.GetFolder(folderPath).Files
+        fileCnt = fileCnt + 1
+        rel = Mid$(f.Path, Len(attachDir) + 2)
+        key = LCase$(rel)
+        If Not base.Exists(key) Then
+            h = HashFileCached(f.Path)
+            If Len(h) > 0 Then
+                AuditQueue base, evs, key, rel, "归集", h, "", NOTE_REGISTER_REPAIR, cellRef, dispText, ""
+                regCnt = regCnt + 1
+            Else
+                failCnt = failCnt + 1
+            End If
+        End If
+    Next f
+    If Err.Number <> 0 Then failCnt = failCnt + 1: Err.Clear
+    For Each sf In fso.GetFolder(folderPath).SubFolders
+        RegisterFolderAudit fso, base, evs, sf.Path, attachDir, regCnt, fileCnt, failCnt, cellRef, dispText
+    Next sf
+    If Err.Number <> 0 Then failCnt = failCnt + 1: Err.Clear
+End Sub
 
 ' 安全替换（独立小函数，便于失败注入测试）：把已校验的 tmp 替换到 dst。
 ' 顺序：清残留 .bak → dst 存在则 MoveFile dst→dst.bak → MoveFile tmp→dst；
@@ -4127,7 +4437,7 @@ Private Function ReplaceFileSafely(ByVal fso As Object, ByVal tmp As String, ByV
     If fso.FileExists(bak) Then fso.DeleteFile bak, True
     If hadOrig Then fso.MoveFile dst, bak
     If Err.Number <> 0 Then
-        lastBaselineError = "备份原基线失败（" & Err.Description & "），正式文件未改动"
+        lastBaselineError = "备份原文件失败（" & Err.Description & "），正式文件未改动"
         Err.Clear
         ReplaceFileSafely = False
         Exit Function
@@ -4139,9 +4449,9 @@ Private Function ReplaceFileSafely(ByVal fso As Object, ByVal tmp As String, ByV
         If hadOrig Then fso.MoveFile bak, dst            ' 回滚：备份改回正式文件
         If Err.Number <> 0 Then
             lastBaselineError = "替换正式文件失败（" & mvErr & "），且回滚失败（" & Err.Description & _
-                                "）——原基线完整保留在 " & bak & "，请人工改回"
+                                "）——原文件完整保留在 " & bak & "，请人工改回"
         Else
-            lastBaselineError = "替换正式文件失败（" & mvErr & "），已回滚为原基线"
+            lastBaselineError = "替换正式文件失败（" & mvErr & "），已回滚为原文件"
         End If
         Err.Clear
         ReplaceFileSafely = False
@@ -5453,32 +5763,21 @@ Private Function Utf8Bytes(ByVal text As String) As Byte()
     ReDim Preserve out(1 To k - 1)
     Utf8Bytes = out
 End Function
-'==================== 源文件更新同步（Issue #3，v1.8.1）====================
-' 场景（联合作者 YehOlt 的 Issue #3）：编制阶段桌面上的源文件被同路径覆盖成新版，附件夹里的副本与基线
-' 还是旧版，体检照样绿字「一致 v1」；重新插入会另存成 名(2).pdf，想真正替换只能逐个走「附件版本更新」。
+'==================== 源文件更新同步（Issue #3，v1.8.1；v1.9.1 改走归档操作记录）====================
+' 场景（联合作者 YehOlt 的 Issue #3）：源文件被同路径覆盖成新版，附件夹里的副本还是旧版，体检照样绿字「一致 v1」。
 ' 做法：体检时按源文件台账（_history\RFsource_ledger.json）比对【登记路径上的源文件】与附件副本——
 '   · 副本完好而源文件内容已变 →「源文件已更新」：确认后用源文件当前内容替换副本；
-'   · 副本与基线不符、但恰是源文件当前内容（Re-Filing 同步过）→「待登记更替」：确认后只登记、不动文件；
-'   · 其余与基线不符的仍是「■ 内容变更」（真篡改或来源不明），不碰；
+'   · 副本与记录不符、但恰是源文件当前内容（被别的程序同步过而未留痕）→「待登记更替」：确认后只登记、不动文件；
+'   · 其余与记录不符的仍是「■ 内容变更」（真篡改或来源不明），不碰；
 '   · 登记路径失效（源文件被移动、改名或删除）→ 跳过、汇总里说明，不报错。
-' 两类候选都走同一条受控替换流程：链接地址不变、基线版本 +1、记下更替时间（清单「更替记录」留痕）、
-' 不另存副本；台账条目原地更新 hash / size / mtime / synced（key 与 recorded 不变）。
+' 两类候选都往归档操作记录（_history\auditlog.jsonl）追加事件（规格第五节）：源已更新写「受控替换」
+'   （old = 记录里的旧哈希、new = 源文件当前哈希、note「（源文件更新，经同步）」）；待登记写「只登记更替」
+'   （old == new == 副本哈希、note「（副本已是源文件当前内容，已登记更替）」）。版本一律按哈希接力（AuditRelay），
+'   哈希没变就沿用，不再无条件 +1；台账条目原地更新 hash / size / mtime / synced（key 与 recorded 不变）。
 ' 边界：只能判断登记路径上的文件有没有变，文件挪了位置就找不到，要手动重新选文件。
 ' 预筛只比大小与修改时间（一次 GetFileAttributesExW），对不上才算哈希——体检不会因此变慢。
 ' 比对只产出候选清单，不改动任何文件；执行由 AttachLink_SyncSourceUpdatesCore(apply:=1) 完成（无对话框），
 ' 右键「附件清单 / 体检」的界面包装在体检后询问是否同步。
-
-' 本会话内经同步更替过的附件（键 = 附件夹内相对子路径小写 → 源文件修改时间）
-Private Function SyncMarksD() As Object
-    If syncMarks Is Nothing Then Set syncMarks = CreateObject("Scripting.Dictionary")
-    Set SyncMarksD = syncMarks
-End Function
-
-' 清单「更替记录」的后缀：本会话内经同步更替的注明来源
-Private Function SyncMarkNote(ByVal key As String) As String
-    If syncMarks Is Nothing Then Exit Function
-    If syncMarks.Exists(key) Then SyncMarkNote = "（源文件更新，经同步）"
-End Function
 
 ' 引用位置里有没有本底稿的（at 以「底稿名!」开头）
 Private Function SyncRefInDoc(ByVal it As Object, ByVal fname As String) As Boolean
@@ -5492,7 +5791,7 @@ Private Function SyncRefInDoc(ByVal it As Object, ByVal fname As String) As Bool
     Next r
 End Function
 
-' 按副本名找台账条目：优先「本底稿引用且哈希与基线一致」，其次「哈希与基线一致」，再次任意同名；文件夹条目不参与
+' 按副本名找台账条目：优先「本底稿引用且哈希与记录一致」，其次「哈希与记录一致」，再次任意同名；文件夹条目不参与
 Private Function SyncFindItem(ByVal items As Collection, ByVal archName As String, ByVal fname As String, _
                               ByVal baseHash As String) As Object
     Dim pass As Long, i As Long, v As Variant, it As Object
@@ -5539,8 +5838,9 @@ Private Function SyncMtimeText(ByVal fso As Object, ByVal p As String) As String
 End Function
 
 ' 比对登记路径上的源文件与附件副本，产出候选清单；不改动任何文件。
-' cands：Collection，元素 Array(副本完整路径, 源文件完整路径, 种类, 副本名, 源修改时间, 副本修改时间,
-'                                   基线旧哈希, 同步后哈希, 基线键, 基线版本)
+' cands：Collection，元素 Array(0 副本完整路径, 1 源文件完整路径, 2 种类, 3 副本名, 4 源修改时间, 5 副本修改时间,
+'                                   6 记录里的旧哈希, 7 同步后哈希, 8 记录键, 9 记录版本, 10 底稿位置（多格用「、」连）,
+'                                   11 显示文字, 12 源文件可移植路径)
 ' 返回 True = 比对完成（没有台账也算完成：1.8.0 之前插入的附件无从比对）；台账读不了返回 False，note 带原因
 Private Function SyncPlan(ByVal wb As Object, ByVal fso As Object, ByVal attachDir As String, ByVal base As Object, _
                           ByVal cands As Collection, ByRef staleCnt As Long, ByRef unavailCnt As Long, _
@@ -5565,11 +5865,12 @@ Private Function SyncPlan(ByVal wb As Object, ByVal fso As Object, ByVal attachD
         SyncPlan = True
         Exit Function
     End If
-    Dim ws As Object, hl As Object, seen As Object, it As Object
-    Dim linkPath As String, key As String, srcPath As String, meta() As String
+    Dim ws As Object, hl As Object, seen As Object, cellsByKey As Object, it As Object
+    Dim linkPath As String, key As String, srcPath As String, cellRef As String
     Dim copyHash As String, baseHash As String, srcHash As String, sizeText As String, mtimeText As String
     Dim kind As Long
     Set seen = CreateObject("Scripting.Dictionary")
+    Set cellsByKey = CreateObject("Scripting.Dictionary")
     For Each ws In wb.Worksheets
         If StrComp(ws.Name, INDEX_SHEET_NAME, vbTextCompare) <> 0 Then
             For Each hl In ws.Hyperlinks
@@ -5577,49 +5878,58 @@ Private Function SyncPlan(ByVal wb As Object, ByVal fso As Object, ByVal attachD
                     linkPath = fso.GetAbsolutePathName(ResolveLinkPath(fso, wb.Path, hl.Address))
                     If fso.FileExists(linkPath) Then
                         If IsSubPathOf(linkPath, attachDir) Then
-                            key = LCase$(Mid$(linkPath, Len(attachDir) + 2))
+                            key = AuditKeyOf(fso, linkPath, attachDir)
+                            cellRef = wb.Name & "!" & ws.Name & "!" & hl.Range.Address(False, False)
+                            ' 事件 cell 字段：引用同一副本的全部位置（规格：多个用「、」连）
+                            If cellsByKey.Exists(key) Then
+                                cellsByKey(key) = cellsByKey(key) & "、" & cellRef
+                            Else
+                                cellsByKey(key) = cellRef
+                            End If
                             If Not seen.Exists(key) Then
                                 seen(key) = True                     ' 多个单元格引用同一副本：只比对一次
                                 If base.Exists(key) Then
-                                    Set it = SyncFindItem(items, fso.GetFileName(linkPath), wb.Name, Split(base(key), "|")(0))
-                                    If Not it Is Nothing Then
-                                        srcPath = ExpandPortable(JsonStr(JsonGet(it, "path")))
-                                        If Len(srcPath) = 0 Or Not fso.FileExists(srcPath) Then
-                                            staleCnt = staleCnt + 1    ' 登记路径失效：跳过、汇总里说明，不报错
-                                        Else
-                                            meta = Split(base(key), "|")
-                                            baseHash = meta(0)
-                                            copyHash = HashFileCached(linkPath)
-                                            If Len(copyHash) = 0 Then
-                                                unavailCnt = unavailCnt + 1
-                                            ElseIf Not FileSig(srcPath, sizeText, mtimeText) Then
-                                                unavailCnt = unavailCnt + 1
+                                    If Not SnapConflict(base, key) Then   ' 版本冲突：不出候选，留给人
+                                        baseHash = SnapHash(base, key)
+                                        Set it = SyncFindItem(items, fso.GetFileName(linkPath), wb.Name, baseHash)
+                                        If Not it Is Nothing Then
+                                            srcPath = ExpandPortable(JsonStr(JsonGet(it, "path")))
+                                            If Len(srcPath) = 0 Or Not fso.FileExists(srcPath) Then
+                                                staleCnt = staleCnt + 1    ' 登记路径失效：跳过、汇总里说明，不报错
                                             Else
-                                                kind = 0
-                                                srcHash = ""
-                                                If StrComp(copyHash, baseHash, vbTextCompare) = 0 Then
-                                                    ' 副本完好：源文件大小与修改时间都没变就不必算哈希
-                                                    If SyncSigChanged(sizeText, mtimeText, it) Then
+                                                copyHash = HashFileCached(linkPath)
+                                                If Len(copyHash) = 0 Then
+                                                    unavailCnt = unavailCnt + 1
+                                                ElseIf Not FileSig(srcPath, sizeText, mtimeText) Then
+                                                    unavailCnt = unavailCnt + 1
+                                                Else
+                                                    kind = 0
+                                                    srcHash = ""
+                                                    If StrComp(copyHash, baseHash, vbTextCompare) = 0 Then
+                                                        ' 副本完好：源文件大小与修改时间都没变就不必算哈希
+                                                        If SyncSigChanged(sizeText, mtimeText, it) Then
+                                                            srcHash = HashFileCached(srcPath)
+                                                            If Len(srcHash) = 0 Then
+                                                                unavailCnt = unavailCnt + 1
+                                                            ElseIf StrComp(srcHash, baseHash, vbTextCompare) <> 0 Then
+                                                                kind = SYNC_SRC_CHANGED
+                                                            End If
+                                                        End If
+                                                    Else
+                                                        ' 副本与记录不符：恰是源文件当前内容（被同步过而未留痕）→ 待登记更替；
+                                                        ' 否则仍是「■ 内容变更」，不碰
                                                         srcHash = HashFileCached(srcPath)
-                                                        If Len(srcHash) = 0 Then
-                                                            unavailCnt = unavailCnt + 1
-                                                        ElseIf StrComp(srcHash, baseHash, vbTextCompare) <> 0 Then
-                                                            kind = SYNC_SRC_CHANGED
+                                                        If Len(srcHash) > 0 Then
+                                                            If StrComp(srcHash, copyHash, vbTextCompare) = 0 Then kind = SYNC_ALREADY
                                                         End If
                                                     End If
-                                                Else
-                                                    ' 副本与基线不符：恰是源文件当前内容（Re-Filing 同步过）→ 待登记更替；
-                                                    ' 否则仍是「■ 内容变更」，不碰
-                                                    srcHash = HashFileCached(srcPath)
-                                                    If Len(srcHash) > 0 Then
-                                                        If StrComp(srcHash, copyHash, vbTextCompare) = 0 Then kind = SYNC_ALREADY
+                                                    If kind <> 0 Then
+                                                        If kind = SYNC_ALREADY Then srcHash = copyHash
+                                                        cands.Add Array(linkPath, srcPath, kind, fso.GetFileName(linkPath), _
+                                                                        SyncMtimeText(fso, srcPath), SyncMtimeText(fso, linkPath), _
+                                                                        baseHash, srcHash, key, SnapVer(base, key), cellRef, _
+                                                                        LinkDisplayText(hl), JsonStr(JsonGet(it, "path")))
                                                     End If
-                                                End If
-                                                If kind <> 0 Then
-                                                    If kind = SYNC_ALREADY Then srcHash = copyHash
-                                                    cands.Add Array(linkPath, srcPath, kind, fso.GetFileName(linkPath), _
-                                                                    SyncMtimeText(fso, srcPath), SyncMtimeText(fso, linkPath), _
-                                                                    baseHash, srcHash, key, CLng(Val(meta(1))))
                                                 End If
                                             End If
                                         End If
@@ -5632,6 +5942,20 @@ Private Function SyncPlan(ByVal wb As Object, ByVal fso As Object, ByVal attachD
             Next hl
         End If
     Next ws
+    ' 引用同一副本的其余位置并入候选（事件 cell 字段用）；保持候选顺序
+    Dim i As Long, c As Variant, patched As Collection
+    Set patched = New Collection
+    For i = 1 To cands.Count
+        c = cands(i)
+        If cellsByKey.Exists(CStr(c(8))) Then c(10) = cellsByKey(CStr(c(8)))
+        patched.Add c
+    Next i
+    Do While cands.Count > 0
+        cands.Remove 1
+    Loop
+    For i = 1 To patched.Count
+        cands.Add patched(i)
+    Next i
     SyncPlan = True
     Exit Function
 Fail:
@@ -5639,7 +5963,7 @@ Fail:
     SyncPlan = False
 End Function
 
-' 某基线键是否在候选清单里；返回种类（0 = 不是候选）
+' 某记录键是否在候选清单里；返回种类（0 = 不是候选）
 Private Function SyncCandKind(ByVal cands As Collection, ByVal key As String) As Long
     Dim i As Long, it As Variant
     For i = 1 To cands.Count
@@ -5677,7 +6001,7 @@ Private Function SyncPlanText(ByVal cands As Collection, ByVal staleCnt As Long,
         msg = "无需同步：登记路径上的源文件与附件副本一致。"
     Else
         msg = "登记路径上的文件发生变化 " & cands.Count & " 个（源文件已更新 " & n1 & " 个、副本已同步待登记 " & n2 & " 个）：" & buf & vbCrLf & _
-              "同步将走受控替换流程：链接地址不变、基线版本 +1、记下更替时间，不另存副本。"
+              "同步将走受控替换流程：链接地址不变、归档操作记录里记下新版本与更替时间，不另存副本。"
     End If
     If staleCnt > 0 Then msg = msg & vbCrLf & "登记路径失效 " & staleCnt & " 个（源文件被移动、改名或删除，已跳过）。"
     If unavailCnt > 0 Then msg = msg & vbCrLf & "校验不可用 " & unavailCnt & " 个（文件读不了，已跳过）。"
@@ -5685,9 +6009,11 @@ Private Function SyncPlanText(ByVal cands As Collection, ByVal staleCnt As Long,
     SyncPlanText = msg
 End Function
 
-' 执行一个候选的受控替换：源已更新 → 源文件经同目录临时文件校验后安全替换副本；待登记 → 不动文件。
-' 两种都：基线版本 +1、记下更替时间（登记时间不变）；台账条目原地更新。返回 "ok" 或「失败：…」
-Private Function SyncOne(ByVal fso As Object, ByVal attachDir As String, ByVal base As Object, _
+' 执行一个候选：源已更新 → 源文件经同目录临时文件校验后安全替换副本，再追加「受控替换」（old = 记录里的旧哈希、
+' new = 源文件当前哈希、note 注明来源）；待登记 → 不动文件，追加「只登记更替」（old == new == 副本哈希）。
+' 版本按归档操作记录的哈希接力规则算（AuditFlush），不再无条件 +1。记录写成功后才原地更新台账条目。
+' 返回 "ok" 或「失败：…」
+Private Function SyncOne(ByVal fso As Object, ByVal attachDir As String, ByRef base As Object, _
                          ByVal items As Collection, ByRef it As Variant) As String
     On Error GoTo Fail
     Dim copyPath As String, srcPath As String, kind As Long, key As String, newHash As String, oldHash As String
@@ -5697,13 +6023,13 @@ Private Function SyncOne(ByVal fso As Object, ByVal attachDir As String, ByVal b
     key = CStr(it(8))
     newHash = CStr(it(7))
     oldHash = CStr(it(6))
-    ' 复核：基线仍登记着计划时的旧哈希（计划与执行之间可能被别的操作改过）
+    ' 复核：记录里仍是计划时的旧哈希（计划与执行之间可能被别的操作改过）
     If Not base.Exists(key) Then
-        SyncOne = "失败：基线登记已不存在，请重新体检"
+        SyncOne = "失败：归档操作记录里的登记已不存在，请重新体检"
         Exit Function
     End If
-    If StrComp(Split(base(key), "|")(0), oldHash, vbTextCompare) <> 0 Then
-        SyncOne = "失败：基线已被别的操作改动，请重新体检"
+    If StrComp(SnapHash(base, key), oldHash, vbTextCompare) <> 0 Then
+        SyncOne = "失败：归档操作记录已被别的操作改动，请重新体检"
         Exit Function
     End If
     Dim tmpPath As String, hTmp As String
@@ -5715,7 +6041,7 @@ Private Function SyncOne(ByVal fso As Object, ByVal attachDir As String, ByVal b
         Err.Clear
         fso.CopyFile srcPath, tmpPath, False
         If Err.Number <> 0 Then
-            SyncOne = "失败：源文件复制失败（" & Err.Description & "），原附件与基线未改动"
+            SyncOne = "失败：源文件复制失败（" & Err.Description & "），原附件与归档操作记录未改动"
             Err.Clear
             fso.DeleteFile tmpPath, True
             Err.Clear
@@ -5733,18 +6059,27 @@ Private Function SyncOne(ByVal fso As Object, ByVal attachDir As String, ByVal b
             On Error Resume Next
             fso.DeleteFile tmpPath, True
             Err.Clear
-            SyncOne = "失败：替换副本失败（" & lastBaselineError & "），原附件与基线未改动"
+            SyncOne = "失败：替换副本失败（" & lastBaselineError & "），原附件与归档操作记录未改动"
             Exit Function
         End If
     End If
-    Dim meta() As String, tCreate As String
-    meta = Split(base(key), "|")
-    tCreate = meta(2)
-    If Len(tCreate) = 0 Then tCreate = Format$(Now, "yyyy-mm-dd hh:nn")
-    base(key) = newHash & "|" & (CLng(meta(1)) + 1) & "|" & tCreate & "|" & Format$(Now, "yyyy-mm-dd hh:nn")
-    Dim m As Object
-    Set m = SyncMarksD()
-    m(key) = CStr(it(4))
+    ' 归档操作记录：追加事件（持锁写入、按哈希接力定版本）
+    Dim evOld As String, evAction As String, evNote As String
+    If kind = SYNC_SRC_CHANGED Then
+        evOld = oldHash: evAction = "受控替换": evNote = NOTE_SYNC_REPLACED
+    Else
+        evOld = newHash: evAction = "只登记更替": evNote = NOTE_SYNC_ALREADY
+    End If
+    If Not AuditAppend(base, fso, attachDir, key, CStr(it(3)), evAction, newHash, evOld, evNote, _
+                       CStr(it(10)), CStr(it(11)), CStr(it(12))) Then
+        If kind = SYNC_SRC_CHANGED Then
+            SyncOne = "失败：附件副本已替换，但归档操作记录写入失败（" & lastBaselineError & "）——" & _
+                      "下次体检会提示「待登记更替」，重新同步即可补登记"
+        Else
+            SyncOne = "失败：归档操作记录写入失败（" & lastBaselineError & "），未做任何改动"
+        End If
+        Exit Function
+    End If
     ' 台账条目：原地更新 hash / size / mtime / synced（key、recorded 不变）。条目的哈希可能是旧值（AttachLink 登记）
     ' 也可能是新值（Re-Filing 同步时已更新），两种都认
     Dim j As Long, v As Variant, itm As Object, sizeText As String, mtimeText As String
@@ -5774,7 +6109,7 @@ End Function
 
 ' 源文件更新同步核心（无对话框，供界面包装与自动化直调）。
 ' apply = 0（默认）：只比对，返回候选清单文本，不改动任何文件；
-' apply = 1：对比对出的候选逐个走受控替换（失败隔离，不中断整批），返回执行结果。
+' apply = 1：对比对出的候选逐个执行（失败隔离，不中断整批），返回执行结果。
 ' 「失败：」前缀 = 未执行
 Public Function AttachLink_SyncSourceUpdatesCore(ByVal wb As Object, Optional ByVal apply As Long = 0) As String
     If coreBusy Then
@@ -5812,10 +6147,10 @@ Private Function SyncCoreInner(ByVal wb As Object, ByVal apply As Long) As Strin
     Dim attachDir As String
     attachDir = fso.GetAbsolutePathName(wb.Path & "\" & ATTACH_FOLDER_NAME)
     ResetHashCache
-    Dim baseStatus As Long, baseRO As Boolean, base As Object
-    Set base = LoadBaselineEx(fso, attachDir, baseStatus, baseRO)
+    Dim baseStatus As Long, base As Object
+    Set base = AuditLoadEx(fso, attachDir, baseStatus)
     If baseStatus = 2 Then
-        SyncCoreInner = "失败：基线文件损坏（" & lastBaselineError & "），不执行同步。请先人工核对或重建基线。"
+        SyncCoreInner = "失败：归档操作记录无法读取（" & lastBaselineError & "），不执行同步。请关闭占用 _history\" & AUDITLOG_FILE & " 的程序后重试。"
         Exit Function
     End If
     Dim cands As Collection, staleCnt As Long, unavailCnt As Long, note As String, okPlan As Boolean
@@ -5827,10 +6162,6 @@ Private Function SyncCoreInner(ByVal wb As Object, ByVal apply As Long) As Strin
     End If
     If apply = 0 Or cands.Count = 0 Then
         SyncCoreInner = SyncPlanText(cands, staleCnt, unavailCnt, note)
-        Exit Function
-    End If
-    If baseRO Then
-        SyncCoreInner = "失败：基线含更新版本字段，本版不能登记更替（不会覆盖该基线）。请升级 AttachLink。"
         Exit Function
     End If
     Dim p As String, root As Object
@@ -5852,8 +6183,11 @@ Private Function SyncCoreInner(ByVal wb As Object, ByVal apply As Long) As Strin
             failList = failList & "  " & CStr(it(3)) & "：" & Mid$(res, 4) & vbCrLf
         Else
             doneCnt = doneCnt + 1
-            lines = lines & vbCrLf & "· " & CStr(it(3)) & " v" & CStr(it(9)) & "→v" & (CLng(it(9)) + 1) & _
-                    IIf(CLng(it(2)) = SYNC_ALREADY, "（副本已是源文件当前内容，已登记更替）", "（已用源文件当前内容替换）")
+            If CLng(it(2)) = SYNC_ALREADY Then
+                lines = lines & vbCrLf & "· " & CStr(it(3)) & " v" & SnapVer(base, CStr(it(8))) & "（副本已是源文件当前内容，已登记更替）"
+            Else
+                lines = lines & vbCrLf & "· " & CStr(it(3)) & " v" & CLng(it(9)) & "→v" & SnapVer(base, CStr(it(8))) & "（已用源文件当前内容替换）"
+            End If
         End If
     Next i
     On Error Resume Next
@@ -5861,15 +6195,11 @@ Private Function SyncCoreInner(ByVal wb As Object, ByVal apply As Long) As Strin
     On Error GoTo Fail
     Dim persistNote As String
     If doneCnt > 0 Then
-        If Not SaveBaseline(fso, attachDir, base) Then
-            persistNote = vbCrLf & "■ 基线写入失败（" & lastBaselineError & "）：" & BaselinePersistNote(lastBaselineError) & _
-                          "。体检会把这些附件标为「■ 内容变更」，请重新运行体检。"
-        End If
         If Not LedgerSave(fso, p, root, wb.Path) Then
-            persistNote = persistNote & vbCrLf & "■ 源文件台账写入失败（" & lastLedgerError & "）。"
+            persistNote = vbCrLf & "■ 源文件台账写入失败（" & lastLedgerError & "）。"
         End If
     End If
-    SyncCoreInner = "已同步 " & doneCnt & " 个附件（受控替换：链接地址不变、基线版本 +1、已记更替时间，未另存副本）：" & lines & _
+    SyncCoreInner = "已同步 " & doneCnt & " 个附件（受控替换：链接地址不变、归档操作记录里已记下版本与更替时间，未另存副本）：" & lines & _
                     IIf(failCnt > 0, vbCrLf & "失败 " & failCnt & " 个：" & vbCrLf & failList, "") & _
                     IIf(staleCnt > 0, vbCrLf & "登记路径失效 " & staleCnt & " 个（已跳过）。", "") & persistNote
     Exit Function
@@ -5880,13 +6210,15 @@ Fail:
 End Function
 
 '============================ 内部辅助 ================================
-' 递归体检文件夹内全部文件的基线：缺失键登记 v1（dirty 置位）；哈希不一致计入 badCnt；
-' 哈希失败或目录遍历失败计入 failCnt（调用方显示「校验不可用」，不得显示「一致」）
-Private Sub CheckFolderBaseline(ByVal fso As Object, ByVal base As Object, _
+' 递归校验文件夹内全部文件：缺失键登记「归集」v1（事件进 evs，由调用方结束时一次写入）；哈希不一致与版本冲突
+' 计入 badCnt；哈希失败或目录遍历失败计入 failCnt（调用方显示「校验不可用」，不得显示「一致」）。
+' 键 = 小写相对子路径；事件的 src = 文件夹条目的可移植路径 + 夹内相对路径（folderSrc 为空则写空串）
+Private Sub CheckFolderBaseline(ByVal fso As Object, ByRef base As Object, ByVal evs As Collection, _
                                 ByVal folderPath As String, ByVal attachDir As String, _
                                 ByRef regCnt As Long, ByRef fileCnt As Long, ByRef badCnt As Long, _
-                                ByRef failCnt As Long, ByRef dirty As Boolean)
-    Dim f As Object, sf As Object, key As String, h As String, cur As String
+                                ByRef failCnt As Long, ByVal cellRef As String, ByVal dispText As String, _
+                                ByVal folderSrc As String)
+    Dim f As Object, sf As Object, key As String, h As String, rel As String, inner As String
     On Error Resume Next
     ' O-06 测试钩子（仅测试使用）：第 N 次进入时模拟用户在进度刷新时按 Esc——
     ' 以 On Error GoTo 0 原样抛出，专测「嵌套子文件夹里取消被父级 Resume Next 吞掉」的透传链路
@@ -5901,17 +6233,22 @@ Private Sub CheckFolderBaseline(ByVal fso As Object, ByVal base As Object, _
         fileCnt = fileCnt + 1
         ' T14：文件夹体检进度（每 8 个文件刷新一次状态栏）
         If fileCnt Mod 8 = 0 Then Progress "文件夹 " & fso.GetFileName(folderPath) & "：已校验 " & fileCnt & " 个文件"
-        key = LCase$(Mid$(f.Path, Len(attachDir) + 2))
+        rel = Mid$(f.Path, Len(attachDir) + 2)
+        inner = Mid$(f.Path, Len(folderPath) + 2)
+        key = LCase$(rel)
         h = HashFileCached(f.Path)
         If Len(h) = 0 Then
             failCnt = failCnt + 1
-        ElseIf Not base.Exists(key) Then
-            base.Add key, h & "|1|" & Format$(Now, "yyyy-mm-dd hh:nn") & "|" & Format$(Now, "yyyy-mm-dd hh:nn")
-            regCnt = regCnt + 1
-            dirty = True
+        ElseIf base.Exists(key) Then
+            If SnapConflict(base, key) Then
+                badCnt = badCnt + 1
+            ElseIf StrComp(SnapHash(base, key), h, vbTextCompare) <> 0 Then
+                badCnt = badCnt + 1
+            End If
         Else
-            cur = Split(base(key), "|")(0)
-            If StrComp(cur, h, vbTextCompare) <> 0 Then badCnt = badCnt + 1
+            AuditQueue base, evs, key, rel, "归集", h, "", NOTE_REGISTER_INDEX, cellRef, dispText, _
+                IIf(Len(folderSrc) = 0, "", folderSrc & "\" & inner)
+            regCnt = regCnt + 1
         End If
     Next f
     ' 用户在进度刷新时按 Esc：透传给体检主循环的取消分支，不得吞掉也不得误计为失败
@@ -5922,7 +6259,7 @@ Private Sub CheckFolderBaseline(ByVal fso As Object, ByVal base As Object, _
     End If
     If Err.Number <> 0 Then failCnt = failCnt + 1: Err.Clear
     For Each sf In fso.GetFolder(folderPath).SubFolders
-        CheckFolderBaseline fso, base, sf.Path, attachDir, regCnt, fileCnt, badCnt, failCnt, dirty
+        CheckFolderBaseline fso, base, evs, sf.Path, attachDir, regCnt, fileCnt, badCnt, failCnt, cellRef, dispText, folderSrc
         ' O-06：子目录递归返回后【首先】检查取消——不得落入下面的通用错误分支被吞掉
         If Err.Number = 18 Then
             Err.Clear
@@ -5939,6 +6276,7 @@ Private Sub CheckFolderBaseline(ByVal fso As Object, ByVal base As Object, _
     End If
     If Err.Number <> 0 Then failCnt = failCnt + 1: Err.Clear
 End Sub
+
 
 ' R5：附件夹前置提示的会话级去重记录（不含对话框，供回归直调）。
 ' 语义：NOTICE_ONCE_PER_FOLDER=False → 每次都需要提示（Needed 恒 True）；
@@ -5971,34 +6309,6 @@ Private Sub EnsureNoticeDict()
     If notifiedAttachDirs Is Nothing Then Set notifiedAttachDirs = CreateObject("Scripting.Dictionary")
 End Sub
 
-' 前置检查（三个插入入口共用）：附件文件夹不存在则自动创建；已存在则
-' 提示核对（NOTICE_ONCE_PER_FOLDER 语义，按「入口 × 文件夹」会话级去重）。
-' entryId = 入口标识（insert / folder / crossref）；purposeText 说明本次归档
-' 内容（附件/底稿副本）。返回附件夹路径；用户取消或创建失败返回 ""。
-Private Function EnsureAttachDirPrompted(ByVal fso As Object, ByVal wb As Object, _
-        ByVal entryId As String, ByVal purposeText As String) As String
-    Dim attachDir As String
-    attachDir = wb.Path & "\" & ATTACH_FOLDER_NAME
-    If fso.FolderExists(attachDir) Then
-        If AttachLink_FolderNoticeNeeded(attachDir, entryId) Then
-            If MsgBox("当前底稿同级已存在「" & ATTACH_FOLDER_NAME & "」文件夹：" & vbCrLf & _
-                      attachDir & vbCrLf & vbCrLf & _
-                      purposeText & "，请先核对是否为目标目录。" & vbCrLf & vbCrLf & _
-                      "「确定」继续选择　　「取消」退出本次插入", _
-                      vbOKCancel + vbExclamation, "AttachLink") <> vbOK Then Exit Function
-            AttachLink_FolderNoticeMark attachDir, entryId
-        End If
-    Else
-        If Not EnsureFolder(fso, attachDir) Then
-            MsgBox "无法创建附件文件夹：" & attachDir, vbCritical, "AttachLink"
-            Exit Function
-        End If
-        AttachLink_FolderNoticeMark attachDir, entryId
-        MsgBox "当前底稿同级不存在「" & ATTACH_FOLDER_NAME & "」文件夹，已自动创建：" & vbCrLf & attachDir, _
-               vbInformation, "AttachLink"
-    End If
-    EnsureAttachDirPrompted = attachDir
-End Function
 Private Function EnsureFolder(ByVal fso As Object, ByVal p As String) As Boolean
     On Error Resume Next
     If Not fso.FolderExists(p) Then fso.CreateFolder p
@@ -6210,197 +6520,6 @@ Private Function ExtendCellList(ByVal cellList As Collection) As Boolean
             End If
         End If
     Next r
-End Function
-
-' 归档判定（T2 附件身份核心，插入/底稿引用共用）：返回最终落盘完整路径
-' （"" = 跳过/失败），category 输出 CAT_* 类别，detail 输出另存/复用的文件名。
-' 规则：
-'   - 源即目标（已在附件夹内）：不复制，确保基线已登记；
-'   - 目标不存在：复制并【立即登记基线 v1】；
-'   - 目标已存在：先比文件大小、再比 SHA-256——
-'       内容相同 → 静默复用（不复制不弹窗），确保基线已登记；
-'       内容不同 → 自动另存 主名(n).ext（n 从 2 起找第一个「不存在，或存在但
-'                  内容相同」的名字；内容相同则复用该名字），不覆盖原文件、不弹窗；
-'       哈希取不到 → 退回既有弹窗（覆盖/保留两者/跳过），绝不把「算不出哈希」
-'                    当成「内容相同」。
-' base/baseDirty：基线字典与脏标记（调用方整批一次落盘）；登记仅补缺失键。
-Private Function ArchiveFileEx(ByVal fso As Object, ByVal srcPath As String, ByVal attachDir As String, _
-                               ByVal base As Object, ByRef baseDirty As Boolean, _
-                               ByRef category As Long, ByRef detail As String) As String
-    category = 0
-    detail = ""
-    Dim fName As String, dest As String
-    fName = fso.GetFileName(srcPath)
-    dest = attachDir & "\" & fName
-    ' 源文件本身就在附件文件夹中：不重复复制，确保登记
-    If StrComp(srcPath, dest, vbTextCompare) = 0 Then
-        Dim hIn As String
-        hIn = HashFileCached(dest)
-        ' O-05：夹内副本与既有基线不符（疑似被篡改）→ 不得复用扩散，另存新名
-        If BaselineMismatch(base, LCase$(fName), hIn) Then
-            ArchiveFileEx = SaveAsAnomalyCopy(fso, srcPath, attachDir, fName, category, detail, hIn)
-            If Len(ArchiveFileEx) > 0 Then
-                CacheHash ArchiveFileEx, hIn
-                EnsureBaselineKey base, LCase$(fso.GetFileName(ArchiveFileEx)), hIn, baseDirty
-            End If
-            Exit Function
-        End If
-        category = CAT_INSITU
-        EnsureBaselineKey base, LCase$(fName), hIn, baseDirty
-        ArchiveFileEx = dest
-        Exit Function
-    End If
-    If Not fso.FileExists(dest) Then
-        Dim szN As Variant, mtN As Variant
-        SnapshotSrcFile fso, srcPath, szN, mtN
-        fso.CopyFile srcPath, dest, False
-        ' 测试钩子（生产恒 0）：首次复制完成后向源追加字节（源大小变化），
-        ' 验证登记以目标实际哈希为准（V11b）
-        If testGrowAfterCopy > 0 Then
-            testGrowAfterCopy = testGrowAfterCopy - 1
-            On Error Resume Next
-            Dim gFn As Integer
-            gFn = FreeFile
-            Open srcPath For Append As #gFn
-            Print #gFn, "grow"
-            Close #gFn
-            Err.Clear
-        End If
-        category = CAT_NEW
-        Dim hNew As String
-        hNew = HashFileCached(srcPath)
-        ' V11b：复制后校验——源被改动/被截获或目标大小不符时，源哈希已不代表
-        ' 目标内容，以目标实际哈希登记
-        hNew = VerifyCopiedHash(fso, srcPath, dest, szN, mtN, hNew)
-        If Len(hNew) = 0 Then hNew = Sha256File(dest)
-        CacheHash dest, hNew
-        EnsureBaselineKey base, LCase$(fName), hNew, baseDirty
-        ArchiveFileEx = dest
-        Exit Function
-    End If
-    ' 目标已存在：先比大小，再比哈希
-    Dim sameContent As Long    ' 1=相同 / 0=不同 / -1=无法判定（哈希不可用）
-    sameContent = -1
-    Dim hSrc As String, hDst As String
-    If fso.GetFile(srcPath).Size <> fso.GetFile(dest).Size Then
-        sameContent = 0                                  ' 大小不同必为异内容，无需哈希
-    Else
-        hSrc = HashFileCached(srcPath)
-        hDst = HashFileCached(dest)
-        If Len(hSrc) > 0 And Len(hDst) > 0 Then
-            If StrComp(hSrc, hDst, vbTextCompare) = 0 Then sameContent = 1 Else sameContent = 0
-        End If
-    End If
-    If sameContent = 1 Then
-        ' O-05：复用前做三方哈希校验——copy==baseline==source 才允许复用；
-        ' 副本与既有基线不符（疑似被篡改，体检会标红）时不得复用扩散，另存新名
-        If BaselineMismatch(base, LCase$(fName), hDst) Then
-            ArchiveFileEx = SaveAsAnomalyCopy(fso, srcPath, attachDir, fName, category, detail, hSrc)
-            If Len(ArchiveFileEx) > 0 Then
-                CacheHash ArchiveFileEx, hSrc
-                EnsureBaselineKey base, LCase$(fso.GetFileName(ArchiveFileEx)), hSrc, baseDirty
-            End If
-            Exit Function
-        End If
-        category = CAT_REUSED
-        EnsureBaselineKey base, LCase$(fName), hDst, baseDirty
-        ArchiveFileEx = dest
-        Exit Function
-    End If
-    If sameContent = 0 Then
-        ' 同名异内容：自动另存 主名(n).ext（不覆盖原文件、不弹窗）
-        Dim baseName As String, extName As String, n As Long, cand As String, hCand As String
-        baseName = fso.GetBaseName(fName)
-        extName = fso.GetExtensionName(fName)
-        n = 2
-        Do
-            cand = attachDir & "\" & baseName & "(" & n & ")" & IIf(Len(extName) > 0, "." & extName, "")
-            If Not fso.FileExists(cand) Then
-                Dim szR As Variant, mtR As Variant
-                SnapshotSrcFile fso, srcPath, szR, mtR
-                fso.CopyFile srcPath, cand, False
-                If Len(hSrc) = 0 Then hSrc = HashFileCached(srcPath)
-                ' V11b：(n) 另存接复制后校验——异常时以目标实际哈希登记
-                hSrc = VerifyCopiedHash(fso, srcPath, cand, szR, mtR, hSrc)
-                If Len(hSrc) = 0 Then hSrc = Sha256File(cand)
-                CacheHash cand, hSrc
-                EnsureBaselineKey base, LCase$(fso.GetFileName(cand)), hSrc, baseDirty
-                category = CAT_RENAMED
-                detail = fso.GetFileName(cand)
-                ArchiveFileEx = cand
-                Exit Function
-            End If
-            ' 候选已存在：内容相同且与基线三方一致则复用该名字（O-05：基线不符不扩散）；
-            ' 大小不同直接判异，免哈希
-            If fso.GetFile(cand).Size = fso.GetFile(srcPath).Size Then
-                If Len(hSrc) = 0 Then hSrc = HashFileCached(srcPath)
-                hCand = HashFileCached(cand)
-                If Len(hSrc) > 0 And Len(hCand) > 0 Then
-                    If StrComp(hCand, hSrc, vbTextCompare) = 0 Then
-                        If BaselineMismatch(base, LCase$(fso.GetFileName(cand)), hCand) Then GoTo NextCand
-                        EnsureBaselineKey base, LCase$(fso.GetFileName(cand)), hCand, baseDirty
-                        category = CAT_REUSED
-                        detail = fso.GetFileName(cand)
-                        ArchiveFileEx = cand
-                        Exit Function
-                    End If
-                End If
-            End If
-NextCand:
-            n = n + 1
-        Loop While n < 1000
-        ' 极端：1000 个候选全为异内容——拒绝继续，绝不覆盖
-        category = 0
-        ArchiveFileEx = ""
-        Exit Function
-    End If
-    ' 哈希取不到：退回既有弹窗（覆盖/保留两者/跳过），绝不把「算不出哈希」当成「内容相同」
-    Dim popResult As String
-    popResult = ArchiveFile(fso, srcPath, attachDir)
-    category = CAT_POPUP
-    If Len(popResult) > 0 Then
-        If StrComp(popResult, dest, vbTextCompare) <> 0 Then detail = fso.GetFileName(popResult)
-    End If
-    ArchiveFileEx = popResult
-End Function
-
-' 归档复制（哈希不可用时的弹窗回退路径）：返回最终落盘路径；重名时弹窗确认
-' （覆盖 / 自动重命名 / 跳过）。返回 "" 表示用户选择跳过
-Private Function ArchiveFile(ByVal fso As Object, ByVal srcPath As String, ByVal attachDir As String) As String
-    Dim fName As String, dest As String
-    fName = fso.GetFileName(srcPath)
-    dest = attachDir & "\" & fName
-    ' 源文件本身就在附件文件夹中：不重复复制
-    If StrComp(srcPath, dest, vbTextCompare) = 0 Then
-        ArchiveFile = dest
-        Exit Function
-    End If
-    If Not fso.FileExists(dest) Then
-        fso.CopyFile srcPath, dest, False
-        ArchiveFile = dest
-        Exit Function
-    End If
-    Dim ans As VbMsgBoxResult
-    ans = MsgBox("附件已存在同名文件：" & vbCrLf & fName & vbCrLf & vbCrLf & _
-                 "「是」覆盖旧文件　　「否」保留两者（自动重命名）　　「取消」跳过此文件", _
-                 vbYesNoCancel + vbQuestion, "AttachLink")
-    If ans = vbYes Then
-        fso.CopyFile srcPath, dest, True
-        ArchiveFile = dest
-    ElseIf ans = vbNo Then
-        Dim baseName As String, extName As String, n As Long
-        baseName = fso.GetBaseName(fName)
-        extName = fso.GetExtensionName(fName)
-        n = 2
-        Do
-            dest = attachDir & "\" & baseName & "(" & n & ")" & IIf(Len(extName) > 0, "." & extName, "")
-            n = n + 1
-        Loop While fso.FileExists(dest)
-        fso.CopyFile srcPath, dest, False
-        ArchiveFile = dest
-    Else
-        ArchiveFile = ""
-    End If
 End Function
 
 Private Sub InsertLink(ByVal targetCell As Object, ByVal relAddr As String, ByVal disp As String)
