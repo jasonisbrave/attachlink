@@ -61,6 +61,17 @@ Public Const HOTKEY_INDEX As String = "^+k"     ' Ctrl+Shift+K
 Public Const INDEX_SHEET_NAME As String = "附件清单"
 
 ' 版本号（单一事实源：安装器/看门狗日志/支持排障都以此为准；语义化递增）
+' 1.9.2：预研·归档中介契约 v1（不发版；shake-hand\v3\归档中介契约_v1.md，对接 Re-Filing v0.4.1）——
+'       ① auditlog 升级为 17 字段（旧 15 字段 + attachment_id + job_id）：新记录按 attachment_id 分组，
+'         旧 15 字段行按 legacy:<规范化arch> 兼容读取（不改写、不批量补 ID）；同 ID 同 ver 异 new 整组冲突、
+'         禁止自动写；新写路径必须带 ID 且经共同锁，legacy 组在首次新写时以新 UUID 接续；
+'       ② 新附件身份用 Windows CoCreateGuid 生成随机 UUID（不用 Scriptlet.TypeLib）；台账 item/cell 保存
+'         attachment_id 投影；
+'       ③ 文件插入成功即写「登记引用」（初始源哈希 + 预期 arch + 空 job_id），只有持久化成功才报告已登记，
+'         锁失败/不可读时清单与汇总不得显示已登记；目录引用本版不写空哈希合同事件；
+'       ④ 归档（Re-Filing）：先调 --version 校验 0.4.1/schema 1，只为当前真实目录生成不可变
+'         RFjob_<uuid>.json（schema 1）并以 --job 传入；导出目录无历史但台账已有登记引用时报
+'         HISTORY_HANDOFF_REQUIRED；目录参数人工模式保留（不视为对接成功）
 ' 1.9.1：预研·归档操作记录 auditlog.jsonl（不发版；按联合作者 2026-12-02 定稿的共通字段规格
 '       shake-hand\v2\归档操作记录_共通字段规格.md，与 Re-Filing v0.3.0 共写一份留痕）——
 '       ① 旧版的内容基线 csv 文件废弃，不再读写；内容校验的依据改为 <附件夹>\_history\auditlog.jsonl
@@ -139,7 +150,7 @@ Public Const INDEX_SHEET_NAME As String = "附件清单"
 ' 1.2.1：风险处置（Issue #1）——看门狗父进程白名单（配置化默认开放）+ 装载版本日志
 ' 1.2.0：文件夹引用（复制入附件夹+夹内基线）/ 重命名链接显示名 / 插入对话框记忆上次源目录 / 右键菜单二级化
 ' ■ 发布流程约定：版本发布（GitHub Release + git push）必须先经用户确认
-Public Const ATTACHLINK_VERSION As String = "1.9.1"
+Public Const ATTACHLINK_VERSION As String = "1.9.2"
 '=====================================================================
 
 Private Const MENU_TAG As String = "AttachLinkCtx"
@@ -147,14 +158,18 @@ Private Const MENU_TAG As String = "AttachLinkCtx"
 ' 位置 <附件夹>\_history\auditlog.jsonl，UTF-8 无 BOM，一行一条 JSON（15 字段），只追加、永不覆盖。
 ' 旧版的内容基线 csv 文件自本版起废弃，不再读写。
 Private Const AUDITLOG_FILE As String = "auditlog.jsonl"
-' 写入互斥锁（规格第八节第 4 条）：独占创建；存在且超过 AUDITLOCK_STALE_SEC 秒未更新视为陈旧锁、可打破
+' 写入互斥锁（v1.9.4）：Win32 持句柄互斥（CreateFileW share=0 独占 RFsync.lock，句柄持有期间他人
+' 打不开；无活句柄的陈旧文件直接打开复用，不按时间强抢；进程崩溃由 OS 释放句柄）
 Private Const AUDITLOCK_FILE As String = "RFsync.lock"
-Private Const AUDITLOCK_STALE_SEC As Long = 60
+Private Const AUDITLOCK_STALE_SEC As Long = 60          ' 仅诊断提示用，不再作为打破依据
 ' AttachLink 写入 note 字段的固定来源说明（规格：受控替换写「（源文件更新，经同步）」含括号）
 Private Const NOTE_REGISTER_INDEX As String = "（AttachLink 体检新登记）"
 Private Const NOTE_REGISTER_REPAIR As String = "（AttachLink 断链修复登记）"
+Private Const NOTE_REGISTER_INSERT As String = "（AttachLink 插入登记）"
 Private Const NOTE_SYNC_REPLACED As String = "（源文件更新，经同步）"
 Private Const NOTE_SYNC_ALREADY As String = "（副本已是源文件当前内容，已登记更替）"
+' 收养桥事件 note（v1.9.4）：legacy 组被新 attachment_id 收养且哈希有变化时，先补的同 hash 归集行
+Private Const NOTE_ADOPT_BRIDGE As String = "（旧记录接续收养：legacy 组以新 attachment_id 继承）"
 Private Const NOTE_VERSION_UPDATE As String = "（附件版本更新）"
 ' Re-Filing 对接：源文件台账——位置、结构、合并规则以 shake-hand\v1\Re-Filing_源文件记录日志_对接规格(1).md 为准
 Private Const LEDGER_DIR As String = "_history"
@@ -195,6 +210,50 @@ Private Declare Function GetFileAttributesExW Lib "kernel32.dll" (ByVal lpFileNa
 Private Declare PtrSafe Sub Sleep Lib "kernel32.dll" (ByVal dwMilliseconds As Long)
 #Else
 Private Declare Sub Sleep Lib "kernel32.dll" (ByVal dwMilliseconds As Long)
+#End If
+' 共同锁 owner token 里的进程号（v1.9.3，与 Re-Filing rf_sync_lock_acquire 的 token 同格式）
+#If Win64 Then
+Private Declare PtrSafe Function GetCurrentProcessId Lib "kernel32.dll" () As Long
+#Else
+Private Declare Function GetCurrentProcessId Lib "kernel32.dll" () As Long
+#End If
+' 共同锁（v1.9.4，M5 oracle 定稿）：Win32 持句柄互斥——CreateFileW(share=0) 独占打开
+' _history\RFsync.lock，句柄持有到提交结束，OS 保证互斥（进程崩溃/强杀由 OS 回收句柄，他人即可接任）；
+' 释放时在句柄仍独占的情况下 SetFileInformationByHandle(FileDispositionInfo) 标记删除、再 CloseHandle，
+' 绝不 CloseHandle 后再 DeleteFile（那可能删到他人新建的锁）。句柄/指针参数按 #If Win64 双分支
+#If Win64 Then
+Private Declare PtrSafe Function CreateFileW Lib "kernel32.dll" (ByVal lpFileName As LongPtr, ByVal dwDesiredAccess As Long, ByVal dwShareMode As Long, ByVal lpSecurityAttributes As LongPtr, ByVal dwCreationDisposition As Long, ByVal dwFlagsAndAttributes As Long, ByVal hTemplateFile As LongPtr) As LongPtr
+Private Declare PtrSafe Function CloseHandle Lib "kernel32.dll" (ByVal hObject As LongPtr) As Long
+Private Declare PtrSafe Function WriteFile Lib "kernel32.dll" (ByVal hFile As LongPtr, ByVal lpBuffer As LongPtr, ByVal nNumberOfBytesToWrite As Long, ByRef lpNumberOfBytesWritten As Long, ByVal lpOverlapped As LongPtr) As Long
+Private Declare PtrSafe Function ReadFile Lib "kernel32.dll" (ByVal hFile As LongPtr, ByVal lpBuffer As LongPtr, ByVal nNumberOfBytesToRead As Long, ByRef lpNumberOfBytesRead As Long, ByVal lpOverlapped As LongPtr) As Long
+Private Declare PtrSafe Function SetFilePointer Lib "kernel32.dll" (ByVal hFile As LongPtr, ByVal lDistanceToMove As Long, ByVal lpDistanceToMoveHigh As LongPtr, ByVal dwMoveMethod As Long) As Long
+Private Declare PtrSafe Function SetEndOfFile Lib "kernel32.dll" (ByVal hFile As LongPtr) As Long
+Private Declare PtrSafe Function FlushFileBuffers Lib "kernel32.dll" (ByVal hFile As LongPtr) As Long
+Private Declare PtrSafe Function GetLastError Lib "kernel32.dll" () As Long
+Private Declare PtrSafe Function SetFileInformationByHandle Lib "kernel32.dll" (ByVal hFile As LongPtr, ByVal FileInformationClass As Long, ByRef lpFileInformation As Byte, ByVal dwBufferSize As Long) As Long
+#Else
+Private Declare Function CreateFileW Lib "kernel32.dll" (ByVal lpFileName As Long, ByVal dwDesiredAccess As Long, ByVal dwShareMode As Long, ByVal lpSecurityAttributes As Long, ByVal dwCreationDisposition As Long, ByVal dwFlagsAndAttributes As Long, ByVal hTemplateFile As Long) As Long
+Private Declare Function CloseHandle Lib "kernel32.dll" (ByVal hObject As Long) As Long
+Private Declare Function WriteFile Lib "kernel32.dll" (ByVal hFile As Long, ByVal lpBuffer As Long, ByVal nNumberOfBytesToWrite As Long, ByRef lpNumberOfBytesWritten As Long, ByVal lpOverlapped As Long) As Long
+Private Declare Function ReadFile Lib "kernel32.dll" (ByVal hFile As Long, ByVal lpBuffer As Long, ByVal nNumberOfBytesToRead As Long, ByRef lpNumberOfBytesRead As Long, ByVal lpOverlapped As Long) As Long
+Private Declare Function SetFilePointer Lib "kernel32.dll" (ByVal hFile As Long, ByVal lDistanceToMove As Long, ByVal lpDistanceToMoveHigh As Long, ByVal dwMoveMethod As Long) As Long
+Private Declare Function SetEndOfFile Lib "kernel32.dll" (ByVal hFile As Long) As Long
+Private Declare Function FlushFileBuffers Lib "kernel32.dll" (ByVal hFile As Long) As Long
+Private Declare Function GetLastError Lib "kernel32.dll" () As Long
+Private Declare Function SetFileInformationByHandle Lib "kernel32.dll" (ByVal hFile As Long, ByVal FileInformationClass As Long, ByRef lpFileInformation As Byte, ByVal dwBufferSize As Long) As Long
+#End If
+' 新附件身份（v1.9.2，契约 v1 §2）：随机 UUID 一律用 Windows CoCreateGuid（ole32，系统原生），
+' 不用 Scriptlet.TypeLib。结构与声明按 #If Win64 双分支（同上面 FILE_ATTRIBUTE_DATA 的写法）
+Private Type AL_GUID
+    Data1 As Long
+    Data2 As Integer
+    Data3 As Integer
+    Data4(0 To 7) As Byte
+End Type
+#If Win64 Then
+Private Declare PtrSafe Function CoCreateGuid Lib "ole32.dll" (ByRef pguid As AL_GUID) As Long
+#Else
+Private Declare Function CoCreateGuid Lib "ole32.dll" (ByRef pguid As AL_GUID) As Long
 #End If
 
 ' ■ VBA 位置规则：模块级 Declare 必须放在【第一条过程之前】（本声明区）。
@@ -241,6 +300,11 @@ Private notifiedAttachDirs As Object
 Private lastSourceDir As String
 ' 归档操作记录 / 文件替换最近一次读写失败的原因（AuditLoadEx / AuditFlush / ReplaceFileSafely 写入，调用方带进提示）
 Private lastBaselineError As String
+' 共同锁持有状态（v1.9.3，owner token + 可重入）：Dictionary，键 = 小写锁文件全路径，
+' 值 = Array(owner token, 重入深度)。本进程（Excel 宏宿主单线程）持锁期间再次 Acquire 同一把锁
+' 只加深度、不等待不重建；Release 减深度，归零且锁文件内容仍等于本 token 时才删除——
+' 非 owner（内容不符）绝不删除他人锁文件
+Private lockHeld As Object
 ' 归档操作记录的操作者（by 字段）会话缓存：首次写入时读一次 Re-Filing 的归档人姓名
 Private auditOpCache As String
 Private auditOpLoaded As Boolean
@@ -592,9 +656,10 @@ Private Function InsertCoreInner(ByVal srcPaths As String, ByVal targetRange As 
                         inserted = inserted + 1
                         ' Re-Filing 对接：记下「单元格 → 原始源文件 / 预期副本名 / 显示文字」，
                         ' 循环后整批登记台账。引用模型（2.0）：arch 预填源文件名（预期副本名），
-                        ' 归档时 Re-Filing 按去重结果校正
+                        ' 归档时 Re-Filing 按去重结果校正。第 5 元素 = attachment_id（登记引用
+                        ' 持久化成功后由 AuditRegisterInserts 回写，供台账投影）
                         pendingSrc.Add Array(targetCell, items(i), fso.GetFileName(items(i)), _
-                                                 DisplayName(fso.GetFileName(items(i)), fso))
+                                                 DisplayName(fso.GetFileName(items(i)), fso), "")
                     End If
                 End If
             End If
@@ -604,20 +669,52 @@ Private Function InsertCoreInner(ByVal srcPaths As String, ByVal targetRange As 
     Application.StatusBar = False
     On Error GoTo Fail
 
-    ' Re-Filing 对接（v1.8.0）：源文件台账——每建立一个链接登记一条，整批只读 → 合并 → 写一次；
-    ' 写不进去只提示，不影响已插入的链接（归档程序核对源文件时会缺这部分记录）
-    Dim srcNote As String, srcFail As String, srcOk As Boolean
+    ' 归档中介契约 v1（v1.9.2）+ 共同锁短事务（v1.9.3，M6）：文件插入成功即写「登记引用」并登记台账——
+    ' 两段写共用同一次外层持锁（内部 AuditFlush / LedgerWriteBatch 经可重入只加深度），锁内严格重读→
+    ' 合并→原子替换；源文件哈希在锁外预热（大文件计算不占锁）。持久化失败如实提示、链接不受影响。
+    ' 目录引用本版不写合同事件（契约 §3/§9）
+    Dim regNote As String, srcNote As String
+    regNote = ""
     srcNote = ""
     If pendingSrc.Count > 0 Then
-        srcOk = False
-        On Error Resume Next
-        srcFail = ""
-        srcOk = LedgerWriteBatch(wb, fso, attachDir, pendingSrc, srcFail)
-        If Err.Number <> 0 Then
-            srcFail = Err.Description
-            Err.Clear
+        ' 锁外预热哈希缓存（AuditRegisterInserts / LedgerWriteBatch 内部经 HashFileCached 命中）
+        Dim itWarm As Variant
+        For Each itWarm In pendingSrc
+            If fso.FileExists(CStr(itWarm(1))) Then HashFileCached CStr(itWarm(1))
+        Next itWarm
+        Dim outerLocked As Boolean
+        If Not EnsureFolderDeep(fso, attachDir & "\" & LEDGER_DIR) Then
+            outerLocked = False
+            lastBaselineError = "无法创建目录 " & attachDir & "\" & LEDGER_DIR
+            Err.Clear                                     ' EnsureFolderDeep 的 Resume Next 会留下 Err，须清掉防外层误判
+        Else
+            outerLocked = AuditLockAcquire(fso, attachDir)
         End If
-        On Error GoTo Fail
+        Dim regFail As String, srcFail As String, srcOk As Boolean
+        If Not outerLocked Then
+            regFail = "登记引用未持久化（" & lastBaselineError & "）"
+            srcFail = lastBaselineError
+            srcOk = False
+        Else
+            On Error Resume Next
+            regFail = AuditRegisterInserts(wb, fso, attachDir, pendingSrc)
+            If Err.Number <> 0 Then
+                regFail = "登记引用未持久化（" & Err.Description & "）"
+                Err.Clear
+            End If
+            srcFail = ""
+            srcOk = LedgerWriteBatch(wb, fso, attachDir, pendingSrc, srcFail)
+            If Err.Number <> 0 Then
+                srcFail = Err.Description
+                Err.Clear
+            End If
+            On Error GoTo Fail
+            AuditLockRelease fso, attachDir
+        End If
+        If Len(regFail) > 0 Then
+            regNote = vbCrLf & "■ " & regFail & "。归档操作记录（_history\" & AUDITLOG_FILE & _
+                "）里没有本次登记；可重新插入或在体检时补登记，锁/占用解除前不会显示为已登记。"
+        End If
         If Not srcOk Then
             srcNote = vbCrLf & "■ 源文件台账未完整写入（" & srcFail & "）。归档程序 Re-Filing 核对源文件时会缺这部分记录。"
         End If
@@ -627,9 +724,12 @@ Private Function InsertCoreInner(ByVal srcPaths As String, ByVal targetRange As 
     msg = "已插入 " & inserted & " 个附件链接（直指原文件，未复制任何文件）。" & vbCrLf & _
           "源文件已登记进源文件台账；归档时 Re-Filing 将按台账统一复制入同级「" & ATTACH_FOLDER_NAME & _
           "」文件夹，并把链接改写为相对地址。"
+    If inserted > 0 And Len(regNote) = 0 Then
+        msg = msg & vbCrLf & "登记引用已写入归档操作记录（attachment_id 已生成，供 Re-Filing 归档时接续）。"
+    End If
     If skipped > 0 Then msg = msg & vbCrLf & "跳过 " & skipped & " 个文件（已取消或可用单元格不足）。"
     If failed > 0 Then msg = msg & vbCrLf & "失败 " & failed & " 个文件：" & vbCrLf & failList
-    msg = msg & srcNote & reentryNote
+    msg = msg & srcNote & regNote & reentryNote
     InsertCoreInner = msg
     Exit Function
 Fail:
@@ -735,6 +835,8 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
     Set base = AuditLoadEx(fso, attachDir, baseStatus)
     Dim evs As Collection
     Set evs = New Collection                       ' 本次体检的新登记（先缓冲：取消即丢弃，结束时一次写入）
+    Dim regRows As Collection
+    Set regRows = New Collection                   ' 本次显示「已登记」的清单行号——落盘失败时改标「■ 登记未持久化」（契约 §3：持久化失败不得显示已登记）
     Dim regRun As Object
     Set regRun = CreateObject("Scripting.Dictionary")   ' 本次体检登记过的键（同一附件的其余单元格行同样显示「已登记」）
     Dim baseBroken As Boolean, baseErrText As String
@@ -901,6 +1003,7 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
                                     cellF = "空文件夹"
                                 ElseIf fReg > 0 Then
                                     cellF = "已登记 " & fCnt & " 文件"
+                                    regRows.Add r
                                 Else
                                     cellF = fCnt & " 文件一致"
                                 End If
@@ -941,6 +1044,7 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
                                     cellRef, dispText, AuditSrcOf(ledgerItems, archText)
                                 regRun(key) = True
                                 cellF = "已登记 v" & SnapVer(base, key)
+                                regRows.Add r
                             ElseIf SnapConflict(base, key) Then
                                 ' 规格第六节：同一版本出现两个哈希 → 标红人工处理，不自动选、不自动覆盖
                                 cellF = "■ 版本冲突"
@@ -949,6 +1053,7 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
                                 If regRun.Exists(key) Then
                                     ' 同一附件的其余单元格：本次体检刚登记过，同样显示「已登记」（不写第二条）
                                     cellF = "已登记 v" & SnapVer(base, key)
+                                    regRows.Add r
                                 ElseIf StrComp(SnapHash(base, key), h, vbTextCompare) = 0 Then
                                     cellF = "一致" & SnapVerText(base, key)
                                 Else
@@ -1004,12 +1109,21 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
         End If
     Next ws
 
-    ' 新登记一次写入归档操作记录（只追加；取消路径不到这里；不可读时不写）。失败时汇总警告（登记未持久化，下次体检将重新登记）
+    ' 新登记一次写入归档操作记录（只追加；取消路径不到这里；不可读时不写）。失败时汇总警告，
+    ' 且本次显示「已登记」的行全部改标「■ 登记未持久化」（契约 §3：持久化失败不得显示已登记）
     Dim persistFail As Boolean, persistErr As String
     If evs.Count > 0 And Not baseBroken Then
         If Not AuditFlush(fso, attachDir, evs, base) Then
             persistFail = True
             persistErr = lastBaselineError
+            Dim rr As Variant
+            For Each rr In regRows
+                On Error Resume Next
+                wsIdx.Cells(CLng(rr), 6).Value = "■ 登记未持久化"
+                wsIdx.Cells(CLng(rr), 6).Font.Color = RGB(192, 0, 0)
+                wsIdx.Cells(CLng(rr), 6).Font.Bold = True
+                On Error GoTo Fail
+            Next rr
         End If
     End If
 
@@ -2668,20 +2782,46 @@ Private Function InsertCrossRefCoreInner(ByVal targetPath As String, ByVal targe
     subAddr = "'" & Replace(targetSheet, "'", "''") & "'!A1"
     targetCell.Hyperlinks.Add Anchor:=targetCell, Address:=relAddr, SubAddress:=subAddr, TextToDisplay:=dispName
 
-    ' Re-Filing 对接（v1.8.0）：源文件台账登记一条（记原始目标底稿）；写不进去只提示，链接不受影响
-    Dim srcNote As String, srcFail As String, srcOk As Boolean, oneRec As Collection
+    ' 归档中介契约 v1（v1.9.2）+ 共同锁短事务（v1.9.3，M6）：登记引用与台账共用同一次外层持锁
+    ' （内部经可重入只加深度）；目标底稿哈希在锁外预热
+    Dim regNote As String, regFail As String, oneRec As Collection
+    Dim srcNote As String, srcFail As String, srcOk As Boolean
+    regNote = ""
     srcNote = ""
-    Set oneRec = New Collection
-    oneRec.Add Array(targetCell, targetPath, fso.GetFileName(targetPath), dispName)   ' arch 预填预期副本名，归档时校正
     srcOk = False
-    On Error Resume Next
-    srcFail = ""
-    srcOk = LedgerWriteBatch(wb, fso, attachDir, oneRec, srcFail)
-    If Err.Number <> 0 Then
-        srcFail = Err.Description
-        Err.Clear
+    Set oneRec = New Collection
+    oneRec.Add Array(targetCell, targetPath, fso.GetFileName(targetPath), dispName, "")   ' arch 预填预期副本名，归档时校正
+    If fso.FileExists(targetPath) Then HashFileCached targetPath                          ' 锁外预热
+    Dim outerLocked As Boolean
+    If Not EnsureFolderDeep(fso, attachDir & "\" & LEDGER_DIR) Then
+        outerLocked = False
+        lastBaselineError = "无法创建目录 " & attachDir & "\" & LEDGER_DIR
+        Err.Clear                                         ' EnsureFolderDeep 的 Resume Next 会留下 Err，须清掉防外层误判
+    Else
+        outerLocked = AuditLockAcquire(fso, attachDir)
     End If
-    On Error GoTo Fail
+    If Not outerLocked Then
+        regFail = "登记引用未持久化（" & lastBaselineError & "）"
+        srcFail = lastBaselineError
+    Else
+        On Error Resume Next
+        regFail = AuditRegisterInserts(wb, fso, attachDir, oneRec)
+        If Err.Number <> 0 Then
+            regFail = "登记引用未持久化（" & Err.Description & "）"
+            Err.Clear
+        End If
+        srcFail = ""
+        srcOk = LedgerWriteBatch(wb, fso, attachDir, oneRec, srcFail)
+        If Err.Number <> 0 Then
+            srcFail = Err.Description
+            Err.Clear
+        End If
+        On Error GoTo Fail
+        AuditLockRelease fso, attachDir
+    End If
+    If Len(regFail) > 0 Then
+        regNote = vbCrLf & "■ " & regFail & "。归档操作记录里没有本次登记；锁/占用解除后可重新插入补登记。"
+    End If
     If Not srcOk Then
         srcNote = vbCrLf & "■ 源文件台账未写入（" & srcFail & "）。归档程序 Re-Filing 核对源文件时会缺这条记录。"
     End If
@@ -2692,7 +2832,7 @@ Private Function InsertCrossRefCoreInner(ByVal targetPath As String, ByVal targe
           "  指向：" & relAddr & vbCrLf & _
           "  工作表：" & targetSheet & vbCrLf & _
           "点击链接即打开原目标底稿并跳转到该工作表（未复制任何文件；源已登记进源文件台账，" & _
-          "归档时 Re-Filing 统一复制并改写为相对地址）。" & srcNote
+          "归档时 Re-Filing 统一复制并改写为相对地址）。" & regNote & srcNote
     InsertCrossRefCoreInner = msg
     Exit Function
 Fail:
@@ -2771,10 +2911,235 @@ Public Function AttachLink_ReFilingLaunchCmd(ByVal folder As String, Optional By
     End If
 End Function
 
-' 右键「归档（Re-Filing）」：把 Re-Filing 拉起来、指向当前底稿所在目录
+' ---- 契约 v1 §4：启动前 --version 校验（要求 0.4.1 / schema 1）----
+' 宽松解析输出：首个 x.y.z 版本号 >= 要求版本，且 "schema" 后 20 字符内出现 >= 要求值的整数。
+' 10 秒跑不完 / 跑不起来 / 输出不符都视为不通过（info 带原因）
+Private Function ReFilingVersionOk(ByVal exe As String, ByRef info As String) As Boolean
+    On Error GoTo Fail
+    Dim sh As Object, ex As Object
+    Set sh = CreateObject("WScript.Shell")
+    Set ex = sh.Exec("""" & exe & """ --version")
+    Dim t As Single
+    t = Timer
+    Do While ex.Status = 0
+        If Timer - t > 10 Then
+            On Error Resume Next
+            ex.Terminate
+            On Error GoTo Fail
+            info = "--version 10 秒无响应"
+            Exit Function
+        End If
+        DoEvents
+    Loop
+    If ex.ExitCode <> 0 Then
+        info = "--version 退出码 " & ex.ExitCode
+        Exit Function
+    End If
+    Dim out As String
+    out = ex.StdOut.ReadAll
+    If Not TextHasVersionAtLeast(out, 0, 4, 1) Then
+        info = "版本号低于 0.4.1 或未报告版本（输出：" & Left$(Replace(out, vbCrLf, " "), 160) & "）"
+        Exit Function
+    End If
+    If Not TextHasSchemaAtLeast(out, 1) Then
+        info = "未报告 schema 1（输出：" & Left$(Replace(out, vbCrLf, " "), 160) & "）"
+        Exit Function
+    End If
+    ReFilingVersionOk = True
+    Exit Function
+Fail:
+    info = "无法运行 --version（" & Err.Description & "）"
+End Function
+
+' 文本里存在 >= 指定值的 x.y.z 版本号（首个命中即判）
+Private Function TextHasVersionAtLeast(ByVal text As String, ByVal maj As Long, ByVal min As Long, ByVal rev As Long) As Boolean
+    Dim i As Long, j As Long, tok As String, p() As String
+    i = 1
+    Do While i <= Len(text)
+        If Mid$(text, i, 1) Like "[0-9]" Then
+            tok = ""
+            j = i
+            Do While j <= Len(text)
+                If Mid$(text, j, 1) Like "[0-9.]" Then
+                    tok = tok & Mid$(text, j, 1)
+                    j = j + 1
+                Else
+                    Exit Do
+                End If
+            Loop
+            p = Split(tok, ".")
+            If UBound(p) >= 2 Then
+                If IsNumeric(p(0)) And IsNumeric(p(1)) And IsNumeric(p(2)) Then
+                    If CLng(p(0)) > maj Then TextHasVersionAtLeast = True: Exit Function
+                    If CLng(p(0)) = maj Then
+                        If CLng(p(1)) > min Then TextHasVersionAtLeast = True: Exit Function
+                        If CLng(p(1)) = min Then
+                            If CLng(p(2)) >= rev Then TextHasVersionAtLeast = True: Exit Function
+                        End If
+                    End If
+                End If
+            End If
+            i = j
+        Else
+            i = i + 1
+        End If
+    Loop
+End Function
+
+' 文本里 "schema" 后 20 字符内出现 >= 指定值的整数
+Private Function TextHasSchemaAtLeast(ByVal text As String, ByVal minSchema As Long) As Boolean
+    Dim pos As Long, j As Long, num As String
+    pos = InStr(1, text, "schema", vbTextCompare)
+    Do While pos > 0
+        num = ""
+        j = pos + 6
+        Do While j <= Len(text) And j <= pos + 20
+            If Mid$(text, j, 1) Like "[0-9]" Then
+                num = num & Mid$(text, j, 1)
+            ElseIf Len(num) > 0 Then
+                Exit Do
+            End If
+            j = j + 1
+        Loop
+        If Len(num) > 0 Then
+            If CLng(num) >= minSchema Then TextHasSchemaAtLeast = True: Exit Function
+        End If
+        pos = InStr(pos + 6, text, "schema", vbTextCompare)
+    Loop
+End Function
+
+' 契约 v1 §5：导出目录无历史（auditlog 不存在）但台账表明存在登记引用（有 refs 的条目）→
+' 报 HISTORY_HANDOFF_REQUIRED，不得新建空日志把旧引用当新 v1。返回 "" 表示可以生成本次 job
+Private Function ReFilingHistoryCheck(ByVal fso As Object, ByVal attachDir As String) As String
+    On Error GoTo Fail
+    If fso.FileExists(AuditPath(attachDir)) Then Exit Function       ' 历史已随件到达：可交接
+    Dim lp As String
+    lp = LedgerPath(attachDir)
+    If Not fso.FileExists(lp) Then Exit Function                     ' 无历史也无台账：全新目录
+    Dim root As Object, items As Collection, it As Variant, i As Long, v As Variant
+    Set root = LedgerLoad(fso, lp, attachDir)
+    If root Is Nothing Then Exit Function                            ' 台账读不出：不拦（RF 侧预检会把关）
+    Set items = ObjColl(root, "items")
+    For i = 1 To items.Count
+        CollGet items, i, v
+        If VarType(v) = vbObject Then
+            Set it = v
+            Dim refs As Collection
+            Set refs = ObjColl(it, "refs")
+            If refs.Count > 0 Then
+                ReFilingHistoryCheck = "HISTORY_HANDOFF_REQUIRED" & vbCrLf & _
+                    "该目录没有归档操作记录（_history\" & AUDITLOG_FILE & "），但源文件台账里已有登记引用。" & vbCrLf & _
+                    "按归档中介契约 §5：请先把编制期的 _history 文件夹随底稿一并带到本目录（或核对后导入），" & vbCrLf & _
+                    "再执行归档——不能新建空记录把旧引用当新 v1。"
+                Exit Function
+            End If
+        End If
+    Next i
+    Exit Function
+Fail:
+    ReFilingHistoryCheck = ""                                        ' 检查自身出错不拦归档（RF 预检兜底）
+End Function
+
+' 契约 v1 §4：为当前真实目录生成不可变 RFjob_<uuid>.json（schema 1），独占创建（已存在即失败，
+' 不覆盖）。root/auditlog/ledger 都是创建时真实路径；attachment_ids = 创建时从 audit 登记快照收集的
+' 全部非空 attachment_id 去重排序（M2：AL 插入后立即建 job 也有显式快照，RF 不再靠秒级时间猜顺序；
+' 无 ID 时为合法 []）；doc_map=[] 表示无用户确认映射（不按相似文件名猜测）。成功返回 job 完整路径
+Private Function ReFilingCreateJob(ByVal fso As Object, ByVal rootDir As String, ByVal attachDir As String, _
+                                   ByRef errText As String) As String
+    On Error GoTo Fail
+    Dim histDir As String
+    histDir = attachDir & "\" & LEDGER_DIR
+    If Not EnsureFolderDeep(fso, histDir) Then
+        errText = "无法创建目录 " & histDir
+        Err.Clear
+        Exit Function
+    End If
+    Dim jobId As String, p As String
+    jobId = NewUuid()
+    p = histDir & "\RFjob_" & jobId & ".json"
+    ' M2：从当前 audit 登记快照收集全部非空 attachment_id（去重排序）写入 job，形成显式快照。
+    ' 快照读不出（status=2）失败关闭：不生成「空快照」job 让 RF 按空名单执行
+    Dim st As Long, snap As Object
+    Set snap = AuditLoadEx(fso, attachDir, st)
+    If st = 2 Then
+        errText = "读取归档操作记录失败（" & lastBaselineError & "），未生成归档任务"
+        Exit Function
+    End If
+    Dim ids As Object, kk As Variant, id0 As String
+    Set ids = CreateObject("Scripting.Dictionary")
+    For Each kk In snap.Keys
+        If Left$(CStr(kk), 3) = "@m:" Then
+            id0 = LCase$(AuditIdOfGroup(snap(CStr(kk))))
+            If Len(id0) > 0 Then
+                If Not ids.Exists(id0) Then ids.Add id0, 1
+            End If
+        End If
+    Next kk
+    Dim arr() As String, nId As Long
+    nId = ids.Count
+    If nId > 0 Then
+        ReDim arr(0 To nId - 1)
+        Dim iId As Long
+        For Each kk In ids.Keys
+            arr(iId) = CStr(kk)
+            iId = iId + 1
+        Next kk
+        Dim a As Long, b As Long, tmp As String            ' 插入排序（去重后集合小，从简）
+        For a = 1 To nId - 1
+            tmp = arr(a)
+            b = a - 1
+            Do While b >= 0
+                If StrComp(arr(b), tmp, vbBinaryCompare) <= 0 Then Exit Do
+                arr(b + 1) = arr(b)
+                b = b - 1
+            Loop
+            arr(b + 1) = tmp
+        Next a
+    End If
+    Dim idsJson As String
+    idsJson = "["
+    If nId > 0 Then
+        Dim jId As Long
+        For jId = 0 To nId - 1
+            If jId > 0 Then idsJson = idsJson & ", "
+            idsJson = idsJson & JStr(arr(jId))
+        Next jId
+    End If
+    idsJson = idsJson & "]"
+    ' 独占占位：不可变任务请求，同名（理论上 UUID 不会撞）已存在即失败，绝不覆盖
+    Dim ts As Object
+    Set ts = fso.CreateTextFile(p, False, False)
+    ts.Close
+    Dim text As String
+    text = "{" & vbCrLf & _
+        "  ""schema"": 1," & vbCrLf & _
+        "  ""job_id"": " & JStr(jobId) & "," & vbCrLf & _
+        "  ""stage"": ""inserted""," & vbCrLf & _
+        "  ""root"": " & JStr(rootDir) & "," & vbCrLf & _
+        "  ""auditlog"": " & JStr(AuditPath(attachDir)) & "," & vbCrLf & _
+        "  ""ledger"": " & JStr(LedgerPath(attachDir)) & "," & vbCrLf & _
+        "  ""attachment_ids"": " & idsJson & "," & vbCrLf & _
+        "  ""doc_map"": []," & vbCrLf & _
+        "  ""created_by"": " & JStr("AttachLink v" & ATTACHLINK_VERSION) & vbCrLf & _
+        "}"
+    Dim n As Long, bytes() As Byte
+    bytes = Utf8Bytes(text)
+    n = FreeFile
+    Open p For Binary Access Write As #n
+    Put #n, 1, bytes
+    Close #n
+    ReFilingCreateJob = p
+    Exit Function
+Fail:
+    errText = Err.Description
+End Function
+
+' 右键「归档（Re-Filing）」：契约 v1（v1.9.2）——先 --version 校验（0.4.1/schema 1），
+' 只为当前真实目录生成不可变 RFjob 并以 --job 传入；校验不过可经用户确认退到目录参数人工模式
+' （契约 §4：目录参数保留人工独立模式，不视为对接成功）
 Public Sub AttachLink_ArchiveWithReFiling()
     On Error GoTo Fail
-    Dim wb As Object, folder As String, exe As String, cmd As String
+    Dim wb As Object, folder As String, exe As String
     Set wb = ActiveWorkbook
     If wb Is Nothing Then Exit Sub
     If Len(wb.Path) = 0 Then
@@ -2789,15 +3154,42 @@ Public Sub AttachLink_ArchiveWithReFiling()
         Exit Sub
     End If
     If IsWpsHost() Then
-        ' WPS 的宏安全拦截子进程创建：不能从宏启动外部程序，指路给开始菜单
+        ' WPS 的宏安全拦截子进程创建：不能从宏启动外部程序，指路给开始菜单（契约 v1 §7：WPS 只给路径）
         MsgBox "请从开始菜单打开「AttachLink 归档（Re-Filing）」，然后在它的「选择文件夹」里选择：" & vbCrLf & folder, _
                vbInformation, "AttachLink 归档"
         Exit Sub
     End If
-    cmd = AttachLink_ReFilingLaunchCmd(folder)
-    CreateObject("WScript.Shell").Run cmd, 1, False
-    MsgBox "已启动 Re-Filing（目录已作为参数传入）。" & vbCrLf & _
-           "当前版本的 Re-Filing 若没有自动定位，请在它的「选择文件夹」里选择：" & vbCrLf & folder, _
+    Dim fso As Object
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    Dim verInfo As String
+    If Not ReFilingVersionOk(exe, verInfo) Then
+        If MsgBox("Re-Filing 契约校验未通过（" & verInfo & "）。" & vbCrLf & vbCrLf & _
+                  "按归档中介契约需要 Re-Filing 0.4.1（schema 1）才能生成任务对接。" & vbCrLf & _
+                  "「是」= 仍以目录参数人工模式启动（不视为对接成功）　「否」= 取消", _
+                  vbYesNo + vbExclamation, "AttachLink 归档") <> vbYes Then Exit Sub
+        CreateObject("WScript.Shell").Run """" & exe & """ """ & folder & """", 1, False
+        MsgBox "已以人工模式启动 Re-Filing（目录已作为参数传入，未走契约任务对接）。" & vbCrLf & _
+               "请升级 Re-Filing 到 0.4.1 以上以获得登记引用接续。", vbInformation, "AttachLink 归档"
+        Exit Sub
+    End If
+    Dim attachDir As String
+    attachDir = folder & "\" & ATTACH_FOLDER_NAME
+    Dim histErr As String
+    histErr = ReFilingHistoryCheck(fso, attachDir)
+    If Len(histErr) > 0 Then
+        MsgBox histErr, vbCritical, "AttachLink 归档"
+        Exit Sub
+    End If
+    Dim jobPath As String, jobErr As String
+    jobPath = ReFilingCreateJob(fso, folder, attachDir, jobErr)
+    If Len(jobPath) = 0 Then
+        MsgBox "生成归档任务（RFjob）失败：" & jobErr & vbCrLf & _
+               "可从开始菜单手动打开「AttachLink 归档（Re-Filing）」。", vbExclamation, "AttachLink 归档"
+        Exit Sub
+    End If
+    CreateObject("WScript.Shell").Run """" & exe & """ --job """ & jobPath & """", 1, False
+    MsgBox "已按归档中介契约生成任务（RFjob）并启动 Re-Filing：" & vbCrLf & jobPath & vbCrLf & vbCrLf & _
+           "任务只描述当前真实目录；归档完成后 Re-Filing 会把「归档完成」写进同一份归档操作记录。", _
            vbInformation, "AttachLink 归档"
     Exit Sub
 Fail:
@@ -3114,8 +3506,8 @@ Public Sub AttachLink_UpdateVersion()
         MsgBox "归档操作记录里这个附件同一版本出现了两个不同的内容标记（版本冲突），请先人工核对 _history\" & AUDITLOG_FILE & "。", vbExclamation, "AttachLink"
         Exit Sub
     End If
-    meta = Split(base(key), "|", 6)
-    ' meta: 0=哈希 1=版本 2=登记时间 3=更新时间 4=冲突标记 5=备注（AuditLoadEx 的快照格式）
+    meta = Split(base(key), "|", 7)
+    ' meta: 0=哈希 1=版本 2=登记时间 3=更新时间 4=冲突标记 5=备注 6=来源（AuditLoadEx 的快照格式）
     If SnapVer(base, key) < 1 Then meta(1) = "1"
 
     ' 选择新文件
@@ -3247,8 +3639,8 @@ Private Function UpdateVersionCoreInner(ByVal fullPath As String, ByVal newPath 
         UpdateVersionCoreInner = "失败：归档操作记录里这个附件同一版本出现了两个不同的内容标记（版本冲突），请先人工核对 _history\" & AUDITLOG_FILE & "。"
         Exit Function
     End If
-    meta = Split(base(key), "|", 6)
-    ' meta: 0=哈希 1=版本 2=登记时间 3=更新时间 4=冲突标记 5=备注（AuditLoadEx 的快照格式）
+    meta = Split(base(key), "|", 7)
+    ' meta: 0=哈希 1=版本 2=登记时间 3=更新时间 4=冲突标记 5=备注 6=来源（AuditLoadEx 的快照格式）
     If CLng(Val(meta(1))) < 1 Then meta(1) = "1"
     If StrComp(fso.GetAbsolutePathName(newPath), fullPath, vbTextCompare) = 0 Then
         UpdateVersionCoreInner = "失败：选择的还是当前附件本身，无需更替。"
@@ -3509,13 +3901,13 @@ Public Function AttachLink_TestWebPathGate(ByVal pathText As String) As String
 End Function
 
 ' 写入失败附注（N-01：按失败原因区分措辞，不得张冠李戴）——
-'   锁被占用 → 说明 RFsync.lock 与 60 秒陈旧锁，下次体检补登记
+'   锁被占用 → 说明 RFsync.lock 由系统句柄互斥（持有进程退出即自动释放），下次体检补登记
 '   读取失败 → 检查 _history 目录占用（本次未写入新登记）
 '   其它（权限/写入失败）→ 检查写权限，下次体检会重新登记
 Private Function AuditPersistNote(ByVal errText As String) As String
     If InStr(errText, AUDITLOCK_FILE) > 0 Or InStr(errText, "锁") > 0 Then
-        AuditPersistNote = "归档操作记录正被其他程序写入（" & AUDITLOCK_FILE & "），稍后重新体检即可补登记；锁文件超 " & _
-            AUDITLOCK_STALE_SEC & " 秒未更新会被视为陈旧并自动打破"
+        AuditPersistNote = "归档操作记录正被其他程序写入（" & AUDITLOCK_FILE & "），稍后重新体检即可补登记；" & _
+            "锁由系统句柄互斥，持有进程退出（含崩溃）后自动释放"
     ElseIf InStr(errText, "读取失败") > 0 Then
         AuditPersistNote = "归档操作记录读不出来，请检查附件夹 _history 目录是否被占用；本次未写入新登记"
     Else
@@ -3900,27 +4292,32 @@ Private Function ToHex8(ByVal x As Long) As String
     Next i
     ToHex8 = s
 End Function
-'==================== 归档操作记录 auditlog.jsonl（v1.9.1，与 Re-Filing 共写）====================
-' 规格见 shake-hand\v2\归档操作记录_共通字段规格.md（2026-12-02 定稿）。要点：
-'   · 文件：<附件夹>\_history\auditlog.jsonl，UTF-8 无 BOM，一行一条 JSON（15 字段），只追加、永不覆盖；
-'   · 键 arch = 小写文件名（规格第四节）。夹内子目录的文件（文件夹引用归档后的形态）本版用小写相对子路径——
-'     规格把子目录列为后续议题，先这样处理可避免不同子目录里的同名文件互相覆盖；Re-Filing 只按它自己写的
-'     arch 查找，不受影响；
-'   · 读取（规格第七节）：逐行解析，坏行（解析失败 / 不是对象 / 没有 arch）跳过不中断，CRLF 与 LF 都认；
-'     按 arch 分组、最后一条为当前状态，new 取组内最后一个非空哈希，ver 取组内最大值（与 Re-Filing 的
-'     rf_op_log_state 同口径）；只有整份文件读不出来（被独占、无法访问）才算「不可读」，调用方失败关闭；
-'   · 版本接力（规格第六节）只看哈希：首次出现 v1；与最近的 new 相同则 ver / created / updated 沿用；
-'     不同则 ver = 最大 ver + 1、updated = 本次时间；created 首次出现后永不变。组内同一版本出现两个不同哈希
-'     即标为「版本冲突」——清单标红、只读不写（规格：标红人工处理，不自动选、不自动覆盖）；
-'   · 写入（规格第八节）：事件先在内存里排队（体检 / 修复的登记整批一次写，取消即丢弃），落盘时持
-'     _history\RFsync.lock（独占创建；等不到 10 秒放弃；锁超 60 秒视为陈旧、打破），锁内重读快照再算版本，
-'     以二进制方式追加到文件末尾（不重写既有内容、不做整文件覆盖），最后删锁。Re-Filing 当前版本尚未加锁
-'     （规格第八节第 4 条已知缺口），本锁只保证 AttachLink 自身不会两行交错。
-' 快照字典（本节各函数的 base）：键 = arch，值 = "new|ver|created|updated|conflict|note"（Split(…, "|", 6) 取段；
-'   note 里的 "|" 已剔除，保证恰好 6 段）。
-' AttachLink 写三类事件（规格第五节）：归集（体检 / 断链修复新登记）、受控替换（源文件更新同步 / 附件版本更新）、
-'   只登记更替（副本已是源文件当前内容）；tool 写 "AttachLink v<版本>"（规格允许带版本号，读取方不得精确匹配）；
-'   by 与 Re-Filing 的 rf_operator_label 同口径（有归档人姓名时「姓名（电脑用户名）」）。
+'==================== 归档操作记录 auditlog.jsonl（v1.9.2，契约 v1，与 Re-Filing 共写）====================
+' 规格：shake-hand\v3\归档中介契约_v1.md（2026-12-02 实现基线，AttachLink 1.9.2 / Re-Filing 0.4.1）。要点：
+'   · 文件：<附件夹>\_history\auditlog.jsonl，UTF-8 无 BOM，一行一条 JSON，只追加、永不覆盖；
+'   · 新记录 17 字段（旧 15 字段后追加 attachment_id、job_id）。新附件身份 = AttachLink 用 CoCreateGuid
+'     生成的随机 UUID（不得用 basename、内容 hash 或 arch 代替）；job_id「登记引用」为空、「归档完成」必填（RF 写）；
+'   · 分组（契约 §2）：新记录按 attachment_id 分组；旧 15 字段行按 legacy:<规范化arch> 兼容读取——不批量补 ID、
+'     不改写原行；legacy 组在 AttachLink 首次新写时以新 UUID 接续（ adoption，历史经快照延续、不改旧行）。
+'     新附件不得冒用 legacy ID；同 ID、同 ver、不同非空 new → 整组冲突（判断覆盖整组 (ver,new) 对，不是只看
+'     最大版本），双方禁止自动写——落盘（AuditFlush）遇冲突组整批失败关闭；
+'   · arch = 小写文件名 / 小写相对子路径（反斜杠）；读取归一（→/（…）/大小写）与 Re-Filing 同规则；
+'   · 读取：逐行解析，坏行跳过不中断，CRLF 与 LF 都认；只有整份文件读不出来才算「不可读」，调用方失败关闭；
+'     快照镜像到组内每个已知 arch 键（同名异身份时归最新写入的组），调用方仍按 arch 键查询；
+'   · 版本接力只看哈希：首次出现 v1；与最近的 new 相同则 ver/created/updated 沿用；不同则 ver = 最大 ver + 1；
+'     created 首次出现后永不变；
+'   · 写入：事件先在内存排队（体检 / 修复的登记整批一次写，取消即丢弃），落盘时持 _history\RFsync.lock
+'     （独占创建；等不到 10 秒放弃；锁超 60 秒视为陈旧、打破；契约 §8 共同锁，Re-Filing v0.4.1 同遵守），
+'     锁内重读快照再算版本，二进制追加到文件末尾，最后删锁。
+' 快照字典（本节各函数的 base）：
+'   · arch 键（如 "a.pdf"、"sub\y.txt"）→ "new|ver|created|updated|conflict|note|src"（Split(…, "|", 7) 取段；
+'     note/src 里的 "|" 已剔除/不存在，保证恰好 7 段）——是该 arch 当前所属组的镜像；
+'   · "@g:" & 组键 → 同上快照（组的唯一事实）；组键 = attachment_id，或 "legacy:" & 规范化 arch；
+'   · "@p:" & 组键 → 整组 (ver,new) 对登记 "ver#hash;ver#hash"（同 ver 异 hash 冲突的判据）；
+'   · "@a:" & 组键 → 组内已知 arch 列表（";" 分隔）； "@m:" & arch → 组键（arch → 组映射，同名归最新）。
+' AttachLink 写四类事件：登记引用（插入登记，v1.9.2 起）、归集（体检 / 断链修复新登记）、
+'   受控替换（源文件更新同步 / 附件版本更新）、只登记更替（副本已是源文件当前内容）；job_id 恒为空
+'   （「归档完成」由 Re-Filing 写）；tool 写 "AttachLink v<版本>"；by 与 Re-Filing 的 rf_operator_label 同口径。
 
 Private Function AuditPath(ByVal attachDir As String) As String
     AuditPath = attachDir & "\" & LEDGER_DIR & "\" & AUDITLOG_FILE
@@ -3950,28 +4347,207 @@ Private Function AuditArchTextOf(ByVal fso As Object, ByVal fullPath As String, 
     End If
 End Function
 
-' ---- 快照取值（调用方先确认 base.Exists(key)）----
+' ---- 快照取值（调用方先确认 base.Exists(key)；key 为 arch 键，值为该 arch 当前所属组的镜像）----
 Private Function SnapHash(ByVal base As Object, ByVal key As String) As String
-    SnapHash = Split(base(key), "|", 6)(0)
+    SnapHash = Split(base(key), "|", 7)(0)
 End Function
 
 Private Function SnapVer(ByVal base As Object, ByVal key As String) As Long
-    SnapVer = CLng(Val(Split(base(key), "|", 6)(1)))
+    SnapVer = CLng(Val(Split(base(key), "|", 7)(1)))
 End Function
 
 Private Function SnapConflict(ByVal base As Object, ByVal key As String) As Boolean
-    SnapConflict = (Split(base(key), "|", 6)(4) = "1")
+    SnapConflict = (Split(base(key), "|", 7)(4) = "1")
 End Function
 
 Private Function SnapCreated(ByVal base As Object, ByVal key As String) As String
-    SnapCreated = Split(base(key), "|", 6)(2)
+    SnapCreated = Split(base(key), "|", 7)(2)
 End Function
 
 Private Function SnapUpdated(ByVal base As Object, ByVal key As String) As String
-    SnapUpdated = Split(base(key), "|", 6)(3)
+    SnapUpdated = Split(base(key), "|", 7)(3)
 End Function
 
-' 版本的清单显示：有版本 → " vN"（前面带空格，拼在「一致」后）；旧数据没有 ver → 「（版本未记录）」（规格第十一节：不自动回填）
+' 组内最近一条事件的来源路径（可移植路径；无 → ""）
+Private Function SnapSrc(ByVal base As Object, ByVal key As String) As String
+    SnapSrc = Split(base(key), "|", 7)(6)
+End Function
+
+' ---- 组（attachment_id / legacy:<arch>）----
+' arch → 组键（"" = 未登记）
+Private Function AuditGroupOf(ByVal base As Object, ByVal key As String) As String
+    If base.Exists("@m:" & key) Then AuditGroupOf = base("@m:" & key)
+End Function
+
+' 组键 → attachment_id（legacy 组无 ID → ""）
+Private Function AuditIdOfGroup(ByVal grp As String) As String
+    If Len(grp) = 0 Then Exit Function
+    If Left$(grp, 7) = "legacy:" Then Exit Function
+    AuditIdOfGroup = grp
+End Function
+
+' arch → attachment_id（未登记或 legacy 组 → ""；台账投影用）
+Private Function AuditIdOf(ByVal base As Object, ByVal key As String) As String
+    AuditIdOf = AuditIdOfGroup(AuditGroupOf(base, key))
+End Function
+
+' 组的快照与 (ver,new) 对落进字典，并把快照镜像到组内每个已知 arch 键
+' （arch 映射已被别的组夺走的除外——同名异身份时镜像归最新写入的组）
+Private Sub AuditGroupStore(ByVal base As Object, ByVal grp As String, ByVal arch As String, _
+                            ByVal snapV As String, ByVal pairs As String)
+    base("@g:" & grp) = snapV
+    base("@p:" & grp) = pairs
+    Dim lst As String
+    lst = ""
+    If base.Exists("@a:" & grp) Then lst = base("@a:" & grp)
+    If Len(arch) > 0 Then
+        If InStr(";" & lst & ";", ";" & arch & ";") = 0 Then
+            If Len(lst) > 0 Then lst = lst & ";"
+            lst = lst & arch
+        End If
+        base("@m:" & arch) = grp
+    End If
+    base("@a:" & grp) = lst
+    Dim a As Variant
+    For Each a In Split(lst, ";")
+        If Len(CStr(a)) > 0 Then
+            If StrComp(base("@m:" & CStr(a)), grp, vbBinaryCompare) = 0 Then base(CStr(a)) = snapV
+        End If
+    Next a
+End Sub
+
+' legacy 组以新 UUID 接续（契约 §2：新写路径必须带 ID；旧行不改写，历史经快照延续）。
+' 返回新组键（= newId）
+Private Function AuditGroupAdopt(ByVal base As Object, ByVal legacyGrp As String, ByVal newId As String) As String
+    Dim snapV As String, pairs As String, lst As String
+    snapV = "": pairs = "": lst = ""
+    If base.Exists("@g:" & legacyGrp) Then snapV = base("@g:" & legacyGrp)
+    If base.Exists("@p:" & legacyGrp) Then pairs = base("@p:" & legacyGrp)
+    If base.Exists("@a:" & legacyGrp) Then lst = base("@a:" & legacyGrp)
+    On Error Resume Next
+    base.Remove "@g:" & legacyGrp
+    base.Remove "@p:" & legacyGrp
+    base.Remove "@a:" & legacyGrp
+    On Error GoTo 0
+    Dim a As Variant
+    For Each a In Split(lst, ";")
+        If Len(CStr(a)) > 0 Then base("@m:" & CStr(a)) = newId
+    Next a
+    base("@g:" & newId) = snapV
+    base("@p:" & newId) = pairs
+    base("@a:" & newId) = lst
+    For Each a In Split(lst, ";")
+        If Len(CStr(a)) > 0 Then base(CStr(a)) = snapV
+    Next a
+    AuditGroupAdopt = newId
+End Function
+
+' 收养判定（与 RF 最终口径一致）：legacy 组被唯一新 ID 收养，必须有内容/哈希接续——legacy 组记录
+' 过的【所有】非空哈希，每一个都与本行的 new 或 old 一致才收养（本行 new == legacy 哈希 = 同内容
+' 重登记/收养桥；本行 old == legacy 哈希 = 明确父子，受控替换/版本接力/只登记更替）。返回：
+' 1=收养；0=legacy 组无哈希可验（不盲目收养、也不冲突，各成组）；-1=哈希不接续（歧义，失败关闭）
+Private Function AuditAdoptDecision(ByVal base As Object, ByVal legacyGrp As String, _
+                                    ByVal newH As String, ByVal oldH As String) As Long
+    Dim hashes As String, pe As Variant, pp() As String, latest As String
+    hashes = ""
+    If base.Exists("@p:" & legacyGrp) Then
+        For Each pe In Split(base("@p:" & legacyGrp), ";")
+            If Len(CStr(pe)) > 0 Then
+                pp = Split(CStr(pe), "#")
+                If UBound(pp) >= 1 Then
+                    If Len(pp(1)) > 0 Then
+                        If InStr(hashes, ";" & LCase$(pp(1))) = 0 Then hashes = hashes & ";" & LCase$(pp(1))
+                    End If
+                End If
+            End If
+        Next pe
+    End If
+    If base.Exists("@g:" & legacyGrp) Then
+        latest = LCase$(Split(base("@g:" & legacyGrp), "|", 7)(0))
+        If Len(latest) > 0 Then
+            If InStr(hashes, ";" & latest) = 0 Then hashes = hashes & ";" & latest
+        End If
+    End If
+    If Len(hashes) = 0 Then AuditAdoptDecision = 0: Exit Function          ' 无哈希可验：不盲目收养
+    If Len(newH) = 0 And Len(oldH) = 0 Then AuditAdoptDecision = -1: Exit Function
+    For Each pe In Split(Mid$(hashes, 2), ";")
+        If StrComp(CStr(pe), newH, vbTextCompare) <> 0 And StrComp(CStr(pe), oldH, vbTextCompare) <> 0 Then
+            AuditAdoptDecision = -1                                        ' 有任一历史哈希 new/old 都接不上：歧义
+            Exit Function
+        End If
+    Next pe
+    AuditAdoptDecision = 1
+End Function
+
+' legacy 组的「单一哈希」：组内全部非空哈希去重后恰有一个时返回它，否则 ""（无哈希 / 多哈希都不补桥）。
+' 写侧收养桥用（AuditQueue）：收养且本次 new 与 legacy 哈希不同（受控替换/只登记更替/同步）时，
+' 先补一条同 hash 的「归集」收养事件，让 legacy 哈希出现在新 ID 的 new 里（RF 收养判据）
+Private Function AuditLegacySingleHash(ByVal base As Object, ByVal legacyGrp As String) As String
+    Dim hashes As String, pe As Variant, pp() As String, latest As String
+    hashes = ""
+    If base.Exists("@p:" & legacyGrp) Then
+        For Each pe In Split(base("@p:" & legacyGrp), ";")
+            If Len(CStr(pe)) > 0 Then
+                pp = Split(CStr(pe), "#")
+                If UBound(pp) >= 1 Then
+                    If Len(pp(1)) > 0 Then
+                        If InStr(hashes, ";" & LCase$(pp(1))) = 0 Then hashes = hashes & ";" & LCase$(pp(1))
+                    End If
+                End If
+            End If
+        Next pe
+    End If
+    If base.Exists("@g:" & legacyGrp) Then
+        latest = LCase$(Split(base("@g:" & legacyGrp), "|", 7)(0))
+        If Len(latest) > 0 Then
+            If InStr(hashes, ";" & latest) = 0 Then hashes = hashes & ";" & latest
+        End If
+    End If
+    If Len(hashes) - Len(Replace(hashes, ";", "")) = 1 Then AuditLegacySingleHash = Mid$(hashes, 2)   ' 恰一个
+End Function
+
+' 把整组标为冲突（同名异身份 / 歧义旧改名链的失败关闭标记）：组快照 conflict 位置 1 并镜像到组内各 arch 键
+Private Sub AuditMarkConflict(ByVal base As Object, ByVal grp As String)
+    If Not base.Exists("@g:" & grp) Then Exit Sub
+    Dim p() As String, pairs As String
+    p = Split(base("@g:" & grp), "|", 7)
+    If p(4) = "1" Then Exit Sub
+    p(4) = "1"
+    pairs = ""
+    If base.Exists("@p:" & grp) Then pairs = base("@p:" & grp)
+    AuditGroupStore base, grp, "", Join(p, "|"), pairs
+End Sub
+
+' 在 (ver,new) 对登记串里查同 ver 异 hash（整组冲突判据）；命中返回 True
+Private Function AuditPairConflicts(ByVal pairs As String, ByVal ver As Long, ByVal newHash As String) As Boolean
+    Dim pe As Variant, pp() As String
+    For Each pe In Split(pairs, ";")
+        If Len(CStr(pe)) > 0 Then
+            pp = Split(CStr(pe), "#")
+            If CLng(Val(pp(0))) = ver Then
+                If UBound(pp) >= 1 Then
+                    If StrComp(pp(1), newHash, vbTextCompare) <> 0 Then
+                        AuditPairConflicts = True
+                        Exit Function
+                    End If
+                End If
+            End If
+        End If
+    Next pe
+End Function
+
+' 把 (ver,new) 补进登记串（已存在则不重复）
+Private Function AuditPairAdd(ByVal pairs As String, ByVal ver As Long, ByVal newHash As String) As String
+    If InStr(";" & pairs & ";", ";" & ver & "#" & newHash & ";") > 0 Then
+        AuditPairAdd = pairs
+    ElseIf Len(pairs) > 0 Then
+        AuditPairAdd = pairs & ";" & ver & "#" & newHash
+    Else
+        AuditPairAdd = ver & "#" & newHash
+    End If
+End Function
+
+' 版本的清单显示：有版本 → " vN"（前面带空格，拼在「一致」后）；旧数据没有 ver → 「（版本未记录）」（不自动回填）
 Private Function SnapVerText(ByVal base As Object, ByVal key As String) As String
     Dim v As Long
     v = SnapVer(base, key)
@@ -3985,7 +4561,7 @@ End Function
 ' 清单「更替记录」列：版本 >= 2 时 "v(N-1)→vN <最近更替时间> <note>"（note 非空才带）
 Private Function SnapHistoryText(ByVal base As Object, ByVal key As String) As String
     Dim parts() As String, v As Long
-    parts = Split(base(key), "|", 6)
+    parts = Split(base(key), "|", 7)
     v = CLng(Val(parts(1)))
     If v < 2 Then Exit Function
     SnapHistoryText = "v" & (v - 1) & "→v" & v & " " & Replace(parts(3), "T", " ")
@@ -4023,12 +4599,15 @@ BadRead:
     Set AuditLoadEx = d
 End Function
 
-' arch 的归一（与 Re-Filing 的 rf_log_arch_key 同规则，读取时再做一遍以防对方写出带说明的 arch）：
-' 含 → 取箭头后最后一段；去掉结尾的（……）补充说明；两端空白；整体小写
+' arch 的归一（与 Re-Filing rf_log_arch_key + .lower() 逐条对齐，两边不得各自解释）：
+' 含 → 取【最后一个】箭头之后的一段（多箭头改名链取末段，同 s.split("→")[-1]）；
+' 去掉结尾的（……）补充说明；正斜杠归一为反斜杠（Windows 相对键，与 AuditKeyOf 的子路径键同形）；
+' 两端空白；整体小写
 Private Function AuditNormArch(ByVal s As String) As String
     Dim p As Long
     s = Trim$(s)
-    p = InStr(s, "→")
+    If InStr(s, "/") > 0 Then s = Replace(s, "/", "\")
+    p = InStrRev(s, "→")
     If p > 0 Then s = Trim$(Mid$(s, p + 1))
     If Len(s) > 1 Then
         If Right$(s, 1) = "）" Then
@@ -4039,7 +4618,16 @@ Private Function AuditNormArch(ByVal s As String) As String
     AuditNormArch = LCase$(s)
 End Function
 
-' 一行事件并入快照（规格第七节：按文件顺序，后者覆盖前者；new 取最后一个非空；ver 取最大；created 保留首次值）
+' 一行事件并入快照（按文件顺序，后者覆盖前者；new 取最后一个非空；ver 取最大；created 保留首次值）。
+' 连接键一律取 rec.arch（与 Re-Filing 最终口径一致：rec.arch 是连接键，arch_text 仅人话展示、
+' 绝不参与 legacy 身份、arch 空跳过不回退），经 AuditNormArch 归一（多箭头取末段 / 去尾注 /
+' 正斜杠归一 / 小写，保留子路径）。分组：有 attachment_id 的行按 ID 组（arch 命中 legacy 组且
+' 内容/哈希接续（AuditAdoptContinuity）时以该唯一新 ID 收养接续；无接续证据 → 歧义失败关闭）；
+' 无 ID 的行并入该 arch 当前所属组（兼容旧工具在接续后仍写 15 字段），否则自成 legacy:<arch> 组。
+' 冲突（失败关闭，不自动选边）：① 同组（含 legacy:<arch> 组）同 ver、不同非空 new → 整组冲突
+' （覆盖整组 (ver,new) 对，与 rf_audit_check_conflicts 同口径）；② 同名异身份——arch 已属另一个
+' ID 组（歧义旧改名链）→ 新旧两组都标冲突（与 rf_audit_lookup_id「同 arch 多身份失败关闭」同口径）。
+' 旧行不改写
 Private Sub AuditApplyLine(ByVal ln As String, ByVal snap As Object)
     ln = Trim$(ln)
     If Len(ln) = 0 Then Exit Sub
@@ -4048,31 +4636,69 @@ Private Sub AuditApplyLine(ByVal ln As String, ByVal snap As Object)
     If VarType(root) <> vbObject Then Exit Sub
     If TypeName(root) <> "Dictionary" Then Exit Sub
     Dim arch As String
-    arch = AuditNormArch(JsonStr(JsonGet(root, "arch")))
-    If Len(arch) = 0 Then Exit Sub
-    Dim newH As String, ver As Long, created As String, updated As String, at As String, note As String
+    arch = AuditNormArch(JsonStr(JsonGet(root, "arch")))         ' 连接键只认 rec.arch；arch_text 仅人话
+    If Len(arch) = 0 Then Exit Sub                               ' arch 空：跳过（不回退 arch_text，与 RF 最终口径一致）
+    Dim attId As String, newH As String, oldH As String
+    attId = LCase$(Trim$(JsonStr(JsonGet(root, "attachment_id"))))
     newH = LCase$(Trim$(JsonStr(JsonGet(root, "new"))))
+    oldH = LCase$(Trim$(JsonStr(JsonGet(root, "old"))))
+    Dim grp As String, g0 As String, ambig As Boolean, ad As Long
+    ambig = False
+    If Len(attId) > 0 Then
+        If snap.Exists("@g:" & attId) Then
+            grp = attId
+        ElseIf snap.Exists("@m:" & arch) Then
+            g0 = snap("@m:" & arch)
+            If Left$(g0, 7) = "legacy:" Then
+                ad = AuditAdoptDecision(snap, g0, newH, oldH)
+                If ad = 1 Then
+                    grp = AuditGroupAdopt(snap, g0, attId)      ' 唯一新 ID + 内容/哈希接续（new 或 old）：收养 legacy 组
+                ElseIf ad = 0 Then
+                    grp = attId                                  ' legacy 组无哈希可验：不收养、不冲突，各成组
+                Else
+                    grp = attId                                  ' 哈希不接续：不收养，歧义失败关闭（两组标冲突）
+                    AuditMarkConflict snap, g0
+                    ambig = True
+                End If
+            Else
+                grp = attId                                  ' 同名异身份：歧义，两组都标冲突（失败关闭）
+                AuditMarkConflict snap, g0
+                ambig = True
+            End If
+        Else
+            grp = attId
+        End If
+    ElseIf snap.Exists("@m:" & arch) Then
+        grp = snap("@m:" & arch)                             ' 无 ID 行并入该 arch 当前组（兼容读取）
+    Else
+        grp = "legacy:" & arch
+    End If
+    Dim ver As Long, created As String, updated As String, at As String, note As String, srcT As String
     ver = CLng(Val(Trim$(JsonStr(JsonGet(root, "ver")))))
     created = Trim$(JsonStr(JsonGet(root, "created")))
     updated = Trim$(JsonStr(JsonGet(root, "updated")))
     at = Trim$(JsonStr(JsonGet(root, "at")))
     note = Replace(JsonStr(JsonGet(root, "note")), "|", "")
-    Dim sNew As String, sVer As Long, sCreated As String, sUpdated As String, sConflict As Long
+    srcT = Replace(JsonStr(JsonGet(root, "src")), "|", "")
+    Dim sNew As String, sVer As Long, sCreated As String, sUpdated As String, sConflict As Long, sSrc As String, sPairs As String
     Dim p() As String
-    If snap.Exists(arch) Then
-        p = Split(snap(arch), "|", 6)
+    sPairs = ""
+    If snap.Exists("@g:" & grp) Then
+        p = Split(snap("@g:" & grp), "|", 7)
         sNew = p(0)
         sVer = CLng(Val(p(1)))
         sCreated = p(2)
         sUpdated = p(3)
         sConflict = CLng(Val(p(4)))
+        sSrc = p(6)
     End If
+    If snap.Exists("@p:" & grp) Then sPairs = snap("@p:" & grp)
+    If ambig Then sConflict = 1                              ' 同名异身份：本组同样标冲突
     If Len(newH) > 0 Then
-        ' 规格第六节：同一版本出现两个不同的哈希 → 冲突（只标记，不自动选）
-        If Len(sNew) > 0 Then
-            If ver > 0 And ver = sVer Then
-                If StrComp(newH, sNew, vbTextCompare) <> 0 Then sConflict = 1
-            End If
+        If ver > 0 Then
+            ' 契约 §2：同组（含 legacy 组）同 ver、不同非空 new → 整组冲突（覆盖整组 (ver,new) 对）
+            If AuditPairConflicts(sPairs, ver, newH) Then sConflict = 1
+            sPairs = AuditPairAdd(sPairs, ver, newH)
         End If
     End If
     If ver > sVer Then sVer = ver
@@ -4085,7 +4711,8 @@ Private Sub AuditApplyLine(ByVal ln As String, ByVal snap As Object)
         sUpdated = at
     End If
     If Len(newH) > 0 Then sNew = newH
-    snap(arch) = sNew & "|" & sVer & "|" & sCreated & "|" & sUpdated & "|" & sConflict & "|" & note
+    If Len(srcT) > 0 Then sSrc = srcT
+    AuditGroupStore snap, grp, arch, sNew & "|" & sVer & "|" & sCreated & "|" & sUpdated & "|" & sConflict & "|" & note & "|" & sSrc, sPairs
 End Sub
 
 ' ---- 版本接力（规格第六节，只看哈希，与 action 无关）----
@@ -4096,7 +4723,7 @@ Private Function AuditRelay(ByVal snapV As String, ByVal newHash As String, ByVa
         AuditRelay = "1|" & at & "|" & at
         Exit Function
     End If
-    p = Split(snapV, "|", 6)
+    p = Split(snapV, "|", 7)
     sNew = p(0)
     ver = CLng(Val(p(1)))
     created = p(2)
@@ -4111,35 +4738,135 @@ Private Function AuditRelay(ByVal snapV As String, ByVal newHash As String, ByVa
     End If
 End Function
 
-' 把一个新事件应用到快照（版本接力），返回 ver。冲突标记沿用快照里的值
+' 把一个新事件应用到快照（版本接力），返回 ver。attId 传入期望的 attachment_id（"" = 由本函数定）：
+' 组已存在时以组为准；legacy 组仅在内容/哈希接续（AuditAdoptDecision=1：组内全部历史哈希 == 本行
+' new，RF rf_audit_load 同口径）时以新 UUID 收养接续；无哈希可验（=0）不收养不冲突、各成组；哈希
+' 不接续（=-1）与同名异身份（arch 已属另一个 ID 组）都是歧义：标冲突、失败关闭。收养且哈希有变化
+' 的场景由 AuditQueue 先补「收养桥」事件（同 hash 归集），使写出的流水满足 RF 收养判据。
+' 解析后的 attachment_id 经 attId 回传给调用方（写进事件行）；oldHash 仅留档备查（判据只看 new）
 Private Function AuditApplyEvent(ByVal base As Object, ByVal key As String, ByVal newHash As String, _
-                                 ByVal note As String, ByVal at As String) As Long
-    Dim snapV As String, conflict As Long, r() As String
-    snapV = ""
-    conflict = 0
-    If base.Exists(key) Then
-        snapV = base(key)
-        conflict = CLng(Val(Split(snapV, "|", 6)(4)))
+                                 ByVal note As String, ByVal at As String, ByRef attId As String, _
+                                 ByVal srcText As String, ByVal oldHash As String) As Long
+    Dim grp As String, g0 As String, ambig As Boolean, ad As Long
+    ambig = False
+    attId = LCase$(Trim$(attId))
+    If Len(attId) > 0 Then
+        If base.Exists("@m:" & key) Then
+            g0 = base("@m:" & key)
+            If StrComp(AuditIdOfGroup(g0), attId, vbBinaryCompare) = 0 Then
+                grp = g0
+            ElseIf Left$(g0, 7) = "legacy:" Then
+                ad = AuditAdoptDecision(base, g0, newHash, oldHash)
+                If ad = 1 Then
+                    grp = AuditGroupAdopt(base, g0, attId)
+                ElseIf ad = 0 Then
+                    grp = attId                      ' legacy 组无哈希可验：不收养、不冲突，各成组
+                Else
+                    grp = attId                      ' 哈希不接续：不收养，歧义失败关闭（两组标冲突）
+                    AuditMarkConflict base, g0
+                    ambig = True
+                End If
+            Else
+                grp = attId                          ' 同名异身份：歧义，两组都标冲突（失败关闭）
+                AuditMarkConflict base, g0
+                ambig = True
+            End If
+        Else
+            grp = attId
+        End If
+    ElseIf base.Exists("@m:" & key) Then
+        g0 = base("@m:" & key)
+        If Left$(g0, 7) = "legacy:" Then
+            attId = NewUuid()                        ' legacy 组首次新写：内容/哈希接续（new 或 old）才以新 UUID 收养
+            ad = AuditAdoptDecision(base, g0, newHash, oldHash)
+            If ad = 1 Then
+                grp = AuditGroupAdopt(base, g0, attId)
+            ElseIf ad = 0 Then
+                grp = attId                          ' 无哈希可验：不收养、不冲突，各成组
+            Else
+                grp = attId                          ' 哈希不接续（写侧正常已被 AuditQueue 的收养桥接住）：失败关闭
+                AuditMarkConflict base, g0
+                ambig = True
+            End If
+        Else
+            grp = g0
+            attId = g0
+        End If
+    Else
+        attId = NewUuid()                            ' 新附件：CoCreateGuid 随机 UUID（契约 §2）
+        grp = attId
     End If
+    Dim snapV As String, conflict As Long, r() As String, pairs As String, sSrc As String
+    snapV = "": conflict = 0: pairs = "": sSrc = ""
+    If base.Exists("@g:" & grp) Then
+        snapV = base("@g:" & grp)
+        conflict = CLng(Val(Split(snapV, "|", 7)(4)))
+        sSrc = Split(snapV, "|", 7)(6)
+    End If
+    If ambig Then conflict = 1                       ' 同名异身份：本组同样标冲突
+    If base.Exists("@p:" & grp) Then pairs = base("@p:" & grp)
     r = Split(AuditRelay(snapV, newHash, at), "|")
-    base(key) = newHash & "|" & r(0) & "|" & r(1) & "|" & r(2) & "|" & conflict & "|" & Replace(note, "|", "")
+    If Len(newHash) > 0 And CLng(r(0)) > 0 Then
+        If AuditPairConflicts(pairs, CLng(r(0)), newHash) Then conflict = 1
+        pairs = AuditPairAdd(pairs, CLng(r(0)), newHash)
+    End If
+    If Len(srcText) > 0 Then sSrc = Replace(srcText, "|", "")
+    AuditGroupStore base, grp, key, newHash & "|" & r(0) & "|" & r(1) & "|" & r(2) & "|" & conflict & "|" & Replace(note, "|", "") & "|" & sSrc, pairs
     AuditApplyEvent = CLng(r(0))
 End Function
 
 ' ---- 事件排队与落盘 ----
-' 事件数组（Collection evs 的元素）：Array(arch键, arch_text, action, new, old, note, cell, display, src)
+' 事件数组（Collection evs 的元素）：Array(arch键, arch_text, action, new, old, note, cell, display, src, attachment_id, job_id, 预期父快照)
 ' 排队时先按内存快照做一次版本接力（后续判断立即可见，同一附件不会重复登记）；落盘（AuditFlush）时在锁内
-' 重读快照再算一遍，所以即使别的程序在中间写过，版本也不会虚增
+' 重读快照再算一遍，所以即使别的程序在中间写过，版本也不会虚增。attachment_id 在排队时解析定稿
+' （新附件在此生成 UUID），落盘时锁内重读仍按同一 ID 接续。第 12 元素 = 排队时该 arch 的父快照
+' 「ver|hash」（AuditParentOf），落盘时锁内重读若父快照已被第三方改动 → 整批失败关闭，不静默接着写
 Private Sub AuditQueue(ByRef base As Object, ByVal evs As Collection, ByVal key As String, ByVal archText As String, _
                        ByVal action As String, ByVal newHash As String, ByVal oldHash As String, ByVal note As String, _
-                       ByVal cellRef As String, ByVal dispText As String, ByVal srcText As String)
+                       ByVal cellRef As String, ByVal dispText As String, ByVal srcText As String, _
+                       Optional ByVal attId As String = "", Optional ByVal jobId As String = "")
     If evs Is Nothing Then Exit Sub
     If Len(key) = 0 Then Exit Sub
-    evs.Add Array(key, archText, action, newHash, oldHash, Replace(note, "|", ""), cellRef, dispText, srcText)
-    AuditApplyEvent base, key, newHash, note, IsoLocalNow()
+    ' RF 最终收养判据：legacy 组的哈希必须出现在新 ID 的任一 new 里才被接续——收养且本次哈希不同
+    ' （受控替换 / 只登记更替 / 同步等）时，先补一条同 hash 的「归集」收养桥（同 hash 不虚增版本），
+    ' 让写出的流水对 RF 可读；多哈希 legacy 组不补桥（无法唯一接续，本事件将按歧义失败关闭）
+    Dim g0 As String, bh As String
+    If base.Exists("@m:" & key) Then
+        g0 = base("@m:" & key)
+        If Left$(g0, 7) = "legacy:" Then
+            bh = AuditLegacySingleHash(base, g0)
+            If Len(bh) > 0 And StrComp(bh, newHash, vbTextCompare) <> 0 Then
+                AuditQueue base, evs, key, archText, "归集", bh, "", NOTE_ADOPT_BRIDGE, _
+                           cellRef, dispText, srcText, attId
+            End If
+        End If
+    End If
+    Dim id As String, parent As String
+    id = attId
+    parent = AuditParentOf(base, key)                ' 预期父快照：应用本事件之前的组状态
+    AuditApplyEvent base, key, newHash, note, IsoLocalNow(), id, srcText, oldHash
+    evs.Add Array(key, archText, action, newHash, oldHash, Replace(note, "|", ""), cellRef, dispText, srcText, id, jobId, parent)
 End Sub
 
-' 落盘：持锁 → 重读快照 → 逐事件算版本 → 追加 → 删锁。成功 True；失败 False 且 lastBaselineError 带原因。
+' key 当前所属组的「ver|hash」（未登记 → "0|"）。排队时记为预期父快照、落盘时锁内重读比对
+Private Function AuditParentOf(ByVal base As Object, ByVal key As String) As String
+    If Not base.Exists("@m:" & key) Then
+        AuditParentOf = "0|"
+        Exit Function
+    End If
+    Dim grp As String
+    grp = base("@m:" & key)
+    If Not base.Exists("@g:" & grp) Then
+        AuditParentOf = "0|"
+        Exit Function
+    End If
+    Dim p() As String
+    p = Split(base("@g:" & grp), "|", 7)
+    AuditParentOf = CLng(Val(p(1))) & "|" & LCase$(p(0))
+End Function
+
+' 落盘：持锁 → 重读快照 → 逐事件算版本与 ID → 追加（17 字段）→ 删锁。成功 True；失败 False 且
+' lastBaselineError 带原因。冲突组禁止自动写（契约 §2）：任一事件命中冲突组即整批失败关闭。
 ' 成功后 base 替换为锁内重读（含本次事件）的快照，调用方后续判断以磁盘为准
 Private Function AuditFlush(ByVal fso As Object, ByVal attachDir As String, ByVal evs As Collection, ByRef base As Object) As Boolean
     lastBaselineError = ""
@@ -4155,12 +4882,13 @@ Private Function AuditFlush(ByVal fso As Object, ByVal attachDir As String, ByVa
     Dim p As String
     p = AuditPath(attachDir)
     If Not EnsureFolderDeep(fso, fso.GetParentFolderName(p)) Then
-        lastBaselineError = "无法创建 " & LEDGER_DIR & " 目录"
+        lastBaselineError = "无法创建目录 " & fso.GetParentFolderName(p)
+        Err.Clear
         Exit Function
     End If
     If Not AuditLockAcquire(fso, attachDir) Then Exit Function      ' 原因已写入 lastBaselineError
     Dim ok As Boolean, st As Long, fresh As Object, text As String, i As Long
-    Dim ev As Variant, at As String, ver As Long, k As String
+    Dim ev As Variant, at As String, ver As Long, k As String, evId As String
     ok = False
     Set fresh = AuditLoadEx(fso, attachDir, st)
     If st = 2 Then GoTo Done                                        ' 读不出来：不写（原因已在 lastBaselineError）
@@ -4168,11 +4896,25 @@ Private Function AuditFlush(ByVal fso As Object, ByVal attachDir As String, ByVa
     For i = 1 To evs.Count
         ev = evs(i)
         k = CStr(ev(0))
+        ' 父快照复核（契约 §3 失败关闭）：排队时记下的预期父「ver|hash」与锁内重读不符 =
+        ' 排队后已被第三方改动——整批失败关闭，不静默接着写（调用方重新读取后再决定）
+        If UBound(ev) >= 11 Then
+            If StrComp(AuditParentOf(fresh, k), CStr(ev(11)), vbTextCompare) <> 0 Then
+                lastBaselineError = "归档操作记录在登记期间已被其他程序改动（" & k & " 的父版本与预期不符），本次未写入；请重新操作以基于最新记录登记"
+                GoTo Done
+            End If
+        End If
         at = IsoLocalNow()
-        ver = AuditApplyEvent(fresh, k, CStr(ev(3)), CStr(ev(5)), at)
+        evId = CStr(ev(9))
+        ver = AuditApplyEvent(fresh, k, CStr(ev(3)), CStr(ev(5)), at, evId, CStr(ev(8)), CStr(ev(4)))
+        If SnapConflict(fresh, k) Then
+            ' 契约 §2：同 ID 同 ver 异 new 整组冲突，双方禁止自动写——整批失败关闭
+            lastBaselineError = "归档操作记录存在版本冲突（同一附件同一版本有两个不同内容标记），已停止写入，请人工核对 _history\" & AUDITLOG_FILE
+            GoTo Done
+        End If
         text = text & AuditLine(at, "AttachLink v" & ATTACHLINK_VERSION, AuditOperator(), CStr(ev(2)), ver, _
             SnapCreated(fresh, k), SnapUpdated(fresh, k), CStr(ev(6)), CStr(ev(7)), k, CStr(ev(1)), CStr(ev(8)), _
-            CStr(ev(4)), CStr(ev(3)), CStr(ev(5))) & vbCrLf
+            CStr(ev(4)), CStr(ev(3)), CStr(ev(5)), evId, CStr(ev(10))) & vbCrLf
     Next i
     If Not AppendUtf8NoBom(fso, p, text) Then GoTo Done                     ' 原因已由 AppendUtf8NoBom 写入 lastBaselineError
     Set base = fresh
@@ -4191,15 +4933,16 @@ End Function
 Private Function AuditAppend(ByRef base As Object, ByVal fso As Object, ByVal attachDir As String, ByVal key As String, _
                              ByVal archText As String, ByVal action As String, ByVal newHash As String, _
                              ByVal oldHash As String, ByVal note As String, ByVal cellRef As String, _
-                             ByVal dispText As String, ByVal srcText As String) As Boolean
+                             ByVal dispText As String, ByVal srcText As String, _
+                             Optional ByVal attId As String = "") As Boolean
     Dim evs As Collection
     Set evs = New Collection
-    AuditQueue base, evs, key, archText, action, newHash, oldHash, note, cellRef, dispText, srcText
+    AuditQueue base, evs, key, archText, action, newHash, oldHash, note, cellRef, dispText, srcText, attId
     AuditAppend = AuditFlush(fso, attachDir, evs, base)
 End Function
 
 ' 确保归档操作记录已登记 key（仅缺失时追加一条「归集」v1，不改既有版本/哈希）；
-' 哈希为空、已登记时不写（规格第十节：先查流水，已存在就不再写）
+' 哈希为空、已登记时不写（先查流水，已存在就不再写）
 Private Sub AuditEnsure(ByRef base As Object, ByVal evs As Collection, ByVal key As String, ByVal archText As String, _
                         ByVal h As String, ByVal note As String, ByVal cellRef As String, ByVal dispText As String, _
                         ByVal srcText As String)
@@ -4209,46 +4952,272 @@ Private Sub AuditEnsure(ByRef base As Object, ByVal evs As Collection, ByVal key
     AuditQueue base, evs, key, archText, "归集", h, "", note, cellRef, dispText, srcText
 End Sub
 
-' 取锁：独占创建 _history\RFsync.lock（已存在即失败）。锁文件超 AUDITLOCK_STALE_SEC 秒未更新视为陈旧、删除后重试；
-' 最多等 10 秒。失败返回 False，lastBaselineError 带原因
+' ---- 插入登记（契约 §3「登记引用」，v1.9.2）----
+' 为「文件插入」找可接续的登记：① 任一 ID 组当前哈希与源相同 → 复用该组（同内容不重复登记，
+' 与台账按内容键共享条目同口径）：该 arch 已归属本组（同 arch 多格）→ needEvent=False 不写事件；
+' 本次 arch 不同名 / 尚未归属 → needEvent=True，追加同 ID 的「别名登记引用」（同 ver/created/hash，
+' job_id 空——Re-Filing job 预检按 arch 找登记，缺别名会 REGISTRATION_REQUIRED）；② 该预期 arch 的
+' ID 组来源路径与本次相同（源文件已更新后重新插入）→ 接续该组（needEvent=True，版本按哈希接力 +1）。
+' 都不满足返回 ""（调用方生成新 UUID；arch 命中 legacy 组时由 AuditApplyEvent 以新 UUID 接续）
+Private Function AuditFindRegistrant(ByVal base As Object, ByVal key As String, ByVal h As String, _
+                                     ByVal srcP As String, ByRef needEvent As Boolean) As String
+    needEvent = True
+    Dim k As Variant, grp As String, seg() As String
+    For Each k In base.Keys
+        If Left$(CStr(k), 3) = "@g:" Then
+            grp = Mid$(CStr(k), 4)
+            If Left$(grp, 7) <> "legacy:" Then
+                seg = Split(base(CStr(k)), "|", 7)
+                If Len(seg(0)) > 0 Then
+                    If StrComp(seg(0), h, vbTextCompare) = 0 Then
+                        ' 同内容复用该组；只有「该 arch 已归属本组」才不写事件（同 arch 多格不重复）。
+                        ' 异名（或 arch 归属他组）必须追加同 ID 的别名登记引用，否则 Re-Filing 按新 arch
+                        ' 找不到登记（REGISTRATION_REQUIRED）；事件同 hash → 版本接力不升版、created 沿用
+                        If base.Exists("@m:" & key) Then
+                            needEvent = (StrComp(base("@m:" & key), grp, vbBinaryCompare) <> 0)
+                        Else
+                            needEvent = True
+                        End If
+                        AuditFindRegistrant = grp
+                        Exit Function
+                    End If
+                End If
+            End If
+        End If
+    Next k
+    grp = AuditGroupOf(base, key)
+    If Len(grp) > 0 Then
+        If Left$(grp, 7) <> "legacy:" Then
+            If base.Exists("@g:" & grp) Then
+                seg = Split(base("@g:" & grp), "|", 7)
+                If Len(srcP) > 0 Then
+                    If StrComp(seg(6), srcP, vbTextCompare) = 0 Then
+                        AuditFindRegistrant = grp      ' 同一来源重新登记（needEvent 保持 True）
+                        Exit Function
+                    End If
+                End If
+            End If
+        End If
+    End If
+End Function
+
+' Collection 不支持按下标赋值（coll(i) = v 报 424）——用「删了按原位插回」替换第 i 个元素（顺序不变）
+Private Sub CollReplace(ByVal c As Collection, ByVal i As Long, ByVal v As Variant)
+    c.Remove i
+    If i > c.Count Then
+        c.Add v                      ' 原末位：删后 i 已超出，直接追加即回原位
+    Else
+        c.Add v, , i                 ' 插到原第 i 位之前 = 回到原位置
+    End If
+End Sub
+
+' 文件插入成功后登记「登记引用」（契约 §3：attachment_id = 新 UUID；job_id = ""；ver = 1（新 ID）；
+' new = 初始源文件完整 SHA-256；arch = 预期名；src/cell = 当时真实来源和底稿位置）。整批一次持锁落盘；
+' 只有持久化成功才把 ID 回写进 items 第 5 元素（供台账投影）并返回 ""——失败时清空全部 ID、返回失败说明，
+' 调用方不得向用户显示「已登记」。目录引用 / 不存在的源本版不写合同事件（不得写空哈希冒充文件版本）。
+' items 元素：Array(单元格, 源路径, 预期 arch 名, 显示文字[, attachment_id])；第 5 元素由本过程回写
+Private Function AuditRegisterInserts(ByVal wb As Object, ByVal fso As Object, ByVal attachDir As String, _
+                                      ByVal items As Collection) As String
+    On Error GoTo Fail
+    If items Is Nothing Then Exit Function
+    If items.Count = 0 Then Exit Function
+    Dim baseStatus As Long, base As Object
+    Set base = AuditLoadEx(fso, attachDir, baseStatus)
+    If baseStatus = 2 Then
+        AuditRegisterInserts = "归档操作记录不可读（" & lastBaselineError & "），本次插入的登记引用未持久化"
+        Exit Function
+    End If
+    Dim evs As Collection
+    Set evs = New Collection
+    Dim i As Long, it As Variant, srcPath As String, archName As String, h As String, key As String
+    Dim attId As String, cellRef As String, skipList As String, srcP As String
+    Dim needEvent As Boolean, stage As String
+    For i = 1 To items.Count
+        it = items(i)
+        srcPath = CStr(it(1))
+        archName = CStr(it(2))
+        If fso.FileExists(srcPath) Then
+            stage = "hash"
+            h = HashFileCached(srcPath)
+            If Len(h) = 0 Then
+                skipList = skipList & "、" & fso.GetFileName(srcPath) & "（源文件哈希不可用）"
+            Else
+                key = LCase$(archName)
+                stage = "portable"
+                srcP = PortablePath(fso.GetAbsolutePathName(srcPath))
+                stage = "find"
+                attId = AuditFindRegistrant(base, key, h, srcP, needEvent)
+                stage = "uuid"
+                If Len(attId) = 0 Then attId = NewUuid()
+                If needEvent Then
+                    stage = "cellref"
+                    cellRef = wb.Name & "!" & it(0).Worksheet.Name & "!" & it(0).Address(False, False)
+                    stage = "queue"
+                    AuditQueue base, evs, key, archName, "登记引用", h, "", NOTE_REGISTER_INSERT, _
+                               cellRef, CStr(it(3)), srcP, attId
+                End If
+                If UBound(it) >= 4 Then
+                    it(4) = attId
+                    CollReplace items, i, it
+                End If
+            End If
+        End If
+    Next i
+    If evs.Count > 0 Then
+        If Not AuditFlush(fso, attachDir, evs, base) Then
+            For i = 1 To items.Count
+                it = items(i)
+                If UBound(it) >= 4 Then
+                    it(4) = ""
+                    CollReplace items, i, it
+                End If
+            Next i
+            AuditRegisterInserts = "登记引用未持久化（" & lastBaselineError & "）"
+            Exit Function
+        End If
+    End If
+    If Len(skipList) > 0 Then AuditRegisterInserts = "部分文件未登记（" & Mid$(skipList, 2) & "）"
+    Exit Function
+Fail:
+    AuditRegisterInserts = "登记引用未持久化（错误 " & Err.Number & "：" & Err.Description & "，阶段 " & stage & "）"
+End Function
+
+' 取锁（v1.9.4，M5 oracle 定稿：Win32 持句柄互斥，与 Re-Filing 同方案）：
+' CreateFileW(RFsync.lock, GENERIC_READ|GENERIC_WRITE|DELETE, share=0, OPEN_ALWAYS)——他人持句柄时
+' 打开即 sharing violation（等 100ms 重试，最多 10 秒失败关闭）；无活句柄的陈旧文件直接打开复用
+' （不按 60 秒强抢；60 秒仅诊断）。成功后截断重写 owner token（uuid无连字符|PID|时间），句柄存入
+' lockHeld（holdKey → Array(handle, token, depth)）持有到提交结束。本进程已持有同一把锁时只加
+' 重入深度、立即成功。进程崩溃/强杀由 OS 回收句柄，他人即可打开接任
 Private Function AuditLockAcquire(ByVal fso As Object, ByVal attachDir As String) As Boolean
     On Error Resume Next
-    Dim lp As String, f As Object, t0 As Date, ageSec As Long
+    Dim lp As String, holdKey As String
     lp = AuditLockPath(attachDir)
+    holdKey = LCase$(lp)
+    If lockHeld Is Nothing Then Set lockHeld = CreateObject("Scripting.Dictionary")
+    If lockHeld.Exists(holdKey) Then
+        Dim held As Variant
+        held = lockHeld(holdKey)
+        held(2) = CLng(held(2)) + 1
+        lockHeld(holdKey) = held
+        AuditLockAcquire = True                        ' 可重入：本线程已持锁
+        Exit Function
+    End If
+    If Not EnsureFolderDeep(fso, fso.GetParentFolderName(lp)) Then
+        lastBaselineError = "无法创建目录 " & fso.GetParentFolderName(lp)
+        Err.Clear
+        Exit Function
+    End If
+    Dim token As String
+    token = Replace(NewUuid(), "-", "") & "|" & GetCurrentProcessId() & "|" & IsoLocalNow()
+    If Len(token) < 8 Then token = "al" & Format$(Timer * 1000, "0") & "|" & GetCurrentProcessId() & "|" & IsoLocalNow()  ' CoCreateGuid 异常（On Error 吞掉）时的兜底 token，仍保证非空唯一
+    Const GENERIC_RW_DELETE As Long = &H80000000 Or &H40000000 Or &H10000   ' GENERIC_READ|GENERIC_WRITE|DELETE
+    Const OPEN_ALWAYS As Long = 4
+    Const FILE_ATTRIBUTE_NORMAL As Long = &H80
+    Const ERR_SHARING_VIOLATION As Long = 32
+    Const ERR_LOCK_VIOLATION As Long = 33
+    Dim gle As Long, t0 As Date, lastErr As String
+#If Win64 Then
+    Dim h As LongPtr
+#Else
+    Dim h As Long
+#End If
+    lastErr = ""
     t0 = Now
     Do
         Err.Clear
-        Set f = Nothing
-        Set f = fso.CreateTextFile(lp, False, False)      ' overwrite=False：已存在则报错
-        If Err.Number = 0 Then
-            f.Write "AttachLink v" & ATTACHLINK_VERSION & " " & IsoLocalNow() & " " & Environ$("USERNAME")
-            f.Close
-            If Err.Number = 0 Then
+        h = CreateFileW(StrPtr(lp), GENERIC_RW_DELETE, 0, 0, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0)
+        If h <> -1 And h <> 0 Then                     ' INVALID_HANDLE_VALUE(-1)；0 亦视为失败（防御）
+            If AuditLockWriteToken(h, token) Then
                 Err.Clear
+                lockHeld(holdKey) = Array(h, token, 1)
                 AuditLockAcquire = True
                 Exit Function
             End If
-            Err.Clear                                                   ' 写不进锁文件：当作没拿到，删除后重试
-            AuditLockRelease fso, attachDir
+            lastErr = "写入锁 token 失败（GetLastError=" & GetLastError() & "）"
+            CloseHandle h                              ' 写不进 token：不当持有，关句柄后重试
         Else
-            Err.Clear
-            If fso.FileExists(lp) Then
-                ageSec = DateDiff("s", fso.GetFile(lp).DateLastModified, Now)
-                If ageSec > AUDITLOCK_STALE_SEC Or ageSec < -AUDITLOCK_STALE_SEC Then
-                    fso.DeleteFile lp, True                             ' 陈旧锁：打破
-                    Err.Clear
-                End If
+            gle = GetLastError()
+            If gle = ERR_SHARING_VIOLATION Or gle = ERR_LOCK_VIOLATION Then
+                lastErr = "锁正被其他进程持有（sharing/lock violation，GetLastError=" & gle & "）"
+            Else
+                lastErr = "打开锁文件失败（GetLastError=" & gle & "）"
             End If
         End If
         If DateDiff("s", t0, Now) >= 10 Then Exit Do                  ' 等 10 秒仍拿不到锁
         Sleep 100
     Loop
-    lastBaselineError = "归档操作记录正被其他程序写入（" & AUDITLOCK_FILE & " 已存在且未超时），等待 10 秒未获得写入锁，本次未写入"
+    lastBaselineError = "归档操作记录正被其他程序写入（" & AUDITLOCK_FILE & " 被持有），等待 10 秒未获得写入锁，本次未写入（" & lastErr & "；" & lp & "）"
 End Function
 
+' 独占句柄内重写 owner token（截断到 0 → 写 → SetEndOfFile 去尾 → flush）。token 为纯 ASCII，
+' 按 ANSI 字节写入（与 Re-Filing 的 UTF-8 编码对 ASCII 等价）
+#If Win64 Then
+Private Function AuditLockWriteToken(ByVal h As LongPtr, ByVal token As String) As Boolean
+#Else
+Private Function AuditLockWriteToken(ByVal h As Long, ByVal token As String) As Boolean
+#End If
+    On Error Resume Next
+    Dim b() As Byte, written As Long, ok As Boolean
+    b = StrConv(token, vbFromUnicode)
+    SetFilePointer h, 0, 0, 0                          ' FILE_BEGIN
+    ok = (WriteFile(h, VarPtr(b(0)), UBound(b) + 1, written, 0) <> 0) And (written = UBound(b) + 1)
+    If ok Then ok = (SetEndOfFile(h) <> 0)
+    If ok Then ok = (FlushFileBuffers(h) <> 0)
+    AuditLockWriteToken = ok
+    Err.Clear
+End Function
+
+' 独占句柄内读回 token（读不了/空 → ""）
+#If Win64 Then
+Private Function AuditLockReadToken(ByVal h As LongPtr) As String
+#Else
+Private Function AuditLockReadToken(ByVal h As Long) As String
+#End If
+    On Error Resume Next
+    Dim b(0 To 255) As Byte, got As Long, s As String
+    SetFilePointer h, 0, 0, 0                          ' FILE_BEGIN
+    If ReadFile(h, VarPtr(b(0)), 256, got, 0) = 0 Then Exit Function
+    If got > 0 Then
+        s = StrConv(b, vbUnicode)                      ' ANSI 字节 → Unicode（token 纯 ASCII）
+        AuditLockReadToken = Left$(s, got)
+    End If
+    Err.Clear
+End Function
+
+' 放锁：只减本进程的重入深度；归零且句柄内读回的 token 与本进程持有记录一致时，在句柄仍独占的
+' 情况下 SetFileInformationByHandle(FileDispositionInfo, DeleteFile=True) 标记删除、再 CloseHandle
+' ——删除随最后一个句柄关闭生效，绝不可能删到他人新建的锁；禁止 CloseHandle 后再 DeleteFile。
+' token 不符或标记删除失败都不假装成功（原因记入 lastBaselineError），但句柄照常关闭释放互斥
 Private Sub AuditLockRelease(ByVal fso As Object, ByVal attachDir As String)
     On Error Resume Next
-    fso.DeleteFile AuditLockPath(attachDir), True
+    If lockHeld Is Nothing Then Exit Sub
+    Dim holdKey As String, held As Variant
+    holdKey = LCase$(AuditLockPath(attachDir))
+    If Not lockHeld.Exists(holdKey) Then Exit Sub
+    held = lockHeld(holdKey)
+    If CLng(held(2)) > 1 Then
+        held(2) = CLng(held(2)) - 1
+        lockHeld(holdKey) = held
+        Exit Sub
+    End If
+    lockHeld.Remove holdKey
+    Dim token As String, disp As Byte
+#If Win64 Then
+    Dim h As LongPtr
+#Else
+    Dim h As Long
+#End If
+    h = held(0)
+    token = CStr(held(1))
+    If StrComp(AuditLockReadToken(h), token, vbBinaryCompare) = 0 Then
+        disp = 1                                       ' FILE_DISPOSITION_INFO.DeleteFile = TRUE
+        If SetFileInformationByHandle(h, 4, disp, 1) = 0 Then   ' FileDispositionInfo = 4
+            lastBaselineError = "锁释放时标记删除失败（GetLastError=" & GetLastError() & "）；锁文件将残留为无主的陈旧文件，下次写入直接复用"
+        End If
+    Else
+        lastBaselineError = "锁释放时句柄内 token 与持有记录不符；未标记删除，仅关闭句柄"
+    End If
+    CloseHandle h
     Err.Clear
 End Sub
 
@@ -4288,19 +5257,39 @@ Private Function JStr(ByVal s As String) As String
     JStr = """" & JsonEscape(s) & """"
 End Function
 
-' 一行事件：15 字段，顺序与规格第三节一致，分隔符 ", " 与 ": " 与 json.dumps 默认相同
+' 随机 UUID（契约 §2：新附件身份用 Windows CoCreateGuid，不用 Scriptlet.TypeLib；小写、带连字符）
+Private Function NewUuid() As String
+    Dim g As AL_GUID, hr As Long, i As Long, s As String
+    hr = CoCreateGuid(g)
+    If hr <> 0 Then Err.Raise vbObjectError + 592, "NewUuid", "CoCreateGuid 失败（HRESULT " & hr & "）"
+    s = Right$("00000000" & Hex$(g.Data1), 8) & "-" & _
+        Right$("0000" & Hex$(g.Data2), 4) & "-" & _
+        Right$("0000" & Hex$(g.Data3), 4) & "-"
+    For i = 0 To 1
+        s = s & Right$("00" & Hex$(g.Data4(i)), 2)
+    Next i
+    s = s & "-"
+    For i = 2 To 7
+        s = s & Right$("00" & Hex$(g.Data4(i)), 2)
+    Next i
+    NewUuid = LCase$(s)
+End Function
+
+' 一行事件：17 字段，顺序 = 旧 15 字段 + attachment_id + job_id（契约 §2），分隔符与 json.dumps 默认相同
 Private Function AuditLine(ByVal at As String, ByVal tool As String, ByVal byWhom As String, ByVal action As String, _
                            ByVal ver As Long, ByVal created As String, ByVal updated As String, _
                            ByVal cellRef As String, ByVal dispText As String, ByVal arch As String, _
                            ByVal archText As String, ByVal srcText As String, ByVal oldH As String, _
-                           ByVal newH As String, ByVal note As String) As String
+                           ByVal newH As String, ByVal note As String, ByVal attId As String, _
+                           ByVal jobId As String) As String
     AuditLine = "{" & _
         """at"": " & JStr(at) & ", ""tool"": " & JStr(tool) & ", ""by"": " & JStr(byWhom) & _
         ", ""action"": " & JStr(action) & ", ""ver"": " & Trim$(Str$(ver)) & _
         ", ""created"": " & JStr(created) & ", ""updated"": " & JStr(updated) & _
         ", ""cell"": " & JStr(cellRef) & ", ""display"": " & JStr(dispText) & _
         ", ""arch"": " & JStr(arch) & ", ""arch_text"": " & JStr(archText) & ", ""src"": " & JStr(srcText) & _
-        ", ""old"": " & JStr(oldH) & ", ""new"": " & JStr(newH) & ", ""note"": " & JStr(note) & "}"
+        ", ""old"": " & JStr(oldH) & ", ""new"": " & JStr(newH) & ", ""note"": " & JStr(note) & _
+        ", ""attachment_id"": " & JStr(attId) & ", ""job_id"": " & JStr(jobId) & "}"
 End Function
 
 ' 追加 UTF-8（无 BOM）文本：VBA 原生二进制追加（Put 到文件末尾），不重写既有内容。
@@ -4710,6 +5699,7 @@ Fail:
     On Error Resume Next
     If Len(tmp) > 0 Then fso.DeleteFile tmp, True
     LedgerSave = False
+    Err.Clear                                             ' 失败原因已入 lastLedgerError，不留 Err 给调用方误判
 End Function
 
 ' 台账文件所在目录（<附件夹>\_history）
@@ -4859,22 +5849,35 @@ Private Function LedgerHasCellAt(ByVal ledger As Object, ByVal wbName As String,
 End Function
 
 ' 从台账移除某一格的登记：撤 refs（refs 空的条目随 LedgerDropRef 一并删除）、删格子节点。
-' 台账读不了/写不了时返回 False 并给原因（链接已移除；残留登记由归档端按 at 对账清理）
+' 「读 → 合并 → 写」整段在共同锁（RFsync.lock）内完成（v1.9.3：锁内重读，坏台账失败关闭）。
+' 台账读不了/写不了/拿不到锁时返回 False 并给原因（链接已移除；残留登记由归档端按 at 对账清理）
 Private Function LedgerRemoveCell(ByVal fso As Object, ByVal wb As Object, ByVal at As String, ByRef errText As String) As Boolean
     On Error GoTo Fail
     errText = ""
-    Dim attachDir As String, p As String, root As Object
+    Dim attachDir As String, p As String, root As Object, locked As Boolean
+    locked = False
     attachDir = fso.GetAbsolutePathName(wb.Path & "\" & ATTACH_FOLDER_NAME)
     p = LedgerPath(attachDir)
-    Set root = LedgerLoad(fso, p, wb.Path)
+    If Not EnsureFolderDeep(fso, fso.GetParentFolderName(p)) Then
+        errText = "无法创建目录 " & fso.GetParentFolderName(p)
+        Err.Clear
+        Exit Function
+    End If
+    If Not AuditLockAcquire(fso, attachDir) Then
+        errText = lastBaselineError
+        Exit Function
+    End If
+    locked = True
+    Set root = LedgerLoad(fso, p, wb.Path)              ' 锁内重读
     If root Is Nothing Then
         errText = lastLedgerError
+        AuditLockRelease fso, attachDir
         Exit Function
     End If
     Dim doc As Object, cellNode As Object
     Set doc = LedgerFindDoc(ObjColl(root, "docs"), wb.Name)
     If doc Is Nothing Then
-        LedgerRemoveCell = True: Exit Function          ' 无登记视为已清
+        LedgerRemoveCell = True: AuditLockRelease fso, attachDir: Exit Function   ' 无登记视为已清
     End If
     Dim cells As Collection, i As Long, v As Variant, found As Boolean
     Set cells = ObjColl(doc, "cells")
@@ -4889,26 +5892,32 @@ Private Function LedgerRemoveCell(ByVal fso As Object, ByVal wb As Object, ByVal
         End If
     Next i
     If Not found Then
-        LedgerRemoveCell = True: Exit Function          ' 无登记视为已清
+        LedgerRemoveCell = True: AuditLockRelease fso, attachDir: Exit Function   ' 无登记视为已清
     End If
     LedgerForgetCell root, cellNode, at                 ' 撤 refs（refs 空的条目一并删除）
     cells.Remove i
     If Not LedgerSave(fso, p, root, wb.Path) Then
         errText = lastLedgerError
+        AuditLockRelease fso, attachDir
         Exit Function
     End If
+    AuditLockRelease fso, attachDir
     LedgerRemoveCell = True
     Exit Function
 Fail:
     errText = "错误 " & Err.Number & "：" & Err.Description
     LedgerRemoveCell = False
+    If locked Then AuditLockRelease fso, attachDir
 End Function
 
 ' 把「cell 上的链接 ← 原始源 srcPath（附件副本 archName、显示文字 disp）」并进台账（规格第 7 节）。
 ' 先取齐源文件签名再动树：签名取不到时树保持原样、返回 False 并说明是哪一条。
+' attId（v1.9.2，契约 §1/§2）：登记引用持久化成功后的 attachment_id，作投影写进 item/cell；
+' 空 = 不写该键（目录引用、直接台账登记等无 ID 场景）
 Private Function LedgerRegister(ByVal root As Object, ByVal fso As Object, ByVal wb As Object, ByVal cell As Object, _
                                 ByVal srcPath As String, ByVal archName As String, ByVal disp As String, _
-                                ByVal attachDir As String, ByRef errText As String) As Boolean
+                                ByVal attachDir As String, ByRef errText As String, _
+                                Optional ByVal attId As String = "") As Boolean
     On Error GoTo Fail
     errText = ""
     Dim docs As Collection, items As Collection, doc As Object, cellNode As Object, it As Object
@@ -4959,6 +5968,9 @@ Private Function LedgerRegister(ByVal root As Object, ByVal fso As Object, ByVal
     If inArchive Then
         stage = "清外部源"
         LedgerForgetCell root, cellNode, at
+        On Error Resume Next
+        cellNode.Remove "attachment_id"             ' 改指附件夹内文件：外部登记投影随之撤下
+        On Error GoTo Fail
     Else
         stage = "定位条目"
         Set it = LedgerFindItem(root, fso, key, srcPath)
@@ -4984,10 +5996,12 @@ Private Function LedgerRegister(ByVal root As Object, ByVal fso As Object, ByVal
         it("arch") = archName
         it("kind") = IIf(isDir, "dir", "file")
         it("status") = "active"
+        If Len(attId) > 0 Then it("attachment_id") = attId      ' attachment_id 投影（契约 §2，附加在既有键之后）
         cellNode("source") = key
     End If
     cellNode("arch") = archName
     cellNode("display") = disp
+    If Len(attId) > 0 Then cellNode("attachment_id") = attId
     LedgerRegister = True
     Exit Function
 Fail:
@@ -4997,6 +6011,9 @@ End Function
 
 ' 一批「刚建立的链接 → 原始源」并入台账（读 → 合并 → 写，整批只落盘一次）。
 ' items：Collection，元素为 Array(链接所在单元格, 原始源路径, 附件副本文件名, 显示文字)。
+' 共同锁契约（v1.9.3）：大文件哈希/签名在锁外预取（HashFileCached 缓存预热），
+' 「读台账 → 合并 → 写回」整段在共同锁（RFsync.lock）内完成——锁内重读，不拿锁外读到的旧树直接写，
+' 坏台账失败关闭（不当空台账覆盖）。与 AuditFlush 嵌套时经锁的可重入不会死锁。
 ' 返回 True = 全部登记；False 时 failNote 带原因（调用方如实提示，链接不受影响）
 Private Function LedgerWriteBatch(ByVal wb As Object, ByVal fso As Object, ByVal attachDir As String, _
                                   ByVal items As Collection, ByRef failNote As String) As Boolean
@@ -5007,17 +6024,48 @@ Private Function LedgerWriteBatch(ByVal wb As Object, ByVal fso As Object, ByVal
         LedgerWriteBatch = True
         Exit Function
     End If
+    ' 锁外预取：源文件哈希与签名（大文件计算不占用共同锁；LedgerRegister 内经缓存命中）
+    Dim itPre As Variant
+    For Each itPre In items
+        If fso.FileExists(CStr(itPre(1))) Then
+            If Not IsSubPathOf(fso.GetAbsolutePathName(CStr(itPre(1))), attachDir) Then
+                HashFileCached CStr(itPre(1))
+                Dim szPre As String, mtPre As String
+                FileSig CStr(itPre(1)), szPre, mtPre
+            End If
+        End If
+    Next itPre
     Dim p As String, root As Object, it As Variant, recErr As String, skipped As Long, skipList As String
+    Dim locked As Boolean
+    locked = False
     p = LedgerPath(attachDir)
-    Set root = LedgerLoad(fso, p, wb.Path)
+    If Not EnsureFolderDeep(fso, fso.GetParentFolderName(p)) Then
+        failNote = "无法创建目录 " & fso.GetParentFolderName(p)
+        LedgerWriteBatch = False
+        Err.Clear
+        Exit Function
+    End If
+    If Not AuditLockAcquire(fso, attachDir) Then
+        failNote = lastBaselineError
+        LedgerWriteBatch = False
+        Exit Function
+    End If
+    locked = True
+    Set root = LedgerLoad(fso, p, wb.Path)          ' 锁内重读：以磁盘最新为准合并
     If root Is Nothing Then
         failNote = lastLedgerError
         LedgerWriteBatch = False
+        AuditLockRelease fso, attachDir
         Exit Function
     End If
     For Each it In items
         recErr = ""
-        If Not LedgerRegister(root, fso, wb, it(0), CStr(it(1)), CStr(it(2)), CStr(it(3)), attachDir, recErr) Then
+        Dim itAttId As String
+        itAttId = ""
+        If IsArray(it) Then
+            If UBound(it) >= 4 Then itAttId = CStr(it(4))     ' attachment_id 投影（AuditRegisterInserts 回写）
+        End If
+        If Not LedgerRegister(root, fso, wb, it(0), CStr(it(1)), CStr(it(2)), CStr(it(3)), attachDir, recErr, itAttId) Then
             skipped = skipped + 1
             skipList = skipList & "、" & recErr
         End If
@@ -5025,13 +6073,16 @@ Private Function LedgerWriteBatch(ByVal wb As Object, ByVal fso As Object, ByVal
     If skipped = items.Count Then
         failNote = skipped & " 条未能登记（" & Mid$(skipList, 2) & "），台账未改动"
         LedgerWriteBatch = False
+        AuditLockRelease fso, attachDir
         Exit Function
     End If
     If Not LedgerSave(fso, p, root, wb.Path) Then
         failNote = lastLedgerError
         LedgerWriteBatch = False
+        AuditLockRelease fso, attachDir
         Exit Function
     End If
+    AuditLockRelease fso, attachDir
     If skipped > 0 Then
         failNote = skipped & " 条未能登记（" & Mid$(skipList, 2) & "），其余已写入"
         LedgerWriteBatch = False
@@ -5042,6 +6093,7 @@ Private Function LedgerWriteBatch(ByVal wb As Object, ByVal fso As Object, ByVal
 Fail:
     failNote = "错误 " & Err.Number & "：" & Err.Description
     LedgerWriteBatch = False
+    If locked Then AuditLockRelease fso, attachDir    ' 只放本次拿到的锁（外层持锁时的失败不得减外层深度）
 End Function
 
 ' 为 targetCell 上刚建立的链接登记一条台账（界面包装与自动化直调）。srcPath 是原始源文件或源文件夹，
@@ -5092,6 +6144,151 @@ End Function
 ' 测试/诊断入口（纯函数，不读写文件）：可移植路径规则（见 PortablePath）
 Public Function AttachLink_TestPortablePath(ByVal p As String) As String
     AttachLink_TestPortablePath = PortablePath(p)
+End Function
+
+' 测试入口（仅测试脚本使用）：共同锁可重入与 owner 校验演练（v1.9.3）。
+' 返回 "ok" 或第一个不符项的说明。步骤：两次 Acquire（第二次应重入立即成功）→ 锁文件在 →
+' 第一次 Release（深度未归零，锁文件必须还在）→ 第二次 Release（归零且 owner 相符，锁文件应删）→
+' 放一个他人 token 的锁文件，本进程 Release（未持有）不得删除它
+Public Function AttachLink_TestLockReentrant(ByVal attachDir As String) As String
+    On Error GoTo Fail
+    Dim fso As Object, lp As String
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    lp = AuditLockPath(attachDir)
+    EnsureFolderDeep fso, fso.GetParentFolderName(lp)
+    If lockHeld Is Nothing Then Set lockHeld = CreateObject("Scripting.Dictionary")
+    If lockHeld.Exists(LCase$(lp)) Then AttachLink_TestLockReentrant = "前置失败：锁已被本会话持有": Exit Function
+    If fso.FileExists(lp) Then AttachLink_TestLockReentrant = "前置失败：锁文件已存在": Exit Function
+    If Not AuditLockAcquire(fso, attachDir) Then AttachLink_TestLockReentrant = "第一次取锁失败：" & lastBaselineError: Exit Function
+    If Not AuditLockAcquire(fso, attachDir) Then AttachLink_TestLockReentrant = "重入取锁失败（不应等待/失败）": AuditLockRelease fso, attachDir: Exit Function
+    If Not fso.FileExists(lp) Then AttachLink_TestLockReentrant = "持锁期间锁文件不存在": GoTo CleanFail
+    AuditLockRelease fso, attachDir
+    If Not fso.FileExists(lp) Then AttachLink_TestLockReentrant = "深度未归零时锁文件被提前删除": GoTo CleanFail
+    AuditLockRelease fso, attachDir
+    If fso.FileExists(lp) Then AttachLink_TestLockReentrant = "深度归零且 owner 相符时锁文件未删除": GoTo CleanFail
+    ' 他人锁：内容不是本进程的 token，Release（未持有记录）不得删除
+    Dim f As Object
+    Set f = fso.CreateTextFile(lp, True, False)
+    f.Write "0123456789abcdef0123456789abcdef|99999|2000-01-01T00:00:00"
+    f.Close
+    AuditLockRelease fso, attachDir
+    If Not fso.FileExists(lp) Then AttachLink_TestLockReentrant = "非 owner 的 Release 删除了他人锁文件": Exit Function
+    fso.DeleteFile lp, True
+    AttachLink_TestLockReentrant = "ok"
+    Exit Function
+CleanFail:
+    On Error Resume Next
+    Do While lockHeld.Exists(LCase$(lp))               ' 逐层放锁（含关闭句柄），不直接删持有记录
+        AuditLockRelease fso, attachDir
+    Loop
+    If fso.FileExists(lp) Then fso.DeleteFile lp, True
+    Exit Function
+Fail:
+    AttachLink_TestLockReentrant = "错误 " & Err.Number & "：" & Err.Description
+End Function
+
+' 测试入口（仅测试脚本使用）：持锁不释放（跨语言 owner 测试用——外部随后以错误 token 尝试释放，
+' 必须失败且锁文件保留；share=0 时外部甚至读不开锁文件）。返回 "ok|<token>" 或失败原因
+' 测试入口（仅测试脚本使用）：走真实 ReFilingCreateJob 生成 RFjob（M2：attachment_ids 从当前
+' audit 登记快照收集）。成功返回 "ok|<job路径>"，失败返回原因
+Public Function AttachLink_TestCreateJob(ByVal rootDir As String, ByVal attachDir As String) As String
+    On Error GoTo Fail
+    Dim fso As Object, errText As String, p As String
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    p = ReFilingCreateJob(fso, rootDir, attachDir, errText)
+    If Len(p) > 0 Then
+        AttachLink_TestCreateJob = "ok|" & p
+    Else
+        AttachLink_TestCreateJob = "失败：" & errText
+    End If
+    Exit Function
+Fail:
+    AttachLink_TestCreateJob = "错误 " & Err.Number & "：" & Err.Description
+End Function
+
+Public Function AttachLink_TestLockHold(ByVal attachDir As String) As String
+    On Error GoTo Fail
+    Dim fso As Object
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    EnsureFolderDeep fso, attachDir & "\" & LEDGER_DIR
+    If AuditLockAcquire(fso, attachDir) Then
+        Dim held As Variant
+        held = lockHeld(LCase$(AuditLockPath(attachDir)))
+        AttachLink_TestLockHold = "ok|" & CStr(held(1))
+    Else
+        AttachLink_TestLockHold = "取锁失败：" & lastBaselineError
+    End If
+    Exit Function
+Fail:
+    AttachLink_TestLockHold = "错误 " & Err.Number & "：" & Err.Description
+End Function
+
+' 测试入口（仅测试脚本使用）：释放 AttachLink_TestLockHold 持有的锁。返回 "ok" 或失败原因
+Public Function AttachLink_TestLockReleaseHeld(ByVal attachDir As String) As String
+    On Error GoTo Fail
+    Dim fso As Object
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    AuditLockRelease fso, attachDir
+    If CreateObject("Scripting.FileSystemObject").FileExists(AuditLockPath(attachDir)) Then
+        AttachLink_TestLockReleaseHeld = "释放后锁文件仍在"
+    Else
+        AttachLink_TestLockReleaseHeld = "ok"
+    End If
+    Exit Function
+Fail:
+    AttachLink_TestLockReleaseHeld = "错误 " & Err.Number & "：" & Err.Description
+End Function
+
+' 测试入口（仅测试脚本使用）：竞争演练——连续 n 次取锁/放锁（与并行运行的 Re-Filing 侧
+' rf_sync_lock 循环互抢同一把锁）。任一次取锁失败即返回 "fail:…"，全部完成返回 "ok:<n>"
+Public Function AttachLink_TestLockLoop(ByVal attachDir As String, ByVal n As Long) As String
+    On Error GoTo Fail
+    Dim fso As Object, i As Long
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    EnsureFolderDeep fso, attachDir & "\" & LEDGER_DIR
+    For i = 1 To n
+        If Not AuditLockAcquire(fso, attachDir) Then
+            AttachLink_TestLockLoop = "fail:第 " & i & " 次取锁失败：" & lastBaselineError
+            Exit Function
+        End If
+        AuditLockRelease fso, attachDir
+    Next i
+    AttachLink_TestLockLoop = "ok:" & n
+    Exit Function
+Fail:
+    AttachLink_TestLockLoop = "fail:错误 " & Err.Number & "：" & Err.Description
+End Function
+
+' 测试入口（仅测试脚本使用）：父快照复核（v1.9.3）——排队一条「归集」事件后，模拟第三方在落盘前
+' 对同一 arch 追加了异哈希事件，AuditFlush 必须失败关闭（不静默接着写）。
+' 返回 "blocked:" & 原因 = 符合预期；否则为不符项说明
+Public Function AttachLink_TestFlushStaleParent(ByVal attachDir As String, ByVal key As String, ByVal thirdHash As String) As String
+    On Error GoTo Fail
+    Dim fso As Object
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    EnsureFolderDeep fso, attachDir & "\" & LEDGER_DIR
+    Dim st As Long, base As Object, evs As Collection
+    Set base = AuditLoadEx(fso, attachDir, st)
+    If st = 2 Then AttachLink_TestFlushStaleParent = "前置失败：记录不可读": Exit Function
+    Set evs = New Collection
+    AuditQueue base, evs, LCase$(key), key, "归集", String$(64, "a"), "", "（父快照测试）", "", "", ""
+    ' 第三方插队：同 arch、异哈希、另一个 ID 的合法事件行直接落盘（绕过本进程快照）
+    Dim thirdLine As String, at As String
+    at = IsoLocalNow()
+    thirdLine = AuditLine(at, "Re-Filing test", "tester", "归集", 1, at, at, "", "", LCase$(key), key, "", "", _
+                          LCase$(thirdHash), "（第三方插队）", Replace(NewUuid(), "-", ""), "") & vbCrLf
+    If Not AppendUtf8NoBom(fso, AuditPath(attachDir), thirdLine) Then
+        AttachLink_TestFlushStaleParent = "前置失败：第三方行写入失败"
+        Exit Function
+    End If
+    If AuditFlush(fso, attachDir, evs, base) Then
+        AttachLink_TestFlushStaleParent = "父快照已变但仍写入成功（应失败关闭）"
+    Else
+        AttachLink_TestFlushStaleParent = "blocked:" & lastBaselineError
+    End If
+    Exit Function
+Fail:
+    AttachLink_TestFlushStaleParent = "错误 " & Err.Number & "：" & Err.Description
 End Function
 
 ' 源文件签名：字节数与修改时间（浮点秒，UTC，与 Python os.stat 的 st_mtime 同源）。一次 GetFileAttributesExW
@@ -6011,10 +7208,11 @@ End Function
 
 ' 执行一个候选：源已更新 → 源文件经同目录临时文件校验后安全替换副本，再追加「受控替换」（old = 记录里的旧哈希、
 ' new = 源文件当前哈希、note 注明来源）；待登记 → 不动文件，追加「只登记更替」（old == new == 副本哈希）。
-' 版本按归档操作记录的哈希接力规则算（AuditFlush），不再无条件 +1。记录写成功后才原地更新台账条目。
+' 版本按归档操作记录的哈希接力规则算（AuditFlush），不再无条件 +1。记录写成功后把台账条目更新记进
+' updates（Array(arch名, oldHash, newHash, srcPath)），由 SyncCoreInner 在共同锁内重读台账后统一应用落盘。
 ' 返回 "ok" 或「失败：…」
 Private Function SyncOne(ByVal fso As Object, ByVal attachDir As String, ByRef base As Object, _
-                         ByVal items As Collection, ByRef it As Variant) As String
+                         ByVal updates As Collection, ByRef it As Variant) As String
     On Error GoTo Fail
     Dim copyPath As String, srcPath As String, kind As Long, key As String, newHash As String, oldHash As String
     copyPath = CStr(it(0))
@@ -6080,32 +7278,43 @@ Private Function SyncOne(ByVal fso As Object, ByVal attachDir As String, ByRef b
         End If
         Exit Function
     End If
-    ' 台账条目：原地更新 hash / size / mtime / synced（key、recorded 不变）。条目的哈希可能是旧值（AttachLink 登记）
-    ' 也可能是新值（Re-Filing 同步时已更新），两种都认
-    Dim j As Long, v As Variant, itm As Object, sizeText As String, mtimeText As String
-    For j = 1 To items.Count
-        CollGet items, j, v
-        If VarType(v) = vbObject Then
-            Set itm = v
-            If StrComp(JsonStr(JsonGet(itm, "arch")), CStr(it(3)), vbTextCompare) = 0 Then
-                If StrComp(JsonStr(JsonGet(itm, "hash")), oldHash, vbTextCompare) = 0 Or _
-                   StrComp(JsonStr(JsonGet(itm, "hash")), newHash, vbTextCompare) = 0 Then
-                    If FileSig(srcPath, sizeText, mtimeText) Then
-                        itm("size") = Array(sizeText)
-                        itm("mtime") = Array(mtimeText)
-                    End If
-                    itm("hash") = newHash
-                    itm("synced") = IsoLocalNow()
-                    itm("status") = "active"
-                End If
-            End If
-        End If
-    Next j
+    ' 台账条目更新登记进 updates（hash / size / mtime / synced 由 LedgerApplySyncUpdates 在共同锁内
+    ' 重读台账后统一应用；key、recorded 不变）。条目的哈希可能是旧值（AttachLink 登记）
+    ' 也可能是新值（Re-Filing 同步时已更新），两种都认（应用端判）
+    updates.Add Array(CStr(it(3)), oldHash, newHash, srcPath)
     SyncOne = "ok"
     Exit Function
 Fail:
     SyncOne = "失败：" & Err.Description
 End Function
+
+' 共同锁内把同步产生的条目更新应用到（锁内重读的）台账树：按 arch 名 + 旧/新哈希匹配条目，
+' 原地更新 hash / size / mtime / synced / status（与 Re-Filing 同步时的条目更新同口径）
+Private Sub LedgerApplySyncUpdates(ByVal root As Object, ByVal updates As Collection)
+    Dim items As Collection, u As Variant, j As Long, v As Variant, itm As Object
+    Dim sizeText As String, mtimeText As String
+    Set items = ObjColl(root, "items")
+    For Each u In updates
+        For j = 1 To items.Count
+            CollGet items, j, v
+            If VarType(v) = vbObject Then
+                Set itm = v
+                If StrComp(JsonStr(JsonGet(itm, "arch")), CStr(u(0)), vbTextCompare) = 0 Then
+                    If StrComp(JsonStr(JsonGet(itm, "hash")), CStr(u(1)), vbTextCompare) = 0 Or _
+                       StrComp(JsonStr(JsonGet(itm, "hash")), CStr(u(2)), vbTextCompare) = 0 Then
+                        If FileSig(CStr(u(3)), sizeText, mtimeText) Then
+                            itm("size") = Array(sizeText)
+                            itm("mtime") = Array(mtimeText)
+                        End If
+                        itm("hash") = CStr(u(2))
+                        itm("synced") = IsoLocalNow()
+                        itm("status") = "active"
+                    End If
+                End If
+            End If
+        Next j
+    Next u
+End Sub
 
 ' 源文件更新同步核心（无对话框，供界面包装与自动化直调）。
 ' apply = 0（默认）：只比对，返回候选清单文本，不改动任何文件；
@@ -6164,20 +7373,14 @@ Private Function SyncCoreInner(ByVal wb As Object, ByVal apply As Long) As Strin
         SyncCoreInner = SyncPlanText(cands, staleCnt, unavailCnt, note)
         Exit Function
     End If
-    Dim p As String, root As Object
+    Dim p As String, updates As Collection
     p = LedgerPath(attachDir)
-    Set root = LedgerLoad(fso, p, wb.Path)
-    If root Is Nothing Then
-        SyncCoreInner = "失败：源文件台账无法读取（" & lastLedgerError & "），未做任何改动"
-        Exit Function
-    End If
-    Dim items As Collection
-    Set items = ObjColl(root, "items")
+    Set updates = New Collection
     Dim i As Long, it As Variant, res As String, doneCnt As Long, failCnt As Long, failList As String, lines As String
     For i = 1 To cands.Count
         it = cands(i)
         Progress "同步源文件更新 " & i & "/" & cands.Count & "：" & CStr(it(3))
-        res = SyncOne(fso, attachDir, base, items, it)
+        res = SyncOne(fso, attachDir, base, updates, it)
         If Left$(res, 3) = "失败：" Then
             failCnt = failCnt + 1
             failList = failList & "  " & CStr(it(3)) & "：" & Mid$(res, 4) & vbCrLf
@@ -6194,9 +7397,23 @@ Private Function SyncCoreInner(ByVal wb As Object, ByVal apply As Long) As Strin
     Application.StatusBar = False
     On Error GoTo Fail
     Dim persistNote As String
-    If doneCnt > 0 Then
-        If Not LedgerSave(fso, p, root, wb.Path) Then
-            persistNote = vbCrLf & "■ 源文件台账写入失败（" & lastLedgerError & "）。"
+    If updates.Count > 0 Then
+        ' 台账持久化（v1.9.3）：「读 → 合并 → 写」整段在共同锁内——锁内重读最新台账再应用条目更新，
+        ' 不拿执行前的旧树覆盖他人写入；大文件复制/替换已在锁外完成，锁只包短元数据提交
+        If Not AuditLockAcquire(fso, attachDir) Then
+            persistNote = vbCrLf & "■ 源文件台账写入失败（" & lastBaselineError & "）。"
+        Else
+            Dim root As Object
+            Set root = LedgerLoad(fso, p, wb.Path)
+            If root Is Nothing Then
+                persistNote = vbCrLf & "■ 源文件台账写入失败（" & lastLedgerError & "）。"
+            Else
+                LedgerApplySyncUpdates root, updates
+                If Not LedgerSave(fso, p, root, wb.Path) Then
+                    persistNote = vbCrLf & "■ 源文件台账写入失败（" & lastLedgerError & "）。"
+                End If
+            End If
+            AuditLockRelease fso, attachDir
         End If
     End If
     SyncCoreInner = "已同步 " & doneCnt & " 个附件（受控替换：链接地址不变、归档操作记录里已记下版本与更替时间，未另存副本）：" & lines & _

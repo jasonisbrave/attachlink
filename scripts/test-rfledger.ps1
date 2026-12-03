@@ -92,7 +92,9 @@ function Assert-ByteFormat($log, $label) {
 }
 function Assert-Item($it, [string]$src, [string]$arch, [string[]]$refs, $label) {
     if ($null -eq $it) { Check $false "$label：找不到条目"; return }
-    Check (($it.PSObject.Properties.Name -join ',') -eq 'key,recorded,refs,path,hash,size,mtime,synced,arch,kind,status') "$label：条目字段顺序"
+    $itNames = $it.PSObject.Properties.Name -join ','
+    Check (($itNames -eq 'key,recorded,refs,path,hash,size,mtime,synced,arch,kind,status') -or `
+           ($itNames -eq 'key,recorded,refs,path,hash,size,mtime,synced,arch,kind,status,attachment_id')) "$label：条目字段顺序（attachment_id 仅可追加在末尾）"
     Check ($it.key -ceq (Sha $src)) "$label：key = 首次登记的 SHA-256"
     Check ($it.hash -ceq (Sha $src)) "$label：hash = 源文件当前 SHA-256"
     Check ($it.recorded -match $isoRx -and $it.synced -match $isoRx) "$label：recorded / synced 为本地时间"
@@ -104,7 +106,9 @@ function Assert-Item($it, [string]$src, [string]$arch, [string[]]$refs, $label) 
 }
 function Assert-Cell($c, [string]$at, [string]$key, [string]$display, [string]$arch, $label) {
     if ($null -eq $c) { Check $false "$label：找不到单元格 $at"; return }
-    Check (($c.PSObject.Properties.Name -join ',') -eq 'at,kind,source,display,arch') "$label：单元格字段顺序"
+    $cNames = $c.PSObject.Properties.Name -join ','
+    Check (($cNames -eq 'at,kind,source,display,arch') -or `
+           ($cNames -eq 'at,kind,source,display,arch,attachment_id')) "$label：单元格字段顺序（attachment_id 仅可追加在末尾）"
     Check ($c.at -ceq $at -and $c.kind -eq 'rel') "$label：at = $at"
     Check ($c.source -ceq $key) "$label：source = 条目 key"
     Check ($c.display -ceq $display -and $c.arch -ceq $arch) "$label：display / arch"
@@ -211,7 +215,7 @@ try {
     $ver = [string]$xl.Run('AttachLink_GetVersion')
     $basText = [IO.File]::ReadAllText($basSrc, [Text.Encoding]::UTF8)
     $expectVer = [regex]::Match($basText, 'ATTACHLINK_VERSION As String = "([0-9.]+)"').Groups[1].Value
-    Check ($ver -eq '1.9.1' -and $expectVer -eq '1.9.1') "GetVersion=1.9.1（实际 $ver，源码 $expectVer）"
+    Check ($ver -eq '1.9.2' -and $expectVer -eq '1.9.2') "GetVersion=1.9.2（实际 $ver，源码 $expectVer）"
 
     '--- 1) 首次插入（一批两文件）：位置 / 字节样式 / 结构 ---'
     $s = [string]$xl.Run('AttachLink_InsertCore', "$srcA|$srcB", $ws.Range('A1:B1'))
@@ -233,6 +237,7 @@ try {
     Assert-Cell (Find-Cell $doc "$wbAName!$sheetOld!B1") "$wbAName!$sheetOld!B1" (Sha $srcB) 'b' 'b.pdf' 'B1'
     Assert-Item (Find-ItemByKey $led (Sha $srcA)) $srcA 'a.pdf' @("$wbAName!$sheetOld!A1") '条目 a.pdf'
     Assert-Item (Find-ItemByKey $led (Sha $srcB)) $srcB 'b.pdf' @("$wbAName!$sheetOld!B1") '条目 b.pdf'
+    Check ([string](Find-ItemByKey $led (Sha $srcA)).attachment_id -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') '条目 a.pdf 带 attachment_id 投影（插入登记引用生成的 UUID）'
     if ($base.StartsWith($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase)) {
         Check ((Find-ItemByKey $led (Sha $srcA)).path -like '%USERPROFILE%\*') '夹具在用户目录下 → path 用 %USERPROFILE% 占位符'
     } else { "SKIP: 夹具不在用户目录下（$base），占位符改由第 6 段的纯函数断言覆盖" }
@@ -435,7 +440,7 @@ try {
 
     '--- 8) 不留临时文件与备份 ---'
     Check (@(Get-ChildItem $histDir -File | Where-Object { $_.Name -like '*.tmp' -or $_.Name -like '*.bak' }).Count -eq 0) '_history 下没有 .tmp / .bak 残留'
-    Check (@(Get-ChildItem $histDir -File).Count -eq 1) '_history 下只有台账文件'
+    Check (@(Get-ChildItem $histDir -File | Where-Object { $_.Name -ne 'RFsource_ledger.json' -and $_.Name -ne 'auditlog.jsonl' }).Count -eq 0) '_history 下只有台账与归档操作记录（无其他残留）'
 }
 finally {
     New-Item -ItemType File -Force -Path $sentinel | Out-Null

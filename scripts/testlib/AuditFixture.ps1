@@ -1,10 +1,11 @@
 ﻿# =====================================================================
-# AttachLink 测试共用：归档操作记录 auditlog.jsonl 夹具与断言助手（v1.9.1）
+# AttachLink 测试共用：归档操作记录 auditlog.jsonl 夹具与断言助手（v1.9.2）
 # ---------------------------------------------------------------------
 # 用法：在测试脚本里 . (Join-Path $PSScriptRoot 'testlib\AuditFixture.ps1')
-# 契约来源：shake-hand\v2\归档操作记录_共通字段规格.md（2026-12-02 定稿）
+# 契约来源：shake-hand\v3\归档中介契约_v1.md（2026-12-02 实现基线，AttachLink 1.9.2 / Re-Filing 0.4.1）
 #   位置   <附件夹>\_history\auditlog.jsonl    UTF-8 无 BOM   每行一条 JSON   CRLF
-#   15 字段（顺序固定）at tool by action ver created updated cell display arch arch_text src old new note
+#   新记录 17 字段（顺序固定）：旧 15 字段 + attachment_id + job_id；
+#   旧 15 字段行按 legacy:<规范化arch> 兼容读取（-Legacy15 生成）
 #   arch = 小写文件名（子目录文件 = 小写相对子路径）；ver 整数；old/new 完整 64 位小写哈希
 # 注意：含中文，必须 UTF-8 with BOM。纯函数，不改任何全局状态。
 # =====================================================================
@@ -32,11 +33,12 @@ function ConvertTo-AuditJsonString([string]$s) {
     $sb.ToString()
 }
 
-# 生成一行事件（Re-Filing 风格的默认值；AttachLink 写出的行用 -Tool 'AttachLink v1.9.1' -Note …）
+# 生成一行事件（Re-Filing 风格的默认值；AttachLink 写出的行用 -Tool 'AttachLink v1.9.2' -Note …）
+# 恒输出 17 键（attachment_id 空 = legacy 语义兼容行）；-Legacy15 生成旧 15 字段行（测 legacy 兼容读取用）
 function New-AuditEvent {
     param(
         [string]$At = '2026-12-02T12:00:00',
-        [string]$Tool = 'Re-Filing v0.3.0',
+        [string]$Tool = 'Re-Filing v0.4.1',
         [string]$By = '张三（zhangsan）',
         [string]$Action = '归集',
         [int]$Ver = 1,
@@ -49,7 +51,10 @@ function New-AuditEvent {
         [string]$Src = '',
         [string]$Old = '',
         [string]$New = '',
-        [string]$Note = ''
+        [string]$Note = '',
+        [string]$AttachmentId = '',
+        [string]$JobId = '',
+        [switch]$Legacy15
     )
     if (-not $Created) { $Created = $At }
     if (-not $Updated) { $Updated = $At }
@@ -62,6 +67,10 @@ function New-AuditEvent {
         (ConvertTo-AuditJsonString $New), (ConvertTo-AuditJsonString $Note)
     )
     $names = 'at', 'tool', 'by', 'action', 'ver', 'created', 'updated', 'cell', 'display', 'arch', 'arch_text', 'src', 'old', 'new', 'note'
+    if (-not $Legacy15) {
+        $parts += (ConvertTo-AuditJsonString $AttachmentId), (ConvertTo-AuditJsonString $JobId)
+        $names += 'attachment_id', 'job_id'
+    }
     $kv = for ($i = 0; $i -lt $names.Count; $i++) { '"' + $names[$i] + '": ' + $parts[$i] }
     '{' + ($kv -join ', ') + '}'
 }
@@ -167,8 +176,18 @@ function Test-AuditBy([string]$by) {
     ($by -ceq $u) -or ($by -like "*（$u）")
 }
 
-# 15 个键齐全且顺序正确（ConvertFrom-Json 的 PSCustomObject 保留键顺序）
+# 17 个键齐全且顺序正确（ConvertFrom-Json 的 PSCustomObject 保留键顺序）；旧 15 字段行请用 -Legacy15 生成、
+# 以 Test-AuditKeysLegacy 断言
 function Test-AuditKeys($rec) {
+    $want = 'at', 'tool', 'by', 'action', 'ver', 'created', 'updated', 'cell', 'display', 'arch', 'arch_text', 'src', 'old', 'new', 'note', 'attachment_id', 'job_id'
+    $got = @($rec.PSObject.Properties.Name)
+    if ($got.Count -ne $want.Count) { return $false }
+    for ($i = 0; $i -lt $want.Count; $i++) { if ($got[$i] -ne $want[$i]) { return $false } }
+    $true
+}
+
+# 旧 15 字段行的键序断言（legacy 兼容读取场景）
+function Test-AuditKeysLegacy($rec) {
     $want = 'at', 'tool', 'by', 'action', 'ver', 'created', 'updated', 'cell', 'display', 'arch', 'arch_text', 'src', 'old', 'new', 'note'
     $got = @($rec.PSObject.Properties.Name)
     if ($got.Count -ne $want.Count) { return $false }

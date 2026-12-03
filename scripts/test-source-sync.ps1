@@ -1,5 +1,5 @@
 ﻿# =====================================================================
-# AttachLink v1.9.1 源文件更新同步回归（联合作者 YehOlt 的 Issue #3；auditlog 版重写）
+# AttachLink v1.9.2 源文件更新同步回归（联合作者 YehOlt 的 Issue #3；auditlog 版重写）
 # 场景：登记路径上的源文件被新版覆盖 → 体检提示 → 确认后走受控替换（链接不变、归档操作记录
 #   按哈希接力记版本、更替记录留痕、不另存副本）。
 # 2.0 引用模型下的夹具形态：直接构造「已归档」底稿——链接指向 附件\<名>、副本已在附件夹、
@@ -99,7 +99,7 @@ try {
     '--- 0) 版本 ---'
     $ver = [string]$xl.Run('AttachLink_GetVersion')
     $expectVer = [regex]::Match([IO.File]::ReadAllText($basSrc, [Text.Encoding]::UTF8), 'ATTACHLINK_VERSION As String = "([0-9.]+)"').Groups[1].Value
-    Check ($ver -ceq '1.9.1' -and $expectVer -ceq '1.9.1') "0 GetVersion=1.9.1（实际 $ver，源码 $expectVer）"
+    Check ($ver -ceq '1.9.2' -and $expectVer -ceq '1.9.2') "0 GetVersion=1.9.2（实际 $ver，源码 $expectVer）"
 
     '--- 1) 源文件未变化：体检不多话，同步无事可做 ---'
     $msg = Build-Index

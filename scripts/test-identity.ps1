@@ -74,7 +74,12 @@ try {
     $s1 = [string]$xl.Run('AttachLink_InsertCore', "$srcA\new1.pdf", $ws1.Range('A1'))
     "    $s1"
     Check (-not (Test-Path "$attDir\new1.pdf"))                        '1: 无副本（不复制）'
-    Check (-not (Test-Path (Get-AuditLogPath $attDir)))                '1: 不生成归档操作记录（记录由体检/归档侧生成）'
+    Check (Test-Path (Get-AuditLogPath $attDir))                       '1: 插入即写归档操作记录（契约 v1 §3 登记引用）'
+    $recsI = @(Get-AuditRecordsByArch $attDir 'new1.pdf'); $recI = $recsI[$recsI.Count - 1]
+    Check ($null -ne $recI -and $recI.action -ceq '登记引用' -and [int]$recI.ver -eq 1 -and `
+           [string]$recI.job_id -ceq '' -and [string]$recI.new -ceq (SrcKey "$srcA\new1.pdf") -and `
+           [string]$recI.attachment_id -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') `
+        '1: 登记引用事件（ver 1 / job_id 空 / new=源哈希 / attachment_id UUID）'
     $hl1 = $ws1.Cells.Item(1, 1).Hyperlinks.Item(1)
     Check ($hl1.Address -ieq "$srcA\new1.pdf")                          '1: 链接地址为原文件绝对路径'
     Check ($s1 -like '*已插入 1*' -and $s1 -like '*直指原文件*')          '1: 汇总明示直指原文件'
@@ -84,6 +89,7 @@ try {
     Check ($null -ne $it1 -and $it1.arch -eq 'new1.pdf' -and $it1.kind -eq 'file') '1: 台账条目（arch 预填源文件名）'
     Check ($it1.hash -eq (SrcKey "$srcA\new1.pdf") -and @($it1.refs).Count -eq 1) '1: 条目哈希与 refs 正确'
     Check ($null -ne $cell1 -and $cell1.arch -eq 'new1.pdf')            '1: 台账格子登记（arch 同步预填）'
+    Check ([string]$it1.attachment_id -ceq [string]$recI.attachment_id -and [string]$cell1.attachment_id -ceq [string]$recI.attachment_id) '1: 台账 item/cell 保存 attachment_id 投影'
 
     '--- 2) 同名同内容（异目录）：同 key 共用条目，refs 追加 ---'
     $s2 = [string]$xl.Run('AttachLink_InsertCore', "$srcB\new1.pdf", $ws1.Range('A2'))
@@ -220,6 +226,8 @@ try {
     $led8 = Get-Content "$attDir3\_history\RFsource_ledger.json" -Encoding UTF8 -Raw | ConvertFrom-Json
     $it8 = @($led8.items | Where-Object { $_.key -eq (SrcKey "$base\srcwb\ref.xlsx") })[0]
     Check ($null -ne $it8 -and $it8.arch -eq 'ref.xlsx')                '8: 台账条目 arch 预填目标底稿名'
+    $recs8 = @(Get-AuditRecordsByArch $attDir3 'ref.xlsx')
+    Check ($recs8.Count -eq 1 -and $recs8[0].action -ceq '登记引用' -and [string]$it8.attachment_id -ceq [string]$recs8[0].attachment_id) '8: 底稿引用也写登记引用并投影 attachment_id'
     Check ($s8 -like '*未复制任何文件*')                                '8: 汇总明示未复制'
     $wb3.Close($true)
 
@@ -244,7 +252,7 @@ try {
     Check ((Test-Path "$attDir4\dup2.pdf") -and ($ws4.Cells.Item(2, 1).Hyperlinks.Item(1).Address -eq "$attach\dup2.pdf")) '9: 两条断链均已重连'
     $wb4.Close($true)
 
-    '--- 10) O-04：归档操作记录不可读 = 修复失败关闭（插入不读记录，不再失败关闭） ---'
+    '--- 10) O-04：归档操作记录不可读 = 修复失败关闭（插入仍成功，但登记引用不持久化并如实提示） ---'
     $wbDir5 = "$base\proj5"; $attDir5 = "$wbDir5\$attach"; $auditLog5 = Get-AuditLogPath $attDir5
     New-Item -ItemType Directory -Force -Path $attDir5 | Out-Null
     Set-Content "$srcA\m1.pdf" -Value 'M1-content'
@@ -267,12 +275,12 @@ try {
     Add-AuditRawLines -AttachDir $attDir5 -Lines @('{ this is not json')
     $s10c = [string]$xl.Run('AttachLink_RepairCore', $wb5, $srcA)
     Check ($s10c -notlike '失败：归档操作记录无法读取*')                    '10c: 坏行跳过、不失败关闭'
-    # 对照②：插入不读记录 → 不可读记录不影响插入（引用模型）
+    # 对照②：记录不可读不阻断插入（引用模型），但登记引用无法持久化、汇总如实提示（契约 v1 §3）
     $lock10b = [IO.File]::Open($auditLog5, 'Open', 'Read', 'None')
     try {
         $s10b = [string]$xl.Run('AttachLink_InsertCore', "$srcA\m1.pdf", $ws5.Range('A2'))
     } finally { $lock10b.Close() }
-    Check ($s10b -like '已插入 1*')                                      '10b: 插入不受记录不可读影响（不读记录）'
+    Check ($s10b -like '已插入 1*' -and $s10b -like '*未持久化*')          '10b: 插入不受记录不可读影响，但如实提示登记引用未持久化'
     $wb5.Close($true)
 
     '--- 11) O-02：子目录断链不回退借根目录同名键（防张冠李戴；读侧逻辑未变） ---'
