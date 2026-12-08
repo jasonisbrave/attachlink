@@ -293,3 +293,5 @@ if ($SkipRealWps -or -not $wpsType) {
 '--- 清理 ---'
 try { Remove-Item $base -Recurse -Force -ErrorAction SilentlyContinue } catch {}
 "RESULT: " + $(if ($ok) { 'PASS' } else { 'FAIL' })
+# 退出码与结果一致（2026-12-09 复核 P3 同类）：只看退出码的回归驱动不能把 RESULT: FAIL 当成通过
+if (-not $ok) { exit 1 }

@@ -3,7 +3,7 @@
 # ---------------------------------------------------------------------
 # 背景（WORKLOG 第六坑）：VBA 按需编译只编译被调过程——构建自检
 # （AttachLink_SelfTest）通过不代表其他入口可编译。本脚本从
-# src\AttachLink.bas 枚举全部 Public Sub/Function，逐入口经
+# src\AttachLink.bas、src\AttachLinkRibbon.bas 枚举全部 Public Sub/Function，逐入口经
 # Application.Run 调用一次；任何编译错误（用户定义类型未定义、
 # 重名、语法错误等）都会在该入口暴露。
 #
@@ -15,6 +15,11 @@
 #   - phase2：带已保存夹具工作簿（Core 函数给安全参数，走早退/失败串路径）
 #   - modal ：必然弹模态框的入口（ClearSelection/RenameLink）——子进程
 #             运行，超时即证明「已编译、阻塞在对话框」，按 PID 清理
+#   - noexec：有外部副作用、或实参只能由 Excel 在回调时传入的公开过程——不在这里
+#             调用，靠 test-compile-project.ps1 的整工程编译覆盖（v1.7.1 新增）
+#   - phase3：清除链接的真实行为（2026-12-08 council E）：整表受保护时前置拒绝；
+#             确认框点「是」后成组选区的链接全部清掉、格式恢复、结尾汇总计数
+# v1.7.1 起同时枚举 src\AttachLink.bas 与 src\AttachLinkRibbon.bas 两个标准模块。
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File test-compile-probe.ps1
 # 期望末行：RESULT: PASS
 # 注意：含中文，必须 UTF-8 with BOM。
@@ -27,6 +32,7 @@ $ErrorActionPreference = 'Stop'
 $attach = [string]([char]0x9644 + [char]0x4EF6)   # 附件
 $xlam = Join-Path $PSScriptRoot '..\dist\AttachLink.xlam'
 $basSrc = Join-Path $PSScriptRoot '..\src\AttachLink.bas'
+$ribSrc = Join-Path $PSScriptRoot '..\src\AttachLinkRibbon.bas'
 if (-not (Test-Path $xlam)) { throw "未找到 $xlam，请先运行 build\build.ps1。" }
 
 Add-Type -Namespace WP -Name U32 -MemberDefinition '[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint p);'
@@ -117,23 +123,46 @@ $entryTable = [ordered]@{
     'AttachLink_FolderNoticeMark'     = @{ mode = 'phase2'; args = @('STR:C:\no-such-attach-dir', 'STR:insert') }   # R5：登记某入口对某附件夹已提示
     'AttachLink_FolderNoticeReset'    = @{ mode = 'phase2' }   # R5：清空提示记录
     'AttachLink_UpdateVersionCore'    = @{ mode = 'phase2'; args = @('ATTFILE', 'SRCFILE') }   # N-07：未登记基线 → 安全早退
-    'Auto_Close'                      = @{ mode = 'phase2' }   # 最后：注销菜单与快捷键
+    # ---- v1.7.1：功能区「检查更新」与在位标记（纯函数给安全参数；有副作用的见 noexec） ----
+    'AttachLink_BeaconState'           = @{ mode = 'phase1' }   # 读在位标记计数，无副作用
+    'AttachLink_UpdateInstallerPath'  = @{ mode = 'phase1' }   # 只拼路径
+    'AttachLink_UpdateInstallerPresent' = @{ mode = 'phase2'; args = @('NODIR') }   # 不存在的路径 → False
+    'AttachLink_UpdateCommand'         = @{ mode = 'phase2'; args = @('STR:C:\no-such-dir\AttachLinkSetup.exe') }   # 只拼命令行
+    'AttachLink_CheckUpdateCore'       = @{ mode = 'phase2'; args = @('NODIR', 'STR:plan') }   # plan 形态：只返回方案，不启动任何东西
+    'AttachLink_CheckUpdate'           = @{ mode = 'noexec' }   # 会启动安装器副本或打开发布页（有外部副作用）
+    'AttachLink_IsExcelElevated'       = @{ mode = 'phase2' }   # 只读查询当前进程是否以管理员身份运行（IsUserAnAdmin）
+    'AttachLink_CopyToClipboard'       = @{ mode = 'noexec' }   # 写系统剪贴板（有外部副作用）
+    'AttachLink_UpdateStatusTest'      = @{ mode = 'phase2' }   # 只写状态栏文字并挂一次性计时（Auto_Close 会取消）
+    'AttachLink_UpdateStatusClear'     = @{ mode = 'phase1' }   # 清状态栏文字
+    'AttachLink_UpdateStatusCancel'    = @{ mode = 'phase1' }   # 取消可能存在的计时
+    # ---- v1.7.1：功能区模块（AttachLinkRibbon.bas） ----
+    'AttachLinkRibbon_OnLoad'          = @{ mode = 'noexec' }   # 实参是 Excel 回调时传入的功能区对象
+    'AttachLinkRibbon_OnAction'        = @{ mode = 'noexec' }   # 同上（经 TestCallback 的假控件路径覆盖，见 phase2b）
+    'AttachLinkRibbon_GetEnabled'      = @{ mode = 'noexec' }   # 同上，且第二个形参是 ByRef
+    'AttachLinkRibbon_IsEditable'      = @{ mode = 'phase2'; args = @('WB') }   # 夹具工作簿 → True
+    'AttachLinkRibbon_HasControl'      = @{ mode = 'phase2'; args = @('STR:AttachLink.InsertFiles') }
+    'AttachLinkRibbon_Refresh'         = @{ mode = 'phase1' }
+    'AttachLinkRibbon_SelfTest'        = @{ mode = 'phase1' }
+    'AttachLinkRibbon_TestCallback'    = @{ mode = 'phase2'; args = @('STR:AttachLinkRibbon_SelfTest') }
+    'Auto_Close'                      = @{ mode = 'phase2' }   # 最后：注销在位标记、快捷键与状态栏计时
 }
 
-# ---- 源码枚举 ↔ 登记表一致性 ----
-$src = [IO.File]::ReadAllText($basSrc, [Text.Encoding]::UTF8)
+# ---- 源码枚举 ↔ 登记表一致性（两个标准模块） ----
 $enumerated = @{}
-foreach ($m in [regex]::Matches($src, '(?m)^\s*Public\s+(?:Sub|Function)\s+([A-Za-z0-9_]+)')) {
-    $enumerated[$m.Groups[1].Value] = $true
+foreach ($f in @($basSrc, $ribSrc)) {
+    $src = [IO.File]::ReadAllText($f, [Text.Encoding]::UTF8)
+    foreach ($m in [regex]::Matches($src, '(?m)^\s*Public\s+(?:Sub|Function)\s+([A-Za-z0-9_]+)')) {
+        $enumerated[$m.Groups[1].Value] = $true
+    }
 }
 $ok = $true
 function Check($cond, $label) { if (-not $cond) { $script:ok = $false; "FAIL: $label" } else { "pass: $label" } }
-foreach ($name in $enumerated.Keys) {
-    if (-not $entryTable.Contains($name)) { Check $false "公开过程 $name 未登记到探针表（新增公开过程必须同步登记）" }
-}
-foreach ($name in $entryTable.Keys) {
-    if (-not $enumerated.Contains($name)) { Check $false "探针表登记的 $name 在源码中不存在（请同步清理登记表）" }
-}
+$unregistered = @($enumerated.Keys | Where-Object { -not $entryTable.Contains($_) } | Sort-Object)
+Check ($unregistered.Count -eq 0) ('源码里的公开过程（{0} 个）全部登记到探针表' -f $enumerated.Count)
+foreach ($name in $unregistered) { "      未登记：$name（新增公开过程必须同步登记）" }
+$ghost = @($entryTable.Keys | Where-Object { -not $enumerated.Contains($_) })
+Check ($ghost.Count -eq 0) '探针表登记的过程在源码里都还存在（删除公开过程时请同步清理登记表）'
+foreach ($name in $ghost) { "      登记表里已不存在：$name" }
 
 # ---- 夹具 ----
 $base = Join-Path $env:TEMP 'opencode\compileprobe'
@@ -236,6 +265,25 @@ try {
     } catch {
         Check $false "AttachLink_NotifyNormalizeFailure(WB) 调用失败：$($_.Exception.Message)"
     }
+    # v1.7.1：功能区回调经 TestCallback 的假控件路径各走一次（OnAction → Case Else；GetEnabled 两个形参都被赋值）
+    foreach ($form in @(
+            @('AttachLinkRibbon_OnAction'),
+            @('AttachLinkRibbon_GetEnabled', 'AttachLink.CheckUpdate'),
+            @('AttachLinkRibbon_GetEnabled', 'AttachLink.InsertFiles'),
+            @('AttachLinkRibbon_HasControl', 'AttachLink.BuildIndex'))) {
+        try {
+            if ($form.Count -eq 1) { $r = [string]$xl.Run('AttachLinkRibbon_TestCallback', $form[0]) }
+            else { $r = [string]$xl.Run('AttachLinkRibbon_TestCallback', $form[0], $form[1]) }
+            Check ($r.StartsWith('OK ')) ("AttachLinkRibbon_TestCallback（{0}）走通真实回调：{1}" -f ($form -join ', '), $r)
+        } catch {
+            Check $false ("AttachLinkRibbon_TestCallback（{0}）调用失败：{1}" -f ($form -join ', '), $_.Exception.Message)
+        }
+    }
+
+    '--- noexec：不在探针里调用的公开过程（由整工程编译 test-compile-project.ps1 覆盖） ---'
+    foreach ($name in $entryTable.Keys) {
+        if ($entryTable[$name].mode -eq 'noexec') { "SKIP $name（有外部副作用 / 实参只能由 Excel 传入）" }
+    }
 
     '--- modal：必然弹模态框的入口（子进程 + 超时判定已编译） ---'
     foreach ($name in $entryTable.Keys) {
@@ -270,6 +318,106 @@ try {
             }
         }
     }
+
+    '--- phase3：清除链接的真实行为（council E 2026-12-08）：整表保护前置 + 确认后清除 ---'
+    # 只对「清除链接」的确认框点「是」（删的只是链接、不动文件，安全）；其它对话框一律关闭（等同取消）
+    if (-not ('WP.Dlg3' -as [type])) {
+Add-Type -TypeDefinition @"
+using System; using System.Text; using System.Collections.Generic; using System.Runtime.InteropServices;
+namespace WP {
+  public class Dlg3 {
+    public delegate bool EnumProc(IntPtr h, IntPtr lp);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lp);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int n);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string t);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    public static List<IntPtr> Dialogs(uint pid) {
+      var res = new List<IntPtr>();
+      EnumWindows((h, lp) => { uint p; GetWindowThreadProcessId(h, out p); if (p == pid && IsWindowVisible(h)) { var sb = new StringBuilder(64); GetClassName(h, sb, 64); if (sb.ToString() == "#32770") res.Add(h); } return true; }, IntPtr.Zero);
+      return res;
+    }
+    public static string Body(IntPtr h) {
+      var sb = new StringBuilder(2048); var all = new StringBuilder();
+      IntPtr c = IntPtr.Zero;
+      while ((c = FindWindowEx(h, c, "Static", null)) != IntPtr.Zero) { GetWindowText(c, sb, 2048); all.Append(sb.ToString()).Append(" "); }
+      return all.ToString();
+    }
+    public static IntPtr Button(IntPtr h, string prefix) {
+      IntPtr c = IntPtr.Zero, hit = IntPtr.Zero;
+      while ((c = FindWindowEx(h, c, "Button", null)) != IntPtr.Zero) { var sb = new StringBuilder(64); GetWindowText(c, sb, 64); if (sb.ToString().StartsWith(prefix)) hit = c; }
+      return hit;
+    }
+    public static void Yes(IntPtr h) { var b = Button(h, "是"); if (b != IntPtr.Zero) SendMessage(b, 0x00F5, IntPtr.Zero, IntPtr.Zero); }
+    public static void Close(IntPtr h) { PostMessage(h, 0x0010, IntPtr.Zero, IntPtr.Zero); }
+  }
+}
+"@
+    }
+    $p3 = "$base\p3"
+    $att3 = Join-Path $p3 $attach
+    New-Item -ItemType Directory -Force -Path $att3 | Out-Null
+    Set-Content (Join-Path $att3 'a.pdf') -Value 'p3-a'
+    Set-Content (Join-Path $att3 'b.pdf') -Value 'p3-b'
+    $wb3 = $xl.Workbooks.Add()
+    $s1 = $wb3.Worksheets.Item(1); $s1.Name = 'Clr1'
+    $s2 = $wb3.Worksheets.Add(); $s2.Name = 'Clr2'
+    $null = $s1.Hyperlinks.Add($s1.Range('B2'), ($attach + '\a.pdf'), '', 'a')
+    $null = $s2.Hyperlinks.Add($s2.Range('B2'), ($attach + '\b.pdf'), '', 'b')
+    $wb3.SaveAs("$p3\p3.xlsx", 51)
+    $s2.Protect()
+    $wb3.Activate()
+
+    $answer = {
+        param($xlPid, $stopFile, $logFile)
+        $log = New-Object System.Collections.Generic.List[string]
+        $utf8 = New-Object System.Text.UTF8Encoding($true)
+        $t0 = [DateTime]::Now
+        while (([DateTime]::Now - $t0).TotalSeconds -lt 40) {
+            if ([IO.File]::Exists($stopFile)) { break }
+            foreach ($h in [WP.Dlg3]::Dialogs($xlPid)) {
+                $body = [WP.Dlg3]::Body($h)
+                if ($body -match '是否继续') { [WP.Dlg3]::Yes($h); $log.Add('YES ' + ($body -replace '\s+', ' ')) }
+                else { $log.Add('SHOW ' + ($body -replace '\s+', ' ')); [WP.Dlg3]::Close($h) }
+            }
+            try { [IO.File]::WriteAllLines($logFile, $log, $utf8) } catch {}
+            Start-Sleep -Milliseconds 80
+        }
+        try { [IO.File]::WriteAllLines($logFile, $log, $utf8) } catch {}
+    }
+    function Run-Answered([scriptblock]$answer, [string]$tag) {
+        $stopF = "$p3\$tag.stop"; $logF = "$p3\$tag.log"
+        Remove-Item $stopF, $logF -Force -ErrorAction SilentlyContinue
+        $rp = [powershell]::Create()
+        $null = $rp.AddScript($answer).AddArgument($xlPid).AddArgument($stopF).AddArgument($logF)
+        $h = $rp.BeginInvoke()
+        try { $null = $xl.Run('AttachLink_ClearSelection') }
+        finally {
+            New-Item -ItemType File -Force -Path $stopF | Out-Null
+            try { $null = $rp.EndInvoke($h) } catch {}
+            $rp.Dispose()
+        }
+        $lines = @()
+        if (Test-Path -LiteralPath $logF) { $lines = @(Get-Content -LiteralPath $logF -Encoding UTF8) }
+        return $lines
+    }
+    $s1.Select(); $null = $s2.Select($false)
+    $null = $s1.Range('B2').Select()
+    $logA = @(Run-Answered $answer 'prot')
+    Check (@($logA | Where-Object { $_ -match '请先撤销工作表保护' }).Count -ge 1) 'E-2 整表受保护（混合选区）→ 提示「请先撤销工作表保护」，不进入半完成'
+    Check ($s1.Range('B2').Hyperlinks.Count -eq 1 -and $s2.Range('B2').Hyperlinks.Count -eq 1) 'E-2 被拒绝时两边的链接都没动'
+    $s2.Unprotect()
+    $s1.Select(); $null = $s2.Select($false)
+    $null = $s1.Range('B2').Select()
+    $logB = @(Run-Answered $answer 'clear')
+    Check (@($logB | Where-Object { $_ -match '是否继续' }).Count -ge 1) 'E-1 确认框出现'
+    Check ($s1.Range('B2').Hyperlinks.Count -eq 0 -and $s2.Range('B2').Hyperlinks.Count -eq 0) 'E-1 确认后两张表的链接都清掉（成组选区）'
+    Check ([int]$s1.Range('B2').Font.Underline -eq -4142) 'E-1 清除后单元格字体恢复为无下划线（默认）'
+    Check (@($logB | Where-Object { $_ -match '已清除 2 个附件链接' }).Count -ge 1) 'E-1 结尾汇总「已清除 2 个附件链接」（不静默吞错）'
+    $wb3.Saved = $true
 }
 finally {
     New-Item -ItemType File -Force -Path $sentinel | Out-Null
@@ -279,4 +427,4 @@ finally {
     Start-Sleep 2
 }
 
-if ($ok) { Remove-Item $base -Recurse -Force -ErrorAction SilentlyContinue; 'RESULT: PASS' } else { 'RESULT: FAIL（夹具保留在 ' + $base + '）' }
+if ($ok) { Remove-Item $base -Recurse -Force -ErrorAction SilentlyContinue; 'RESULT: PASS' } else { 'RESULT: FAIL（夹具保留在 ' + $base + '）'; exit 1 }   # 失败时退出码 1（2026-12-09 复核 P3 同类）

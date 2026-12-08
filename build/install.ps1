@@ -50,7 +50,7 @@ function New-RealExcel {
     foreach ($attempt in 1..3) {
         try { $app = New-Object -ComObject $ExcelProgId; break }
         catch {
-            if ($attempt -eq 3) { throw '未检测到可用的桌面版 Excel（无法创建 Excel.Application），请先安装 Office Excel 再运行安装。' }
+            if ($attempt -eq 3) { throw ('未检测到可用的桌面版 Excel（无法创建 Excel.Application），请先安装 Office Excel 再运行安装。原始错误：' + $_.Exception.Message) }
             Start-Sleep -Seconds 2
         }
     }
@@ -298,37 +298,51 @@ function Get-ExcelProcessIds {
     # 由调用方按「无法确认」处理。
     return @([System.Diagnostics.Process]::GetProcessesByName('EXCEL') | ForEach-Object { $_.Id })
 }
-function Test-ProcessAlive([int]$Id) {
-    # 进程是否还在。只把「该进程号已不存在」判为已退出；其余查询错误原样抛出，由调用方按「无法确认」处理——
-    # 吞掉它们会把「查不到」误当成「已退出」（Get-Process -Id … -ErrorAction SilentlyContinue 就会这样）。
+function Get-ProcessThreadCount([int]$Id, [scriptblock]$GetById = { param($id) [System.Diagnostics.Process]::GetProcessById($id) }) {
+    # 进程当前的线程数：大于 0 = 还在运行；0 = 已退出、但进程号还列在系统进程表里（残影）；-1 = 该进程号已不存在。
+    # 判「是否已退出」不能看「进程号取得到」：2026-12-08 真机，本机常驻一个已退出的 Excel 残影（pid 还列在
+    # 系统进程表里，线程数 0，打不开它的句柄）。旧判据是「取得到进程对象 + HasExited」，而 HasExited 在这类
+    # 残影上 PS 5.1 读到的是空值并报拒绝访问，对提权进程也一样，等于没法判断；当日卸载 4 次里有 1 次没能确认
+    # 辅助实例退出，误报退出码 9。WorkingSet64 要句柄权限，同样不拿来当判据。
+    # 残影的成因没有查明，但不是「被别的进程的句柄持有」：2026-12-08 实测，正常退出的进程即使还有人握着它的
+    # 句柄，也立刻从系统进程表里消失（GetProcessById 报「not running」）。
+    # 已退出的进程没有线程；Excel 的加载项列表在主线程结束之前就已经落盘，所以「没有线程」可以安全地
+    # 当作「已经退完」。线程数取自系统进程列表，不需要句柄权限，提权进程同样读得到。
+    # 反过来：有线程就是真的还在运行（2026-12-08 实测：辅助实例 Quit 并释放后约 3 秒退完），不能当残影。
+    # 进程号已不存在返回 -1；其余查询错误原样抛出，由调用方按「无法确认」处理——吞掉它们会把「查不到」
+    # 误当成「已退出」（Get-Process -Id … -ErrorAction SilentlyContinue 就会这样）。
+    # $GetById 只给单元测试换桩用（本机不一定有残影，判据本身要能在任何机器上验）。
+    $p = $null
     try {
-        $null = [System.Diagnostics.Process]::GetProcessById($Id)
-        return $true
-    } catch {
-        $ex = $_.Exception
-        while ($ex.InnerException) { $ex = $ex.InnerException }
-        if ($ex -is [ArgumentException]) { return $false }
-        throw
+        try { $p = & $GetById $Id }
+        catch {
+            $ex = $_.Exception
+            while ($ex.InnerException) { $ex = $ex.InnerException }
+            if ($ex -is [ArgumentException]) { return -1 }
+            throw
+        }
+        return [int]$p.Threads.Count
+    } finally {
+        # 自己建的进程对象立刻释放，不占着进程句柄。
+        if ($null -ne $p) { $p.Dispose() }
     }
+}
+function Test-ProcessAlive([int]$Id) {
+    # 进程是否还在运行：还有线程才算；已退出的残影（没有线程）不算。
+    return ((Get-ProcessThreadCount $Id) -gt 0)
 }
 function Test-ProcessLive([int]$Id) {
-    # 进程是否「存活」：存在且不是墓碑残影（WorkingSet64 趋零的已退出残影不算存活）。
-    # 查询错误原样抛出——把「查不到」当成「已退出」会误判 ExitConfirmed。
-    try {
-        $p = [System.Diagnostics.Process]::GetProcessById($Id)
-        return ($p.WorkingSet64 -gt 1MB)
-    } catch {
-        $ex = $_.Exception
-        while ($ex.InnerException) { $ex = $ex.InnerException }
-        if ($ex -is [ArgumentException]) { return $false }
-        throw
-    }
+    # 进程是否「存活」：还在运行（已退出的残影不算存活）。与 Test-ProcessAlive 同一判据，
+    # 保留两个名字是因为调用方分别注入 $IsAlive / $IsLive。查询错误原样抛出——把「查不到」当成「已退出」
+    # 会误判 ExitConfirmed。
+    return ((Get-ProcessThreadCount $Id) -gt 0)
 }
 function Get-BlockingExcelProcessIds {
-    # 当前存活的 EXCEL 进程号（WorkingSet64 > 1MB，过滤已退出但被句柄持有的墓碑残影）。
-    # 卸载预检（setup.ps1）与卸载收尾核验共用。
+    # 当前还在运行的 EXCEL 进程号。已退出的残影不算：判据是「还有线程」
+    # （详见 Get-ProcessThreadCount 的说明）。
+    # 卸载收尾核验用（scripts\setup.ps1 的卸载预检是同一判据）。
     return @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue |
-        Where-Object { $_.WorkingSet64 -gt 1MB } | ForEach-Object { $_.Id })
+        Where-Object { $_.Threads.Count -gt 0 } | ForEach-Object { $_.Id })
 }
 function Test-AddInFileLocked([string]$Path) {
     # 加载项文件是否被占用：以「拒绝一切共享」的方式尝试打开——共享冲突或其它 IO 异常都算占用；
@@ -341,25 +355,43 @@ function Test-AddInFileLocked([string]$Path) {
         return $false
     } catch { return $true }
 }
-function Wait-HostExit([int[]]$ProcIds, [int]$TimeoutSeconds = 15, [int]$PollMilliseconds = 200, [scriptblock]$IsAlive = { param($id) Test-ProcessAlive $id }) {
+function Wait-HostExit([int[]]$ProcIds, [int]$TimeoutSeconds = 15, [int]$PollMilliseconds = 200, [scriptblock]$IsAlive = { param($id) Test-ProcessAlive $id }, [scriptblock]$StopOnTimeout = $null, [int]$StopGraceSeconds = 5) {
     # 等这些实例真正退出：Excel 到退出时才把加载项列表（OPENn / Add-in Manager）落盘，早于它清理注册表会被
     # 它的落盘覆盖回去。
     # 返回 $true = 全部确认已退出；$false = 没有可等的对象、超时或查询出错。调用方拿到 $false 必须跳过
     # 加载项列表的注册表清理（见卸载分支），不能当作已退出——核验只能看到当时的注册表，看不到 Excel
     # 内存里还没落盘的登记。
+    # StopOnTimeout（可选）：到时仍有实例没退出时调用一次，参数是仍在运行的进程号；调用方只结束它确认是
+    # 自己拉起的实例（见 Invoke-AddInUnregister）。之后这里再多等 StopGraceSeconds，全部消失才算确认，
+    # 没消失照样返回 $false。不传时行为不变：超时即警告并返回 $false。
     if ($null -eq $ProcIds -or @($ProcIds).Count -eq 0) { return $false }
+    $ids = @($ProcIds)
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $stopped = $false
     while ($true) {
         try {
-            $alive = @($ProcIds | Where-Object { [bool](& $IsAlive $_) })
+            $alive = @($ids | Where-Object { [bool](& $IsAlive $_) })
         } catch {
             Write-Warning ("无法确认 Excel 是否已退出：{0}" -f $_.Exception.Message)
             return $false
         }
         if ($alive.Count -eq 0) { return $true }
         if ((Get-Date) -ge $deadline) {
-            Write-Warning ("Excel（pid {0}）{1} 秒内没有退出，加载项列表可能尚未落盘。" -f ($alive -join '、'), $TimeoutSeconds)
-            return $false
+            if ($null -eq $StopOnTimeout) {
+                Write-Warning ("Excel（pid {0}）{1} 秒内没有退出，加载项列表可能尚未落盘。" -f ($alive -join '、'), $TimeoutSeconds)
+                return $false
+            }
+            if ($stopped) {
+                Write-Warning ("Excel（pid {0}）在超时后仍未退出，加载项列表可能尚未落盘。" -f ($alive -join '、'))
+                return $false
+            }
+            try { $null = @(& $StopOnTimeout $alive) }
+            catch {
+                Write-Warning ("结束没退出的 Excel 实例时出错：{0}" -f $_.Exception.Message)
+                return $false
+            }
+            $stopped = $true
+            $deadline = (Get-Date).AddSeconds($StopGraceSeconds)
         }
         Start-Sleep -Milliseconds $PollMilliseconds
     }
@@ -368,7 +400,9 @@ function Get-NewExcelProcessIds([int[]]$Before, [scriptblock]$GetExcelIds = { Ge
     # 相对创建实例前的快照，新出现的 EXCEL 进程号（正常只有刚拉起的那个；New-RealExcel 丢弃的 WPS 实例是
     # et.exe，不在其列）。期间恰好有别的 Excel 启动时一并返回，由调用方全部等完——宁可多等也不认错。
     # 返回 $null = 没有快照或枚举失败（做不了差集，调用方按「无法确认」处理）；空数组 = 确实没有新进程。
-    # 用进程差集而不是 Application.Hwnd + Add-Type：用户级安装 / 卸载不该依赖 C# 编译器。
+    # 用进程差集认「该等谁」：用户级安装 / 卸载不该依赖 C# 编译器。自己拉起的那个实例的进程号另经
+    # Application.Hwnd 查（Get-ExcelProcessIdOf，只加载现成程序集、不编译代码），只在超时兜底时用来
+    # 认「只能结束哪一个」，两处用途不混。
     if ($null -eq $Before) { return $null }
     try {
         $ids = @(& $GetExcelIds)
@@ -378,7 +412,78 @@ function Get-NewExcelProcessIds([int[]]$Before, [scriptblock]$GetExcelIds = { Ge
     }
     return ,@($ids | Where-Object { $Before -notcontains $_ })
 }
-function Invoke-AddInUnregister([scriptblock]$CreateExcel = { New-RealExcel }, [scriptblock]$GetExcelIds = { Get-ExcelProcessIds }, [scriptblock]$IsAlive = { param($id) Test-ProcessAlive $id }, [scriptblock]$IsLive = { param($id) Test-ProcessLive $id }, [int]$TimeoutSeconds = 15, [int]$PollMilliseconds = 200) {
+function Get-ExcelProcessIdOf($App) {
+    # 经 COM 拉起的 Excel 实例自己的进程号（Application.Hwnd → 这个窗口属于哪个进程）。
+    # 取不到返回 $null：调用方据此放弃「超时后结束该实例」，其余流程不受影响。
+    # 窗口句柄转进程号只用系统自带的 UI 自动化程序集（加载现成的 DLL，不编译代码），不依赖 C# 编译器。
+    # 不用进程差集来认：差集里可能混着恰好同时启动的别的 Excel，结束进程必须只认自己拉起的那个。
+    # 2026-12-08 真机：隐藏实例也取得到，与进程差集一致，耗时约 80 毫秒。
+    if ($null -eq $App) { return $null }
+    try {
+        $hwnd = [Int64]$App.Hwnd
+        if ($hwnd -le 0) { return $null }
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes -ErrorAction Stop
+        $el = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
+        if ($null -eq $el) { return $null }
+        return [int]$el.Current.ProcessId
+    } catch { return $null }
+}
+function Get-ExcelProcessStartTicks([int]$Id, [scriptblock]$GetById = { param($id) [System.Diagnostics.Process]::GetProcessById($id) }) {
+    # 这个进程号的启动时间（DateTime.Ticks）。结束进程之前用它再认一次「这个进程号还是不是当初那一个」：
+    # 实例退出后进程号可能被别的程序（包括用户新开的 Excel）复用，只对进程号就结束，有极小的可能结束错。
+    # 进程已不存在、读不到启动时间 → 返回 $null（调用方据此放弃结束，宁可如实报残留）。
+    $p = $null
+    try {
+        $p = & $GetById $Id
+        # 读启动时间抛错走 catch；读到空值 / 0（系统进程、受保护的进程）同样按「读不到」处理——不返回 0，
+        # 免得调用方把 0 当成「对得上」。
+        $ticks = $p.StartTime.Ticks
+        if ($ticks -gt 0) { return [long]$ticks }
+        return $null
+    } catch {
+        return $null
+    } finally {
+        if ($null -ne $p) { $p.Dispose() }
+    }
+}
+function Stop-ExcelProcesses([int[]]$Ids) {
+    # 结束指定进程号的 Excel（只在卸载超时、且确认是卸载程序自己拉起的实例时用）：
+    # 只结束此刻仍叫 EXCEL 的进程——进程号已被别的程序复用的不动。
+    $names = @()
+    foreach ($p in [System.Diagnostics.Process]::GetProcessesByName('EXCEL')) { $names += $p.Id; $p.Dispose() }
+    $mine = @(@($Ids) | Where-Object { $names -contains [int]$_ })
+    if ($mine.Count -eq 0) { return }
+    Stop-Process -Id $mine -Force -ErrorAction Stop
+}
+function New-StopOwnExcelScriptBlock([int]$OwnProcessId, [scriptblock]$StopProcess = { param($ids) Stop-ExcelProcesses $ids }, [long]$OwnStartTicks = 0, [scriptblock]$GetStartTicks = $null) {
+    # 给 Wait-HostExit 的 StopOnTimeout：列表里只有确认是本脚本拉起的那个实例才会被结束，其余的（恰好
+    # 同时启动的别的 Excel）原样留着——它们不退出，调用方就不会确认、不会去清注册表。
+    # 被结束的只是卸载程序自己拉起、没打开任何文档的辅助实例；它没有正常退完，加载项列表不会由它落盘，
+    # 所以之后仍要由本脚本把列表登记清干净。
+    # 结束之前再认一次身份（2026-12-09 复核 P1）：进程号在实例退出后可能被别的程序（包括用户新开的 Excel）
+    # 复用，所以要求「进程号 + 创建实例时记下的启动时间」都对得上才结束；对不上、读不到启动时间、或没有给
+    # 查询办法，一律不结束（之后仍不确认退出，卸载如实报残留）。
+    return {
+        param($alive)
+        $mine = @(@($alive) | Where-Object { [int]$_ -eq $OwnProcessId })
+        if ($mine.Count -gt 0) {
+            $same = $false
+            if ($OwnStartTicks -gt 0 -and $null -ne $GetStartTicks) {
+                try {
+                    $now = @(& $GetStartTicks $OwnProcessId | Where-Object { $null -ne $_ -and "$_" -match '^\d+$' } | ForEach-Object { [long]$_ })
+                    if ($now.Count -eq 1 -and $now[0] -eq $OwnStartTicks) { $same = $true }
+                } catch { $same = $false }
+            }
+            if (-not $same) {
+                Write-Warning ("用于注销的 Excel 实例（pid {0}）没有按时退出，但已无法确认它仍是本脚本拉起的那个（进程号可能已被别的程序复用），不结束它。" -f $OwnProcessId)
+                return
+            }
+            Write-Host ("用于注销的 Excel 实例（pid {0}）没有按时退出（可能被别的程序占着），结束它后继续清理。" -f $OwnProcessId)
+            & $StopProcess $mine
+        }
+    }.GetNewClosure()
+}
+function Invoke-AddInUnregister([scriptblock]$CreateExcel = { New-RealExcel }, [scriptblock]$GetExcelIds = { Get-ExcelProcessIds }, [scriptblock]$IsAlive = { param($id) Test-ProcessAlive $id }, [scriptblock]$IsLive = { param($id) Test-ProcessLive $id }, [int]$TimeoutSeconds = 15, [int]$PollMilliseconds = 200, [scriptblock]$GetOwnProcessId = { param($app) Get-ExcelProcessIdOf $app }, [scriptblock]$StopProcess = { param($ids) Stop-ExcelProcesses $ids }, [int]$StopGraceSeconds = 5, [scriptblock]$GetOwnStartTicks = { param($id) Get-ExcelProcessStartTicks $id }) {
     # 卸载第 1 步：让一个 Excel 实例把 AttachLink 置为 Installed=False，然后确认相关实例都已退出。
     # 返回 @{ Unregistered = 是否真的执行了注销; ExitConfirmed = 是否确认实例已退出（可以接着清注册表）; Error = 失败原因 }
     #
@@ -391,11 +496,30 @@ function Invoke-AddInUnregister([scriptblock]$CreateExcel = { New-RealExcel }, [
     # 调过 Quit，而 Quit 是异步的：那个实例退出时同样会把内存里的加载项列表落盘。
     # COM 对象用完即释放（循环到引用计数归零）：引用不放则实例要等本脚本进程结束才退，成了「关了 Excel
     # 仍在运行」的残影。
+    # 超时兜底：等到超时仍有实例没退出（2026-12-08 实测：辅助实例 Quit 后一般 3~7 秒退完，偶尔拖到约
+    # 60 秒），只结束「确认是本脚本拉起的那一个」——进程号在拿到实例时经 Application.Hwnd 查得，不靠
+    # 进程差集去猜；结束后等它消失，消失了才算确认。不是自己拉起的、或查不到进程号的，一律不动也不确认。
+    # 结束前还要核对启动时间（见 New-StopOwnExcelScriptBlock）：进程号已被别的程序复用的、或创建实例时没记下
+    # 启动时间的，同样不动也不确认。
     $before = $null
     try { $before = @(& $GetExcelIds) } catch { Write-Warning ("无法枚举 Excel 进程：{0}" -f $_.Exception.Message) }
     $excel = $null; $errorText = ''; $unregistered = $false; $confirmed = $false
     try { $excel = & $CreateExcel } catch { $errorText = $_.Exception.Message }
     if ($excel) {
+        # 趁实例还能响应，先记下它自己的进程号（后面万一它不退出，只能结束确认是自己拉起的这一个）
+        $ownPid = $null
+        try {
+            $got = @(& $GetOwnProcessId $excel | Where-Object { $null -ne $_ -and "$_" -match '^\d+$' } | ForEach-Object { [int]$_ })
+            if ($got.Count -eq 1) { $ownPid = $got[0] }
+        } catch { $ownPid = $null }
+        # 再记下它的启动时间：万一超时要结束它，先核对「还是不是当初那一个」（进程号可能已被复用）
+        $ownStart = $null
+        if ($null -ne $ownPid) {
+            try {
+                $got2 = @(& $GetOwnStartTicks $ownPid | Where-Object { $null -ne $_ -and "$_" -match '^\d+$' } | ForEach-Object { [long]$_ })
+                if ($got2.Count -eq 1) { $ownStart = $got2[0] }
+            } catch { $ownStart = $null }
+        }
         $own = Get-NewExcelProcessIds $before $GetExcelIds
         $addins = $null; $ai = $null
         try {
@@ -409,7 +533,9 @@ function Invoke-AddInUnregister([scriptblock]$CreateExcel = { New-RealExcel }, [
         try { $excel.Quit() } catch {}
         Release-Com $excel
         $excel = $null
-        $confirmed = Wait-HostExit $own -TimeoutSeconds $TimeoutSeconds -PollMilliseconds $PollMilliseconds -IsAlive $IsAlive
+        $stopOnTimeout = $null
+        if ($null -ne $ownPid) { $stopOnTimeout = New-StopOwnExcelScriptBlock -OwnProcessId $ownPid -StopProcess $StopProcess -OwnStartTicks $ownStart -GetStartTicks $GetOwnStartTicks }
+        $confirmed = Wait-HostExit $own -TimeoutSeconds $TimeoutSeconds -PollMilliseconds $PollMilliseconds -IsAlive $IsAlive -StopOnTimeout $stopOnTimeout -StopGraceSeconds $StopGraceSeconds
     } else {
         $new = Get-NewExcelProcessIds $before $GetExcelIds
         if ($null -eq $new) {
@@ -523,11 +649,34 @@ if (-not $Uninstall) {
         Copy-Item $distXlam $destXlam -Force
         Unblock-File $destXlam -ErrorAction SilentlyContinue   # 清除下载标记（MOTW），防止宏被静默拦截
     } catch {
-        # 占用方诊断：Excel 与 WPS 共存时，WPS 表格启动会沿用 Excel 的加载项注册把 AttachLink 一并加载，
-        # 此时只关 Excel 不够（2026-11-23 实测：WPS 12.1 启动即加载库目录副本）
-        $who = '文件可能被打开的 Excel 占用，请先关闭 Excel 后重试。'
-        if (Get-Process -Name et -ErrorAction SilentlyContinue) {
-            $who = '检测到 WPS 表格（et.exe）正在运行——WPS 启动时可能已自动加载 AttachLink 并占用该文件。请同时关闭 WPS 表格后重试。'
+        # 占用方诊断：Excel 与 WPS 共存时，只有在 WPS 的加载项列表里启用过 AttachLink（或手动打开过）
+        # 的电脑上，WPS 表格才会加载库目录副本并占用文件；WPS 启动本身不加载它
+        # （2026-12-08 实测：WPS 12.1 启动后 AddIns 里 AttachLink.xlam 仍是 Installed=False；
+        #   2026-11-23 那次「启动即加载」是旧版机器级看门狗附着到 WPS 实例造成的，WORKLOG #27 已修）
+        # 2026-12-08 评审会（A）：以症状为准兜底——复制失败若报共享冲突（HRESULT 0x80070020 / 0x80070021，
+        # 或消息里是「另一个程序正在使用此文件」这类），一律按「文件被占用」报，并带出出错的文件名；
+        # 其它错误照旧走进程名判断。
+        $hr = 0
+        try { $hr = [int]$_.Exception.HResult } catch {}
+        $msg = [string]$_.Exception.Message
+        $isSharing = (($hr -eq -2147024864) -or ($hr -eq -2147024863) -or ($msg -match '另一个程序正在使用此文件|正由另一进程使用|being used by another process|sharing violation'))
+        if ($isSharing) {
+            # 文案拆成三句短话、按这个顺序写（2026-12-08 真机回归后定）：安装器会把日志末尾的错误行并进结果正文，
+            # 而子进程的控制台只有 80 列宽，一行太长会被折断，折出去的后半句进不了正文——所以每句都压在 80 列内；
+            # 先说主要的（关 Excel 和 WPS），再给看不见窗口时的办法。最后那句 throw 只让脚本以错误结束，
+            # 不带「占用 / 失败」字样，免得把上面三句挤出正文；要写入的文件名记在这里（看日志）。
+            Write-Warning '文件被占用：请关闭 Excel 和 WPS（表格、文字、演示）后重试。'
+            Write-Warning '关掉所有窗口仍提示占用：是后台的 WPS / Excel 进程占着文件。'
+            Write-Warning '此时安装会失败：请在任务管理器结束 wps.exe、et.exe、EXCEL.EXE。'
+            throw ('安装没有完成：加载项文件正被别的程序使用，复制不进去。（要写入的文件：' + $destXlam + '）')
+        }
+        $who = '文件可能被打开的 Excel 或 WPS 表格占用，请先关闭 Excel 与 WPS 表格后重试。'
+        # 与 scripts\setup.ps1 的预检同一条规则：WPS 进程只把有主窗口的算数（后台的 wps.exe
+        # 加载项宿主没有文档窗口，也不加载 AttachLink）。
+        $wpsDocProcs = @(Get-Process -Name EXCEL, et, wps -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -eq 'EXCEL' -or $_.MainWindowHandle -ne 0 })
+        if ($wpsDocProcs.Count -gt 0) {
+            $who = '检测到 Excel / WPS（et.exe / wps.exe）正在运行——Excel 开着就会占用该文件；WPS 只有在它的加载项列表里启用过 AttachLink（或手动打开过）时才会加载并占用。请关闭 Excel 与 WPS 后重试。'
         }
         throw ('复制文件失败。' + $who)
     }
@@ -599,7 +748,7 @@ if (-not $Uninstall) {
         }
     }
     Write-Host '安装完成: AttachLink 加载项已启用。'
-    Write-Host '重新打开 Excel 后，在单元格上点击右键即可看到「插入附件链接（可多选）」。'
+    Write-Host '重新打开 Excel 后，功能区最后面会多出「AttachLink」选项卡，里面有「附件链接」等按钮（WPS 表格仍是右键菜单）。'
 
     # ---- 自动检测机器级部署是否需要同步（T6 落地：防止升级漏跑第二步）----
     $pfXlam = 'C:\Program Files\AttachLink\AttachLink.xlam'
@@ -625,7 +774,7 @@ if (-not $Uninstall) {
                 Write-Host ''
                 Write-Host '==================================================================='
                 if ($wdMissing) {
-                    Write-Host '  ⚠ 机器级部署不完整：C:\Program Files\AttachLink\ 里有 AttachLink.xlam，却没有 watchdog.ps1（鼎信诺里不会出现右键菜单）'
+                    Write-Host '  ⚠ 机器级部署不完整：C:\Program Files\AttachLink\ 里有 AttachLink.xlam，却没有 watchdog.ps1（鼎信诺里不会出现「AttachLink」功能区选项卡）'
                     Write-Host '  请重新运行安装器点「一键安装」补全：'
                 } elseif ($wdOutdated) {
                     Write-Host '  ⚠ 检测到机器级看门狗仍为旧版：它会把加载项注入 WPS 表格（WPS 卡在「正在打开文档」或反复弹「同名文件已打开」）'

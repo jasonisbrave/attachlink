@@ -5,15 +5,17 @@
 #      （dist 必须是这份源码构建出来的：版本号从源码读出，再与产物对账）
 # 契约（开发交接 3.3 第 15 条）：
 #   1. 加载项没有 Workbook_Open，也不处理「打开工作簿」事件；应用事件只有右键与保存前两条
-#   2. Workbooks.Open 打开加载项不隐式初始化：菜单不在位，宿主的 DisplayAlerts / ScreenUpdating 不被复位
-#   3. 显式 AttachLink_Initialize 之后：菜单在位、SelfTest 为真、版本可读、应用事件已绑定
+#   2. Workbooks.Open 打开加载项不隐式初始化：在位标记不在位，宿主的 DisplayAlerts / ScreenUpdating 不被复位
+#   3. 显式 AttachLink_Initialize 之后：在位标记在位、SelfTest 为真、版本可读、应用事件已绑定
 #   4. 以上与装载时的事件开关无关；此后新建、打开别的工作簿，宿主两项设置不再被改回 True
-#   5. 关闭全部工作簿再开一本：菜单仍在；被外部删除后，右键自愈用的 EnsureMenu 能把它补回
+#   5. 关闭全部工作簿再开一本：在位标记仍在；被外部删除后，右键自愈用的 EnsureMenu 在 Excel 下不补
+#      （入口是功能区；死标记交给看门狗处理），WPS 表格下才补回右键菜单；AttachLink_Initialize 能补回
+#      （v1.7.1：Excel 下右键菜单整体迁移到功能区，Cell 命令栏上只留 1 个不可见、无标题的在位标记）
 # 段落：
 #   A. 静态断言（读源码，不启动 Excel）
 #   B. 隐藏实例，装载时事件开启
 #   C. 隐藏实例，装载与初始化时事件关闭，之后打开事件
-# 真实的右键接线与快捷键无法经对象模型触发，由可见实例上的验证覆盖（维护者操作）。
+# 真实的右键接线与快捷键无法经对象模型触发，由可见实例上的验证覆盖（test-ribbon.ps1 -Visible / 维护者操作）。
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-init-contract.ps1
 # 期望末行 RESULT: PASS；退出码 0 = 通过，1 = 有失败
 # 红线：只结束自己拉起的实例；只删除带 AttachLinkCtx 标签的控件（产品自建的控件是临时的，不进命令栏缓存）。
@@ -39,7 +41,7 @@ function Release-Com($obj) {
 Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class AttachLinkInitPid { [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid); }'
 
 function Test-Menu($app) {
-    # 右键菜单 Tag 是否在位。集合与条目逐个释放，不留给 GC
+    # 在位标记（Cell 命令栏上带 AttachLinkCtx 标签的控件；v1.7.1 起 Excel 下不可见、无标题）是否在位。集合与条目逐个释放，不留给 GC
     $found = $false
     $bars = $null; $bar = $null; $ctrls = $null
     try {
@@ -56,7 +58,7 @@ function Test-Menu($app) {
     return $found
 }
 function Remove-MenuTagControls($app) {
-    # 删除右键菜单上所有带 AttachLinkCtx 标签的控件；集合与条目逐个释放
+    # 删除 Cell 命令栏上所有带 AttachLinkCtx 标签的控件；集合与条目逐个释放
     $bars = $null; $bar = $null; $ctrls = $null
     try {
         $bars = $app.CommandBars
@@ -143,15 +145,16 @@ function Invoke-Contract([bool]$EventsAtLoad, [string]$Tag) {
         [void][AttachLinkInitPid]::GetWindowThreadProcessId([IntPtr]$xl.Hwnd, [ref]$procId)
         $guard = Start-Guard $procId 150
         $menuAtStart = Test-Menu $xl
-        if ($menuAtStart) { Write-Host "    注意：$Tag 实例一创建菜单就在位（命令栏缓存残留），「打开不隐式初始化」这一条没有判别力" }
+        if ($menuAtStart) { Write-Host "    注意：$Tag 实例一创建在位标记就在位（命令栏缓存残留），「打开不隐式初始化」这一条没有判别力" }
 
         $null = $xl.Workbooks.Open($xlam)
         Test-HostUiOff (Read-HostUiState $xl) "$Tag 打开加载项后宿主两项设置仍为 False（装载那一刻不再复位）"
-        if (-not $menuAtStart) { Check (-not (Test-Menu $xl)) "$Tag 打开加载项不隐式初始化：菜单不在位" }
+        if (-not $menuAtStart) { Check (-not (Test-Menu $xl)) "$Tag 打开加载项不隐式初始化：在位标记不在位" }
 
         $null = $xl.Run('AttachLink_Initialize')
         $xl.EnableEvents = $true
-        Check (Test-Menu $xl) "$Tag 显式初始化后菜单在位"
+        Check (Test-Menu $xl) "$Tag 显式初始化后在位标记在位"
+        Check ([string]$xl.Run('AttachLink_BeaconState') -eq '1|0|0') ('{0} 在位标记形态：1 个、不可见、无标题（实际 {1}）' -f $Tag, [string]$xl.Run('AttachLink_BeaconState'))
         Check ($xl.Run('AttachLink_SelfTest') -eq $true) "$Tag SelfTest 为真"
         $ver = [string]$xl.Run('AttachLink_GetVersion')
         Check ($ver -eq $script:expectVer) ('{0} 版本 = {1}（实际 {2}）' -f $Tag, $script:expectVer, $ver)
@@ -208,11 +211,13 @@ function Invoke-Contract([bool]$EventsAtLoad, [string]$Tag) {
         $wb = $wbs.Add()
         $ws = $wb.Worksheets.Item(1)
         $wb.SaveAs((Join-Path $proj 'again.xlsx'), 51)
-        Check (Test-Menu $xl) "$Tag 关闭全部工作簿再开一本：菜单仍在位"
+        Check (Test-Menu $xl) "$Tag 关闭全部工作簿再开一本：在位标记仍在位"
         Remove-MenuTagControls $xl
-        Check (-not (Test-Menu $xl)) "$Tag 外部删除菜单控件后菜单不在位"
+        Check (-not (Test-Menu $xl)) "$Tag 外部删除标记控件后标记不在位"
         $null = $xl.Run('AttachLink_EnsureMenu')
-        Check (Test-Menu $xl) "$Tag EnsureMenu（右键自愈用的过程）把菜单补回"
+        Check (-not (Test-Menu $xl)) "$Tag EnsureMenu 在 Excel 下不补任何命令栏控件（右键菜单已迁移到功能区，死标记交给看门狗）"
+        $null = $xl.Run('AttachLink_Initialize')
+        Check ([string]$xl.Run('AttachLink_BeaconState') -eq '1|0|0') "$Tag 再次 Initialize 把在位标记补回（1|0|0）"
         Test-HostUiOff (Read-HostUiState $xl) "$Tag 全部步骤之后宿主两项设置仍为 False"
     } catch {
         Check $false ("$Tag 执行异常: " + $_.Exception.Message.Split("`n")[0])
@@ -245,11 +250,15 @@ $bindBody = Get-ProcBody $tw 'AttachLink_BindEvents'
 Check ($null -ne $bindBody -and $bindBody.Contains('Set app = Application') -and -not $bindBody.Contains('On Error')) 'A4 AttachLink_BindEvents：过程体是 Set app = Application，不吞错误'
 Check (@([regex]::Matches($tw, '(?m)^\s*Public Sub AttachLink_BindEvents\s*\(')).Count -eq 1) 'A4 AttachLink_BindEvents 是 Public（标准模块要调用它）'
 $initBody = Get-ProcBody $bas 'AttachLink_Initialize'
-Check ($null -ne $initBody -and $initBody.Contains('ThisWorkbook.AttachLink_BindEvents') -and $initBody.IndexOf('ThisWorkbook.AttachLink_BindEvents') -lt $initBody.IndexOf('RegisterMenu True')) 'A5 AttachLink_Initialize 先挂应用事件（带 ThisWorkbook 对象名）、再注册菜单'
+Check ($null -ne $initBody -and $initBody.Contains('ThisWorkbook.AttachLink_BindEvents') -and $initBody.IndexOf('ThisWorkbook.AttachLink_BindEvents') -lt $initBody.IndexOf('RegisterMenu True')) 'A5 AttachLink_Initialize 先挂应用事件（带 ThisWorkbook 对象名）、再登记在位标记'
 $autoBody = Get-ProcBody $bas 'Auto_Open'
 Check ($null -ne $autoBody -and $autoBody.Contains('AttachLink_Initialize')) 'A6 Auto_Open 仍调用 AttachLink_Initialize（交互式启动的入口）'
 $rcBody = Get-ProcBody $tw 'app_SheetBeforeRightClick'
-Check ($null -ne $rcBody -and $rcBody.Contains('AttachLink_EnsureMenu') -and $rcBody.Contains('AttachLink_NotifyNormalizeFailure')) 'A7 右键处理：补回菜单 + 归一化失败提醒（原「打开时提醒」改到这里）'
+Check ($null -ne $rcBody -and $rcBody.Contains('AttachLink_EnsureMenu') -and $rcBody.Contains('AttachLink_NotifyNormalizeFailure')) 'A7 右键处理：菜单自愈（只在 WPS 表格下起作用）+ 归一化失败提醒（原「打开时提醒」改到这里）'
+$ensureBody = Get-ProcBody $bas 'AttachLink_EnsureMenu'
+Check ($null -ne $ensureBody -and $ensureBody.Contains('If Not IsWpsHost() Then Exit Sub') -and $ensureBody.IndexOf('IsWpsHost()') -lt $ensureBody.IndexOf('RegisterMenu True')) 'A9 AttachLink_EnsureMenu：非 WPS 表格直接返回，Excel 下不会补出右键菜单'
+$rmBody = Get-ProcBody $bas 'RegisterMenu'
+Check ($null -ne $rmBody -and $rmBody.Contains('If IsWpsHost() Then') -and $rmBody.Contains('RegisterContextMenu') -and $rmBody.Contains('RegisterBeacon')) 'A10 RegisterMenu 按宿主分流：WPS 表格建右键菜单，Excel 只建不可见的在位标记'
 $verMatch = [regex]::Match($bas, 'ATTACHLINK_VERSION As String = "([0-9.]+)"')
 $script:expectVer = $verMatch.Groups[1].Value
 Check ($script:expectVer -ne '') 'A8 源码里的版本常量可读'

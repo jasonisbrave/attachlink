@@ -1,5 +1,5 @@
 @echo off
-rem AttachLink v1.7.0 test kit: stop the recorder and pack everything into one zip.
+rem AttachLink v1.7.1 test kit: stop the recorder and pack everything into one zip.
 rem The recorder lives where the installer put it (recorded in %LOCALAPPDATA%\AttachLink\testkit-dir.txt),
 rem so this also works after the installer exe has been deleted.
 setlocal

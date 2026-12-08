@@ -629,7 +629,14 @@ if ($MyInvocation.InvocationName -ne '.') {
                     if ($confLine.Count -gt 0) {
                         $confVal = ($confLine[0] -replace '^\s*ParentAllowlist\s*=\s*', '').Trim()
                         if ($confVal) {
-                            Write-Hc 'machine.conf' 'info' "父进程白名单生效中：$confVal（仅附着这些进程拉起的 Excel）"
+                            # 2026-12-08：白名单里出现以 - 开头的词不是进程名，是旧版提权传参缺陷写进配置的残迹
+                            # （看门狗因此不会附着任何 Excel，鼎信诺里不会出现 AttachLink）；一键安装会自动修复
+                            $confBad = @($confVal -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_.StartsWith('-') })
+                            if ($confBad.Count -gt 0) {
+                                Write-Hc 'machine.conf' 'warn' ("父进程白名单含无效项：" + ($confBad -join ',') + "。以 - 开头的词不是进程名，是旧版参数缺陷写进配置的残迹；看门狗因此不会附着任何 Excel，鼎信诺里不会出现 AttachLink。重新运行一次「一键安装」即可自动修复。") '重新运行「一键安装」（会自动清理这份坏配置）；或删除 watchdog.conf 恢复默认不过滤'
+                            } else {
+                                Write-Hc 'machine.conf' 'info' "父进程白名单生效中：$confVal（仅附着这些进程拉起的 Excel）"
+                            }
                         } else {
                             Write-Hc 'machine.conf' 'info' 'watchdog.conf 里 ParentAllowlist 为空（不过滤）'
                         }
@@ -672,10 +679,21 @@ if ($MyInvocation.InvocationName -ne '.') {
             if ($errLines.Count -eq 0) {
                 Write-Hc 'diag.logerrors' 'info' "最近 $($tailLines.Count) 行日志无错误关键字"
             } elseif ($serious.Count -eq 0) {
-                # 少量自愈类重试 = 正常瞬态；但持续发生说明看门狗长期附着不上（目标实例无响应或反复被打断）——升级 warn
+                # 少量自愈类重试 = 正常瞬态；但持续发生说明看门狗长期附着不上（目标实例无响应或反复被打断）——升级 warn。
+                # 「持续」只数最后一条成功记录（已装载并初始化 / 已在位，无需装载）之后的重试：鼎信诺批量生成底稿时会开一些
+                # 一闪而过的窗口，看门狗逐个附着失败、退避重试，随后对真正的底稿窗口装载成功——这些重试已经自愈，不计入
+                # （2026-12-08 实测：10 条重试跨越 12 分钟，全部发生在成功装载之前）。成功记录之后还在重试的，才算没恢复。
+                $lastOk = -1
+                for ($ti = 0; $ti -lt $tailLines.Count; $ti++) {
+                    if ($tailLines[$ti] -match '已装载并初始化|已在位，无需装载') { $lastOk = $ti }
+                }
+                $pending = @()
+                for ($ti = ($lastOk + 1); $ti -lt $tailLines.Count; $ti++) {
+                    if ($benign -contains $tailLines[$ti]) { $pending += $tailLines[$ti] }
+                }
                 $now = Get-Date
                 $retryTimes = @()
-                foreach ($bl in $benign) {
+                foreach ($bl in $pending) {
                     # 时间戳取日志行首 MM-dd HH:mm:ss；跨天按日期差处理（1 月接 12 月的极端跨度不影响「分钟级」判定）
                     if ($bl -match '^(\d{2})-(\d{2})[ ](\d{2}):(\d{2}):(\d{2})') {
                         try { $retryTimes += [DateTime]::new($now.Year, [int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4], [int]$Matches[5]) } catch {}
@@ -688,9 +706,11 @@ if ($MyInvocation.InvocationName -ne '.') {
                     if ($lastT -lt $firstT) { $lastT = $lastT.AddDays(1) }
                     $spanMin = [int][math]::Floor(($lastT - $firstT).TotalMinutes)
                 }
-                $sustained = ($benign.Count -ge 20) -or ($benign.Count -ge 10 -and $spanMin -ge 10)
+                $sustained = ($pending.Count -ge 20) -or ($pending.Count -ge 10 -and $spanMin -ge 10)
                 if ($sustained) {
-                    Write-Hc 'diag.logerrors' 'warn' ("看门狗持续附着失败（最近 {0} 行有 {1} 条退避重试，跨越约 {2} 分钟）——目标实例可能长期无响应，或看门狗反复被打断" -f $tailLines.Count, $benign.Count, $spanMin) '若持续出现请排查目标 Excel 实例是否卡死、看门狗是否被安全软件反复打断；仍无法定位时把看门狗日志发给维护者'
+                    Write-Hc 'diag.logerrors' 'warn' ("看门狗持续附着失败（最近 {0} 行有 {1} 条退避重试、其后没有再成功附着，跨越约 {2} 分钟）——目标实例可能长期无响应，或看门狗反复被打断" -f $tailLines.Count, $pending.Count, $spanMin) '若持续出现请排查目标 Excel 实例是否卡死、看门狗是否被安全软件反复打断；仍无法定位时把看门狗日志发给维护者'
+                } elseif ($pending.Count -lt $benign.Count) {
+                    Write-Hc 'diag.logerrors' 'info' "最近 $($tailLines.Count) 行日志有 $($benign.Count) 条自愈类重试（其中 $($benign.Count - $pending.Count) 条其后已成功附着或在位，属正常瞬态），无严重错误"
                 } else {
                     Write-Hc 'diag.logerrors' 'info' "最近 $($tailLines.Count) 行日志有 $($benign.Count) 条自愈类重试（附着失败退避重试等，属正常瞬态），无严重错误"
                 }
@@ -700,7 +720,8 @@ if ($MyInvocation.InvocationName -ne '.') {
             }
         }
 
-        # diag.setuplog：安装器日志里最近一次结论（[结果] 行）
+        # diag.setuplog：安装器日志里最近的一条 [结果] 行——可能是更早的另一次运行（一键安装流程内部跑健康检查时，这一次的
+        # [结果] 行要等安装动作结束才写），所以措辞如实说「最近的一条结论」，不下「本次安装的结论」的判断
         $setupLog = ''
         foreach ($cand in @((Join-Path (Split-Path -Parent $PayloadDir) 'AttachLinkSetup.log'), (Join-Path $env:TEMP 'AttachLinkSetup.log'))) {
             if ($cand -and (Test-Path -LiteralPath $cand)) { $setupLog = $cand; break }
@@ -715,7 +736,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             if ($resultLines.Count -gt 0) {
                 $rl = [string]$resultLines[0]
                 if ($rl.Length -gt 200) { $rl = $rl.Substring(0, 200) }
-                Write-Hc 'diag.setuplog' 'info' "安装器日志最近结论：$rl"
+                Write-Hc 'diag.setuplog' 'info' "安装器日志里最近的一条结论（可能是更早的另一次运行）：$rl"
             } else {
                 Write-Hc 'diag.setuplog' 'info' '安装器日志里没有 [结果] 行（可能尚未跑过安装动作）'
             }

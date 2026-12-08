@@ -1,7 +1,11 @@
 ﻿<#
-    AttachLink 测试记录工具（v1.7.0 测试包配套）
+    AttachLink 测试记录工具（v1.7.1 测试包配套）
 
-    作用：把测试期间发生的事自动记下来，打包发回维护者。只读——不改注册表、不改任何设置、不向 Excel 发送任何消息。
+    作用：把测试期间发生的事自动记下来，打包发回维护者。只读——不改注册表、不改任何设置、不模拟鼠标键盘、不发消息关窗口。
+    v1.7.1 起 Excel 下的入口在功能区：记录器另外用系统无障碍接口（和读屏软件走同一条路）记功能区按钮的点击，
+    记成 RIB+ 行——按钮名取自按钮的「调用」事件，点击时刻取自「按钮被调用」的系统事件（按钮按下的那一刻，不用等 Excel 把对话框弹出来，
+    所以 Excel 卡住几秒才出对话框也看得出来）；摘要按「点击按钮 → 出现对话框」的间隔算。
+    v1.7.0 及更早测试包的旧记录仍按「右键菜单关闭 → 出现对话框」算。
 
     怎么用：测试版安装器在「一键安装」结束后会自动开始记录，并把本脚本和两个 cmd 放到桌面的 AttachLink_test 文件夹：
         重新开始记录.cmd       记录自动停止（最长 12 小时）之后、还想继续记时双击
@@ -23,8 +27,14 @@ param(
 $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 $script:kitName = 'AttachLinkTestRecorder.ps1'
-$script:excelMenu = @('Net UI Tool Window', '#32768')      # Excel 右键菜单的窗口类
+$script:excelMenu = @('Net UI Tool Window', '#32768')      # Excel 右键菜单的窗口类（只有 v1.7.0 及更早测试包的记录用得上）
 $script:redactCls = @('EXCEL7', 'XLMAIN', 'KPromeMainWindow', 'OpusApp')   # 这些窗口的标题是底稿名，只记长度
+# 功能区「AttachLink」选项卡上会出对话框的按钮名（功能区收窄 / 最小化后，弹出面板里的项用的是屏幕提示文字，所以两种都列）
+$script:ribNames = @(
+    '附件链接', '文件夹引用', '底稿引用', '重命名', '清单体检', '断链修复', '版本更新', '归档迁移', '附件删除', '清除链接', '检查更新',
+    '插入附件链接（可多选）', '插入文件夹引用', '插入底稿引用', '重命名链接显示名', '附件清单 / 体检', '附件断链修复', '附件版本更新',
+    '归档迁移（批量）', '附件删除（删链接+文件）', '清除选区链接'
+)
 
 # ---------- 存放位置：脚本所在文件夹优先，不可写时退到桌面 ----------
 function Get-RecordsDir {
@@ -153,6 +163,183 @@ public static class RecWin
     public static bool Hung(long h) { return IsHungAppWindow(new IntPtr(h)); }
 }
 '@
+    # ---- 功能区按钮点击事件（只读订阅）----
+    # 订阅 / 退订都在后台线程里做：Excel 卡住时无障碍查询可能要等几秒，不能拖慢上面每秒一轮的窗口轮询。
+    # 事件处理里只留「名字在 AttachLink 按钮名单里」的元素，其余立即丢弃。
+    $ribOk = $false; $ribAttached = @{}
+    try {
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Threading;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Automation;
+
+public static class RecRib
+{
+    // 队列里每项：点击时刻(HH:mm:ss.fff)|进程号|功能区窗口句柄|按钮名|滞后毫秒|时间来源(WE / UIA)
+    public static ConcurrentQueue<string> Q = new ConcurrentQueue<string>();
+    public static HashSet<string> Names = new HashSet<string>(StringComparer.Ordinal);
+    public static string LastError = "";
+    public static int AttachedCount = 0;
+    public static int FailedCount = 0;
+    public static int HookState = 0;       // 0 = 还没装；1 = 已装上；-1 = 装失败（这时点击时刻只能退回「调用」事件到达的时间）
+    public static int WeCount = 0;         // 收到的按钮调用系统事件数（所有按钮，含不是 AttachLink 的）
+    public static int PairedCount = 0;     // 用系统事件的时间当点击时刻的次数
+
+    static BlockingCollection<long> cmds = new BlockingCollection<long>();   // 正数：订阅该窗口；-1：全部退订；其他负数：退订该窗口
+    static Dictionary<long, AutomationEventHandler> handlers = new Dictionary<long, AutomationEventHandler>();
+    static Thread worker;
+    static Thread hookThread;
+    static IntPtr hookHandle = IntPtr.Zero;
+    static WinEventDelegate hookKeep;
+
+    delegate void WinEventDelegate(IntPtr hHook, uint evt, IntPtr hwnd, int idObject, int idChild, uint idEventThread, uint dwmsEventTime);
+    [StructLayout(LayoutKind.Sequential)] struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public int x; public int y; }
+    [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventDelegate proc, uint pid, uint tid, uint flags);
+    [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr hHook);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] static extern int GetMessage(out MSG m, IntPtr h, uint a, uint b);
+    [DllImport("user32.dll")] static extern bool TranslateMessage(ref MSG m);
+    [DllImport("user32.dll")] static extern IntPtr DispatchMessage(ref MSG m);
+    [DllImport("kernel32.dll")] static extern uint GetTickCount();
+
+    class We { public DateTime T; public int Pid; public long Hwnd; public bool Used; }
+    static List<We> weList = new List<We>();
+    static object weLock = new object();
+
+    public static void Start()
+    {
+        if (worker != null) { return; }
+        worker = new Thread(Loop);
+        worker.IsBackground = true;
+        worker.Name = "RecRib";
+        worker.Start();
+        hookThread = new Thread(HookLoop);
+        hookThread.IsBackground = true;
+        hookThread.Name = "RecRibHook";
+        hookThread.SetApartmentState(ApartmentState.STA);
+        hookThread.Start();
+    }
+
+    // 「按钮被调用」的系统无障碍事件：由系统在按钮按下的那一刻送来，不用等 Excel 把对话框弹出来。
+    // 这里只记时间和窗口，不去问 Excel 任何事（问了会被卡住的 Excel 拖住）。
+    static void HookLoop()
+    {
+        try
+        {
+            hookKeep = delegate(IntPtr hh, uint evt, IntPtr hwnd, int idObject, int idChild, uint tid, uint tms)
+            {
+                try
+                {
+                    StringBuilder sb = new StringBuilder(128);
+                    GetClassName(hwnd, sb, 128);
+                    if (sb.ToString() != "NetUIHWND") { return; }
+                    uint pid; GetWindowThreadProcessId(hwnd, out pid);
+                    DateTime t = DateTime.Now.AddMilliseconds(-(int)(GetTickCount() - tms));
+                    lock (weLock)
+                    {
+                        weList.Add(new We { T = t, Pid = (int)pid, Hwnd = hwnd.ToInt64() });
+                        WeCount++;
+                        if (weList.Count > 200) { weList.RemoveRange(0, 100); }
+                    }
+                }
+                catch { }
+            };
+            hookHandle = SetWinEventHook(0x8013, 0x8013, IntPtr.Zero, hookKeep, 0, 0, 0);
+            if (hookHandle == IntPtr.Zero) { HookState = -1; LastError = "SetWinEventHook 失败"; return; }
+            HookState = 1;
+            MSG m;
+            while (GetMessage(out m, IntPtr.Zero, 0, 0) > 0) { TranslateMessage(ref m); DispatchMessage(ref m); }
+        }
+        catch (Exception ex) { HookState = -1; LastError = ex.Message; }
+    }
+
+    static void Loop()
+    {
+        foreach (long cmd in cmds.GetConsumingEnumerable())
+        {
+            if (cmd == -1)
+            {
+                try { Automation.RemoveAllEventHandlers(); } catch { }
+                handlers.Clear();
+                try { if (hookHandle != IntPtr.Zero) { UnhookWinEvent(hookHandle); } } catch { }
+                continue;
+            }
+            long hwnd = Math.Abs(cmd);
+            if (cmd < 0) { Detach(hwnd); continue; }
+            if (handlers.ContainsKey(hwnd)) { continue; }
+            try
+            {
+                AutomationElement root = AutomationElement.FromHandle(new IntPtr(hwnd));
+                AutomationEventHandler eh = delegate(object sender, AutomationEventArgs e)
+                {
+                    try
+                    {
+                        AutomationElement s = sender as AutomationElement;
+                        if (s == null) { return; }
+                        DateTime now = DateTime.Now;
+                        string name = s.Current.Name;
+                        if (string.IsNullOrEmpty(name) || !Names.Contains(name)) { return; }
+                        int pid = s.Current.ProcessId;
+                        long nh = 0;
+                        try { int[] rid = s.GetRuntimeId(); if (rid != null && rid.Length > 1) { nh = rid[1]; } } catch { }
+                        // 「调用」事件要等 Excel 的对话框出来后才到；按钮名从它身上取，点击时刻配给同一窗口里最近的那条系统事件
+                        DateTime click = now; string via = "UIA"; int lag = 0;
+                        lock (weLock)
+                        {
+                            for (int i = weList.Count - 1; i >= 0; i--)
+                            {
+                                We w = weList[i];
+                                if (w.Used || w.Pid != pid || (nh != 0 && w.Hwnd != nh) || w.T > now) { continue; }
+                                if ((now - w.T).TotalSeconds > 60) { break; }
+                                w.Used = true; click = w.T; via = "WE"; lag = (int)(now - w.T).TotalMilliseconds; PairedCount++;
+                                break;
+                            }
+                        }
+                        Q.Enqueue(click.ToString("HH:mm:ss.fff") + "|" + pid + "|" + nh + "|" + name + "|" + lag + "|" + via);
+                    }
+                    catch (Exception ex) { LastError = ex.Message; }
+                };
+                Automation.AddAutomationEventHandler(InvokePattern.InvokedEvent, root, TreeScope.Subtree, eh);
+                handlers[hwnd] = eh;
+                AttachedCount++;
+            }
+            catch (Exception ex) { FailedCount++; LastError = ex.Message; }
+        }
+    }
+
+    static void Detach(long hwnd)
+    {
+        try
+        {
+            AutomationEventHandler eh;
+            if (handlers.TryGetValue(hwnd, out eh))
+            {
+                try { Automation.RemoveAutomationEventHandler(InvokePattern.InvokedEvent, AutomationElement.FromHandle(new IntPtr(hwnd)), eh); } catch { }
+                handlers.Remove(hwnd);
+            }
+        }
+        catch (Exception ex) { LastError = ex.Message; }
+    }
+
+    public static void Attach(long hwnd) { cmds.TryAdd(hwnd); }
+    public static void DetachAsync(long hwnd) { cmds.TryAdd(-hwnd); }
+    public static void DetachAll() { cmds.TryAdd(-1); }
+}
+'@ -ReferencedAssemblies 'UIAutomationClient', 'UIAutomationTypes' -ErrorAction Stop
+        foreach ($n in $script:ribNames) { [void][RecRib]::Names.Add($n) }
+        [RecRib]::Start()
+        $w0 = 0; while ([RecRib]::HookState -eq 0 -and $w0 -lt 20) { Start-Sleep -Milliseconds 100; $w0++ }
+        if ([RecRib]::HookState -lt 0) { Write-RecLog ((Get-RecTs (Get-Date)) + ' RIB~ pid=' + $PID + ' 系统事件钩子没装上（' + [RecRib]::LastError + '）：点击时刻只能取「调用」事件到达的时间，Excel 卡住时看到的间隔会偏短') }
+        $ribOk = $true
+    } catch {
+        Write-RecLog ((Get-RecTs (Get-Date)) + ' RIB? pid=' + $PID + ' 订阅不可用：功能区按钮点击不会被记下来，摘要里只能看到对话框。原因：' + $_.Exception.Message)
+    }
     $tracked = @('EXCEL', 'et', 'wps')       # 表格类进程；wps.exe 的后台进程很多，只记它们的窗口
     $procLines = @('EXCEL', 'et')            # 这两类进程记出现 / 消失
     $popupCls = @('Net UI Tool Window', '#32768', '#32770', 'Qt5QWindowPopupSaveBits', 'KMenuPopupWidget', 'NUIDialog')
@@ -226,6 +413,27 @@ public static class RecWin
                 }
             }
 
+            # 功能区按钮点击：给 Excel 的可见主窗口和「Net UI Tool Window」弹出面板订阅「调用」事件，把 AttachLink 按钮的点击记成 RIB+ 行
+            if ($ribOk) {
+                $ribSeen = @{}
+                foreach ($w in $top) {
+                    if (-not $w.Vis) { continue }
+                    if ($w.Cls -ne 'XLMAIN' -and $w.Cls -ne 'Net UI Tool Window') { continue }
+                    $wpid = [int]$w.Pid
+                    if (-not $procs.ContainsKey($wpid) -or $procs[$wpid].Name -ne 'EXCEL') { continue }
+                    $rkey = [long]$w.H
+                    $ribSeen[$rkey] = $true
+                    if (-not $ribAttached.ContainsKey($rkey)) { [RecRib]::Attach($rkey); $ribAttached[$rkey] = $t0 }
+                }
+                foreach ($rkey in @($ribAttached.Keys)) { if (-not $ribSeen.ContainsKey($rkey)) { [RecRib]::DetachAsync($rkey); $ribAttached.Remove($rkey) } }
+                $ritem = ''
+                while ([RecRib]::Q.TryDequeue([ref]$ritem)) {
+                    $rf = $ritem.Split('|')
+                    if ($rf.Length -lt 4) { continue }
+                    Write-RecLog ((Get-Date).ToString('MM-dd ') + $rf[0].Substring(0, 8) + ' RIB+ pid=' + $rf[1] + ' hwnd=' + $rf[2] + ' at=' + $rf[0] + ' via=' + $(if ($rf.Length -ge 6) { $rf[5] } else { 'UIA' }) + ' lag=' + $(if ($rf.Length -ge 5) { $rf[4] } else { '' }) + ' name=' + $rf[3])
+                }
+            }
+
             foreach ($p in $ps) {
                 $id = $p.Id
                 if (-not $procs.ContainsKey($id)) { continue }
@@ -252,6 +460,7 @@ public static class RecWin
         $spent = [int]((Get-Date) - $t0).TotalMilliseconds
         Start-Sleep -Milliseconds ([Math]::Max(50, 1000 - $spent))
     }
+    if ($ribOk) { try { [RecRib]::DetachAll(); Start-Sleep -Milliseconds 300 } catch {} }
     Write-RecLog ((Get-RecTs (Get-Date)) + ' END ' + $why)
     Remove-Item -LiteralPath $stopFlag -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue
@@ -398,10 +607,12 @@ function Write-EnvInfo([string]$file) {
 function Write-Summary([string[]]$logs, [string]$outFile) {
     $out = New-Object System.Collections.ArrayList
     $u8 = New-Object System.Text.UTF8Encoding($true)
-    [void]$out.Add('摘要：Excel 右键菜单关闭后，多久出现对话框（0～1 秒算正常）')
+    [void]$out.Add('摘要：Excel 下点击功能区「AttachLink」按钮后，多久出现对话框（0～1 秒算正常）')
+    [void]$out.Add('（v1.7.0 及更早测试包的记录里没有按钮点击事件，按「右键菜单关闭 → 出现对话框」的间隔算）')
     [void]$out.Add('')
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $events = New-Object System.Collections.ArrayList
+    $ribWarn = 0
     $li = 0; $ei = 0
     foreach ($lf in $logs) {
         $li++
@@ -412,12 +623,54 @@ function Write-Summary([string[]]$logs, [string]$outFile) {
             $m = [regex]::Match($rest, 'pid=(\d+)'); if (-not $m.Success) { continue }
             $k = 'other'
             if ($rest -match '^PROC-') { $k = 'PROC-' } elseif ($rest -match '^WIN\+ ') { $k = 'WIN+' } elseif ($rest -match '^WIN~ vis=1') { $k = 'WIN+' } elseif ($rest -match '^WIN- ') { $k = 'WIN-' }
-            [void]$events.Add([pscustomobject]@{ T = $t; I = ($ei++); K = $k; G = ($li.ToString() + '-' + $m.Groups[1].Value); Cls = [regex]::Match($rest, 'cls=(.*?) title=').Groups[1].Value; Title = [regex]::Match($rest, 'title=(.*)$').Groups[1].Value })
+            elseif ($rest -match '^RIB\+ ') { $k = 'RIB+' } elseif ($rest -match '^RIB\? ') { $k = 'RIB?'; $ribWarn++ }
+            [void]$events.Add([pscustomobject]@{ T = $t; I = ($ei++); K = $k; G = ($li.ToString() + '-' + $m.Groups[1].Value); Cls = [regex]::Match($rest, 'cls=(.*?) title=').Groups[1].Value; Title = [regex]::Match($rest, 'title=(.*)$').Groups[1].Value; Name = [regex]::Match($rest, ' name=(.*)$').Groups[1].Value })
         }
     }
     $normal = 0; $delayed = 0; $none = 0
-    foreach ($g in ($events | Group-Object G | Sort-Object { ($_.Group | Sort-Object T, I | Select-Object -First 1).T })) {
+    $clickNames = @{}
+    $realEvents = @($events | Where-Object { $_.K -ne 'RIB?' })
+    foreach ($g in ($realEvents | Group-Object G | Sort-Object { ($_.Group | Sort-Object T, I | Select-Object -First 1).T })) {
         $items = @($g.Group | Sort-Object T, I)
+        if (@($items | Where-Object { $_.K -eq 'RIB+' }).Count -gt 0) {
+            # ---- v1.7.1 起（Excel 下入口在功能区）：以按钮点击为起点 ----
+            # 点击时刻 = 按钮被按下那一刻（系统无障碍事件的时间），不等对话框出来。日志只精确到秒，所以：
+            # 「点击那一秒或下一秒出对话框」算正常，「隔 2 秒以上才出」算卡顿。对话框按时间就近配给点击，一个对话框只算一次。
+            $clicks = @($items | Where-Object { $_.K -eq 'RIB+' -and $_.Name -ne '检查更新' })      # 检查更新不在 Excel 里出对话框：结果在安装器窗口或发布页
+            foreach ($c in @($items | Where-Object { $_.K -eq 'RIB+' })) { $clickNames[$c.Name] = 1 + [int]$clickNames[$c.Name] }
+            $dialogs = @($items | Where-Object { $_.K -eq 'WIN+' -and $_.Cls -eq '#32770' })
+            $used = @{}
+            for ($ci = 0; $ci -lt $clicks.Count; $ci++) {
+                $c = $clicks[$ci]
+                $nextClick = $null
+                if ($ci + 1 -lt $clicks.Count) { $nextClick = $clicks[$ci + 1] }
+                $hit = -1
+                for ($j = 0; $j -lt $dialogs.Count; $j++) {
+                    $f = $dialogs[$j]
+                    if (-not $used[$j] -and $f.T -ge $c.T.AddSeconds(-1) -and $f.T -le $c.T.AddSeconds(1)) { $hit = $j; break }
+                }
+                if ($hit -ge 0) { $used[$hit] = $true; $normal++; continue }
+                $hit = -1
+                for ($j = 0; $j -lt $dialogs.Count; $j++) {
+                    $f = $dialogs[$j]
+                    if ($used[$j] -or $f.T -lt $c.T.AddSeconds(2)) { continue }
+                    if ($nextClick -and $f.T -ge $nextClick.T.AddSeconds(-1)) { break }      # 贴着下一次点击的对话框，算下一次点击的
+                    $hit = $j; break
+                }
+                if ($hit -ge 0) {
+                    $used[$hit] = $true
+                    $delayed++
+                    [void]$out.Add(('{0}  Excel(pid {1})：点击「{2}」 {3} 秒后才出现对话框「{4}」   <== 卡顿' -f $c.T.ToString('MM-dd HH:mm:ss'), ($c.G -replace '^\d+-', ''), $c.Name, [int]($dialogs[$hit].T - $c.T).TotalSeconds, $dialogs[$hit].Title))
+                } else {
+                    $none++
+                    $how = '随后 Excel 关闭'
+                    if ($nextClick) { $how = ([int]($nextClick.T - $c.T).TotalSeconds).ToString() + ' 秒后又点了一次（可能是点了取消，也可能第一次点击没反应）' }
+                    [void]$out.Add(('{0}  Excel(pid {1})：点击「{2}」后没有出现对话框；{3}' -f $c.T.ToString('MM-dd HH:mm:ss'), ($c.G -replace '^\d+-', ''), $c.Name, $how))
+                }
+            }
+            continue
+        }
+        # ---- v1.7.0 及更早测试包的记录：以右键菜单关闭为起点（原算法不变） ----
         $open = 0; $openIdx = -1
         for ($n = 0; $n -lt $items.Count; $n++) {
             $e = $items[$n]
@@ -453,6 +706,15 @@ function Write-Summary([string[]]$logs, [string]$outFile) {
         }
     }
     [void]$out.Add('')
+    if ($clickNames.Count -gt 0) {
+        $cn = @($clickNames.Keys | Sort-Object { -$clickNames[$_] } | ForEach-Object { $_ + ' ' + $clickNames[$_] })
+        [void]$out.Add('点击过的按钮：' + ($cn -join '、'))
+        [void]$out.Add('')
+    }
+    if ($ribWarn -gt 0) {
+        [void]$out.Add(('注意：有 {0} 条记录显示功能区点击订阅不可用（记录里的 RIB? 行），这段时间的按钮点击没有被记下来。' -f $ribWarn))
+        [void]$out.Add('')
+    }
     [void]$out.Add(('合计：同秒或下一秒出对话框 {0} 次；延迟 {1} 次；没出对话框 {2} 次。' -f $normal, $delayed, $none))
     if ($delayed -eq 0) { [void]$out.Add('这份记录里没有出现卡顿。') }
     [IO.File]::WriteAllLines($outFile, [string[]]$out.ToArray(), $u8)

@@ -3,19 +3,25 @@
 AttachLink 安装器的 tkinter 界面：只负责控件、日志展示与后台动作调度。
 安装、卸载、检查更新、一键更新的动作、结果文案和静默参数均见 setup_actions.py，本文件不复制业务逻辑。
 """
+import os
 import queue
 import re
 import sys
 import threading
 import tkinter as tk
+import urllib.parse
 import webbrowser
 from tkinter import messagebox, scrolledtext, ttk
 
 from setup_actions import (
     APP_TITLE,
+    ENV_MANIFEST_URL,
     OK,
     PARTIAL,
     ActionResult,
+    RELEASES_URL,
+    RIBBON_CHECK_MODE,
+    _LOOPBACK_HOSTS,
     append_log_file,
     apply_update,
     check_update,
@@ -26,6 +32,7 @@ from setup_actions import (
     install_all,
     log_file_path,
     read_version,
+    ribbon_check_update,
     run_cli,
     safe,
     save_log_beside_exe,
@@ -48,6 +55,27 @@ BANNER_TEXT = "#7a5d00"
 LINK_BLUE = "#0b5cad"
 PROGRESS_PREFIX = "【进度】"   # apply_update 推送的进度行前缀：`【进度】已下载\t总大小\t百分比%`
 
+# 仅测试用（2026-12-08 oracle S1）：环境变量 ATTACHLINK_TEST_AUTOCLOSE_MS=<毫秒> → 窗口隐藏、到点自动走一次关窗流程，
+# 用来在不出可见窗口的前提下回归「检查更新还没结束就关窗」。只在清单地址指向回环主机（环境变量
+# ATTACHLINK_UPDATE_MANIFEST_URL，与 setup_actions._env_manifest_url 同一判定）时生效，其余情况一律无效。
+TEST_AUTOCLOSE_ENV = "ATTACHLINK_TEST_AUTOCLOSE_MS"
+# 在途关窗时写在日志快照末尾的说明
+CLOSED_INFLIGHT_NOTE = "（检查更新尚未结束就关窗：本次按「检查失败」处理，以上为关窗时的日志内容）"
+# 关窗时检查更新没有任何结果（还没开始 / 线程刚结束、界面还没取到队列里的结果）：退出码不能是 0，按「检查失败」处理
+CLOSED_NO_RESULT_NOTE = "（检查更新还没有结果就关窗：本次按「检查失败」处理，以上为关窗时的日志内容）"
+
+
+def _test_autoclose_ms() -> int | None:
+    """返回自动关窗的毫秒数；不满足测试条件时返回 None（正常使用恒为 None）。"""
+    raw = os.environ.get(TEST_AUTOCLOSE_ENV, "").strip()
+    if not raw.isdigit():
+        return None
+    url = os.environ.get(ENV_MANIFEST_URL, "").strip()
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme in ("http", "https") and (parts.hostname or "").lower() in _LOOPBACK_HOSTS:
+        return int(raw)
+    return None
+
 
 def save_gui_log_snapshot(text: str, extra_note: str = "") -> str:
     """界面收尾统一的日志快照另存：交接模式（--updated-from）写到旧安装器所在目录——
@@ -57,7 +85,8 @@ def save_gui_log_snapshot(text: str, extra_note: str = "") -> str:
 
 
 class App:
-    def __init__(self, handoff: dict | None = None, autostart_install: bool = False) -> None:
+    def __init__(self, handoff: dict | None = None, autostart_install: bool = False,
+                 ribbon_check: bool = False) -> None:
         self.ver = read_version()
         self.outq: queue.Queue = queue.Queue()
         self.worker: threading.Thread | None = None
@@ -65,13 +94,24 @@ class App:
         self.buttons: dict[str, tk.Button | ttk.Button] = {}
         # 当前动作名（check_update / apply_update / 安装卸载动作），收尾时按动作分流呈现方式
         self.current_action = ""
+        # 功能区「检查更新」入口（命令行 /ribbon-check-update）：窗口打开后自动检查一次；
+        # 关窗时的退出码按检查结果给（0 已是最新 / 20 有新版本 / 21 失败），与 /check-update 的约定一致
+        self.ribbon_check = ribbon_check
+        self.ribbon_exit_code: int | None = None
         # 检查到的新版本信息与发布说明地址（结果对象尚未带回 notes_url，拿到之前链接不显示）
         self.update_info: dict | None = None
         self.update_notes_url: str | None = None
         self.progress_anim = False   # 总大小未知时进度条的流动动画是否已开启
 
         self.root = tk.Tk()
-        self.root.title(f"{APP_TITLE} v{self.ver}")
+        # 仅测试用（见 _test_autoclose_ms）：隐藏窗口，到点自动走一次关窗流程
+        self._test_autoclose_ms = _test_autoclose_ms()
+        if self._test_autoclose_ms:
+            self.root.withdraw()
+        title = f"{APP_TITLE} v{self.ver}"
+        if ribbon_check:
+            title += "（从功能区打开）"
+        self.root.title(title)
         self.root.geometry("820x600")
         self.root.minsize(700, 520)
         # 关窗守卫：后台任务（安装 / 卸载 / 更新）还活着时忽略关闭——半途掐断会留下半成品状态；
@@ -88,6 +128,11 @@ class App:
         if autostart_install:
             # 交接安装：窗口出现约 300ms 后自动执行一次与「一键安装」按钮完全相同的动作
             self.root.after(300, self.act_install_all)
+        if ribbon_check:
+            # 功能区入口：窗口出现约 400ms 后自动开始检查更新（不等它结束，窗口照常可操作）
+            self.root.after(400, self.act_check_update)
+        if self._test_autoclose_ms:
+            self.root.after(self._test_autoclose_ms, self._on_close)
 
     # ---------------- UI ----------------
     def _build_ui(self) -> None:
@@ -412,12 +457,48 @@ class App:
     def _on_close(self) -> None:
         # 关窗守卫：后台动作还在跑时忽略关闭请求（动作完成或失败后会自行恢复按钮并可正常关闭）
         if self.worker and self.worker.is_alive():
+            if self.ribbon_check and self.current_action == "check_update":
+                # 功能区入口的检查还没结束就关窗：检查只是联网读取，随时可以中断、不留半成品，按「失败」退出。
+                # 先把日志落盘（2026-12-08 oracle S1：这条路径原先不留快照），再关窗
+                self.ribbon_exit_code = 21
+                try:
+                    save_gui_log_snapshot(self.logbox.get("1.0", "end-1c"), CLOSED_INFLIGHT_NOTE)
+                except Exception:  # noqa: BLE001  留快照失败不影响关窗
+                    pass
+                self.root.destroy()
+                return
             messagebox.showwarning(
                 APP_TITLE,
                 "安装 / 卸载 / 更新正在进行，请等待完成后再关闭。",
                 parent=self.root,
             )
             return
+        if self.ribbon_check:
+            # 功能区入口：关窗前先把队列里还没被界面取走的内容取完（日志照常进日志框、随快照落盘；
+            # 检查更新已有结果就按结果给退出码——只调 _finish，不弹框）。之后仍没有结果就按「检查失败」（21）
+            # 处理：绝不能退出 0（2026-12-08 补充：探针发现「开窗 400ms 内就关窗，检查还没开始」和
+            # 「线程刚结束、_drain_queue 还没取到结果」两条路径原先会漏成退出码 0）。
+            try:
+                while True:
+                    item = self.outq.get_nowait()
+                    if isinstance(item, tuple) and item and item[0] == "__DONE__":
+                        if self.current_action == "check_update":
+                            self._finish(item[1])
+                    elif isinstance(item, str) and item.startswith(PROGRESS_PREFIX):
+                        pass
+                    else:
+                        self.log(item)
+            except queue.Empty:
+                pass
+            # 功能区入口没有「结果」对话框，原因都写在日志里：关窗前留一份快照到安装器旁边，便于排查
+            try:
+                if self.ribbon_exit_code is None:
+                    self.ribbon_exit_code = 21
+                    save_gui_log_snapshot(self.logbox.get("1.0", "end-1c"), CLOSED_NO_RESULT_NOTE)
+                else:
+                    save_gui_log_snapshot(self.logbox.get("1.0", "end-1c"))
+            except Exception:  # noqa: BLE001  留快照失败不影响关窗
+                pass
         self.root.destroy()
 
     # ---------------- actions ----------------
@@ -452,7 +533,9 @@ class App:
         self._start(standard_install, name="standard_install")
 
     def act_check_update(self) -> None:
-        self._start(check_update, name="check_update", status_text="正在检查更新…")
+        # 功能区入口（ribbon_check）走 ribbon_check_update：同一次检查，日志里多几行说明（含管理员会话提醒）
+        action = ribbon_check_update if self.ribbon_check else check_update
+        self._start(action, name="check_update", status_text="正在检查更新…")
 
     def act_apply_update(self) -> None:
         if self.worker and self.worker.is_alive():
@@ -488,6 +571,9 @@ class App:
 
     def _finish_check(self, result: ActionResult) -> None:
         """检查更新收尾：三种结果都不弹模态框——没事的事不打扰用户，原因都看日志"""
+        if self.ribbon_check:
+            # 功能区入口：把检查结果记成关窗时的退出码（0 已是最新 / 20 有新版本 / 21 失败，同 /check-update）
+            self.ribbon_exit_code = {OK: 0, PARTIAL: 20}.get(result.kind, 21)
         if result.kind == OK:
             self._hide_banner()
             self.status.configure(text=f"✓ {result.title} v{self.ver}", foreground=STATUS_OK)
@@ -499,9 +585,17 @@ class App:
                 if line.startswith("发布说明："):
                     notes_url = line[len("发布说明："):].strip() or None
             self._show_banner(latest=self._parse_latest(result.title), current=self.ver, notes_url=notes_url)
+            if self.ribbon_check:
+                self.log("\n有新版本：点提示条里的「一键更新」即可自动下载并安装（更新前请先保存并关闭 Excel）。")
         else:
             self._hide_banner()
             self.status.configure(text="⚠ " + result.title, foreground=STATUS_WARN)
+            if self.ribbon_check:
+                # 原因都在上面的日志里；这里补两行好找的：失败说明 + 发布页地址
+                self.log(f"\n检查更新失败：{(result.body or '').strip() or result.title}")
+                if result.hint:
+                    self.log(result.hint.strip())
+                self.log(f"也可以直接到发布页查看和下载：{RELEASES_URL}")
 
     def _finish_update(self, result: ActionResult) -> None:
         self._hide_banner()
@@ -564,15 +658,22 @@ class App:
             self._finish(finished)
         self.root.after(100, self._drain_queue)
 
-    def run(self) -> None:
+    def run(self) -> int:
         self.root.mainloop()
+        # 返回值只对功能区入口有意义（检查结果对应的退出码）；普通启动恒为 0
+        return 0 if self.ribbon_exit_code is None else self.ribbon_exit_code
 
 
 def main() -> None:
-    if len(sys.argv) > 1 and sys.argv[1].startswith("/"):
-        sys.exit(run_cli(sys.argv[1].lower()))
-    hand = handle_update_handoff()   # 更新交接：命令行带 --updated-from 时先替换旧安装器文件，再进界面
     args = sys.argv[1:]
+    if args and args[0].lower() == RIBBON_CHECK_MODE and not any(a.lower() == "--silent" for a in args[1:]):
+        # 功能区「检查更新」入口（窗口模式）：打开窗口并自动检查，关窗时按检查结果给退出码。
+        # 带 --silent 的形态走下面的 run_cli，不开窗口。
+        hand = handle_update_handoff()
+        sys.exit(App(handoff=hand, ribbon_check=True).run())
+    if args and args[0].startswith("/"):
+        sys.exit(run_cli(args[0].lower()))
+    hand = handle_update_handoff()   # 更新交接：命令行带 --updated-from 时先替换旧安装器文件，再进界面
     autostart = "--autostart-install" in args
     App(handoff=hand, autostart_install=autostart).run()
 

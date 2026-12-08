@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- AttachLink 1.7.1 顶部功能区标记（Excel；WPS 表格没有功能区，入口仍是单元格右键菜单）。
+     · 由 build\inject-ribbon.ps1 原样注入 xlam；回调在 AttachLinkRibbon.bas；控件 id 与回调名由 build\assert-ribbon.ps1 交叉核对
+     · 命名空间必须是 2006/01；任何不合法的元素或属性，Excel 都会静默丢弃整个功能区（不报错、不修复）
+     · 大按钮标签 4 个字，按每行 2 个字折成两行；小按钮标签单行；keytip 不超过 3 个字符且选项卡内不重复
+     · 按钮之间不加间距和分隔线（用户定稿）；操作指引写进 supertip，screentip 沿用原右键菜单的文字
+     · 选项卡不带定位属性，排在标签行最后（用户已接受） -->
+<customUI xmlns="http://schemas.microsoft.com/office/2006/01/customui" onLoad="AttachLinkRibbon_OnLoad">
+  <ribbon>
+    <tabs>
+      <tab id="AttachLink.Tab" label="AttachLink" keytip="K">
+        <group id="AttachLink.Group.Link" label="链接">
+          <button id="AttachLink.InsertFiles" label="附件链接" size="large"
+                  imageMso="AttachFile" keytip="A" screentip="插入附件链接（可多选）"
+                  supertip="选择一个或多个文件，复制到底稿同级的「附件」文件夹，并在选中的单元格里写入链接，一格一链；选区不够时自动向下扩展。快捷键 Ctrl+Shift+K。"
+                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
+          <button id="AttachLink.InsertFolder" label="文件夹引用"
+                  imageMso="Folder" keytip="F" screentip="插入文件夹引用"
+                  supertip="选择一个文件夹，整体复制到底稿的「附件」文件夹，并在当前单元格写入指向它的链接。"
+                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
+          <button id="AttachLink.InsertCrossRef" label="底稿引用"
+                  imageMso="CrossReferenceInsert" keytip="R" screentip="插入底稿引用"
+                  supertip="选择另一份底稿和其中一张工作表，把那份底稿的副本归档进「附件」文件夹，并在当前单元格写入链接。点击链接会打开那份底稿并跳到该工作表。"
+                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
+          <button id="AttachLink.RenameLink" label="重命名"
+                  imageMso="Rename" keytip="N" screentip="重命名链接显示名"
+                  supertip="逐个修改选区里附件链接显示出来的文字，链接指向的文件不变。"
+                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
+        </group>
+        <group id="AttachLink.Group.Manage" label="附件管理">
+          <button id="AttachLink.BuildIndex" label="清单体检" size="large"
+                  imageMso="CreateReport" keytip="I" screentip="附件清单 / 体检"
+                  supertip="扫描整份底稿的附件链接，生成或刷新「附件清单」工作表：逐个核对文件在不在、内容有没有被改动。只读检查，不改任何附件文件。"
+                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
+          <button id="AttachLink.Repair" label="断链修复"
+                  imageMso="HyperlinkEdit" keytip="B" screentip="附件断链修复"
+                  supertip="底稿搬移后链接失效时使用：选择附件现在所在的文件夹，按校验规则把断掉的链接重新接上。"
+                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
+          <button id="AttachLink.UpdateVersion" label="版本更新"
+                  imageMso="Import" keytip="V" screentip="附件版本更新"
+                  supertip="选中一个附件链接，选择新版本的文件替换旧版本：旧文件自动备份，并在清单的「更替记录」里留痕。"
+                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
+        </group>
+        <group id="AttachLink.Group.Archive" label="归档清理">
+          <button id="AttachLink.ArchiveMigrate" label="归档迁移" size="large"
+                  imageMso="Archive" keytip="G" screentip="归档迁移（批量）"
+                  supertip="底稿归档时使用：选择编制阶段的「附件」文件夹，整体移动到归档目录，并批量改写归档底稿里的链接。请先在归档目录中打开任一底稿。"
+                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
+          <button id="AttachLink.DeleteAttachment" label="附件删除"
+                  imageMso="Delete" keytip="D" screentip="附件删除（删链接+文件）"
+                  supertip="删除选区里的附件链接，以及「附件」文件夹里对应的文件或文件夹。不可撤销，执行前会列清单请你确认。"
+                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
+          <button id="AttachLink.ClearSelection" label="清除链接"
+                  imageMso="HyperlinkRemove" keytip="C" screentip="清除选区链接"
+                  supertip="只清除选区里的附件链接，「附件」文件夹里的文件保持不动。"
+                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
+        </group>
+        <group id="AttachLink.Group.Update" label="更新">
+          <button id="AttachLink.CheckUpdate" label="检查更新"
+                  imageMso="RefreshAll" keytip="U" screentip="检查更新"
+                  supertip="查看有没有新版本。本机留有安装器时，打开安装器窗口显示检查结果，检查期间可以继续使用 Excel；没有安装器时打开发布页，请在那里查看。这一步只检查，不改任何文件。"
+                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
+        </group>
+      </tab>
+    </tabs>
+  </ribbon>
+</customUI>

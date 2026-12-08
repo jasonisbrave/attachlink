@@ -7,7 +7,13 @@
 #     任何异常都会走 finally 还原；支持 Office 2010(14.0)~2016+(16.0)
 #   - .bas 源码按 UTF-8 读取，自动转为系统 ANSI（GBK）后导入，中文不乱码；
 #     ThisWorkbook 代码经 AddFromString 以 COM BSTR(UTF-16) 直传 VBE，无需转码
-#   - 构建完成后自动打开产物调用自检函数，编译错误会在这一步暴露
+#   - 构建前先过两道静态闸门：assert-vba.ps1（括号 / 引号配对）、
+#     assert-ribbon.ps1（功能区标记规则 + 与回调模块交叉核对）；源码里出现
+#     系统 ANSI(GBK) 编不出的字符直接报错（导入后会变成问号）
+#   - 功能区：保存 xlam 后由 inject-ribbon.ps1 把 src\ribbon\customUI.xml 注入包内
+#     （customUI 部件 + 包级关系，不登记 Override——登记了 Excel 会报「已删除的部件」）
+#   - 构建完成后自动打开产物调用自检函数，编译错误会在这一步暴露；
+#     自检用的是产物的副本（改成不重名的文件名），本机若装着同名加载项也不会串线
 # =====================================================================
 param(
     [string]$OutputDir = (Join-Path $PSScriptRoot '..\dist')
@@ -18,20 +24,55 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
 $srcBas = Join-Path $PSScriptRoot '..\src\AttachLink.bas'
 $srcTw  = Join-Path $PSScriptRoot '..\src\AttachLink.ThisWorkbook.vba'
-if (-not (Test-Path $srcBas)) { throw "找不到源码: $srcBas" }
-if (-not (Test-Path $srcTw))  { throw "找不到源码: $srcTw" }
+$srcRibbonXml = Join-Path $PSScriptRoot '..\src\ribbon\customUI.xml'
+$srcRibbonModules = @('AttachLinkRibbon.bas')
+$srcImageMsoList = Join-Path $PSScriptRoot 'imageMso-ok.txt'
+foreach ($p in @($srcBas, $srcTw, $srcRibbonXml, $srcImageMsoList) + @($srcRibbonModules | ForEach-Object { Join-Path $PSScriptRoot "..\src\$_" })) {
+    if (-not (Test-Path -LiteralPath $p)) { throw "找不到源码: $p" }
+}
 
 $OutputDir = [System.IO.Path]::GetFullPath($OutputDir)
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 $outXlam = Join-Path $OutputDir 'AttachLink.xlam'
 
+$utf8 = [System.Text.Encoding]::UTF8
+$ansi = [System.Text.Encoding]::GetEncoding(0)
+
+# ---- 闸门 1：静态语法（括号 / 引号配对）----
+$vbaSources = @($srcBas) + @($srcRibbonModules | ForEach-Object { Join-Path $PSScriptRoot "..\src\$_" }) + @($srcTw)
+. (Join-Path $PSScriptRoot 'assert-vba.ps1')
+foreach ($v in $vbaSources) { Assert-VbaDelimiters $v ([System.IO.File]::ReadAllText($v, $utf8)) }
+Write-Host ("静态语法闸门通过: {0} 个 VBA 源文件的括号 / 引号配对正常。" -f $vbaSources.Count)
+
+# ---- 闸门 2：功能区标记规则 + 与回调模块交叉核对 ----
+$imageMsoOk = @()
+foreach ($line in [System.IO.File]::ReadAllLines($srcImageMsoList, $utf8)) {
+    $n = $line.Trim()
+    if ($n -ne '' -and -not $n.StartsWith('#')) { $imageMsoOk += $n }
+}
+. (Join-Path $PSScriptRoot 'assert-ribbon.ps1')
+$ribbonCheck = Assert-RibbonMarkup -XmlPath $srcRibbonXml `
+    -ModulePath (Join-Path $PSScriptRoot ("..\src\" + $srcRibbonModules[0])) `
+    -EntryModulePath $srcBas -TabId 'AttachLink.Tab' -ImageMsoOk $imageMsoOk
+if ($ribbonCheck.Warnings.Count -gt 0) { throw ("功能区标记有未验证的图标，请先在真机上看过并登记到 imageMso-ok.txt：`n - " + ($ribbonCheck.Warnings -join "`n - ")) }
+Write-Host ("功能区标记闸门通过: 选项卡 {0}，{1} 个组、{2} 个控件、{3} 个回调。" -f $ribbonCheck.TabId, $ribbonCheck.Groups, $ribbonCheck.Controls, $ribbonCheck.Callbacks.Count)
+
 # 读取源码（UTF-8）；.bas 需转系统 ANSI——VBA IDE 导入要求 ANSI，中文系统即 GBK
 # （历史说明：曾在此编译 COM 引导器 AttachLinkShim.dll，该路线已废弃，源码归档于
 #   src\AttachLinkShim.cs，装载职责改由 scripts\watchdog.ps1 外部看门狗承担）
-$codeBas = [System.IO.File]::ReadAllText($srcBas, [System.Text.Encoding]::UTF8)
-$codeTw  = [System.IO.File]::ReadAllText($srcTw,  [System.Text.Encoding]::UTF8)
-$tempBas = Join-Path $env:TEMP 'AttachLink_build.bas'
-[System.IO.File]::WriteAllText($tempBas, $codeBas, [System.Text.Encoding]::GetEncoding(0))
+$codeTw = [System.IO.File]::ReadAllText($srcTw, $utf8)
+$tempDir = Join-Path $env:TEMP 'AttachLink17_build'
+New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+$moduleSources = @($srcBas) + @($srcRibbonModules | ForEach-Object { Join-Path $PSScriptRoot "..\src\$_" })
+$tempModules = @()
+foreach ($m in $moduleSources) {
+    $text = [System.IO.File]::ReadAllText($m, $utf8)
+    $back = $ansi.GetString($ansi.GetBytes($text))
+    if ($back -ne $text) { throw "源码含系统 ANSI(GBK) 无法编码的字符，导入后会变成问号，请改写该字符: $m" }
+    $tmp = Join-Path $tempDir ([System.IO.Path]::GetFileName($m))
+    [System.IO.File]::WriteAllText($tmp, $text, $ansi)
+    $tempModules += $tmp
+}
 
 $excel = $null
 $touched = @()
@@ -73,7 +114,7 @@ try {
 
     $wb = $excel.Workbooks.Add()
     $vbproj = $wb.VBProject
-    [void]$vbproj.VBComponents.Import($tempBas)
+    foreach ($tmp in $tempModules) { [void]$vbproj.VBComponents.Import($tmp) }
     $twComp = $vbproj.VBComponents.Item('ThisWorkbook')
     [void]$twComp.CodeModule.AddFromString($codeTw)
 
@@ -81,11 +122,36 @@ try {
     $wb.SaveAs($outXlam, 55)   # 55 = xlOpenXMLAddIn（.xlam 格式；18 才是老式 .xla 的 xlAddIn）
     $wb.Close($false)
 
-    # ---- 冒烟自检：打开产物并调用自检函数（触发模块编译，编译错误在此暴露）----
-    $wbTest = $excel.Workbooks.Open($outXlam)
-    $ok = $excel.Run('AttachLink_SelfTest')
-    $wbTest.Close($false)
-    if (-not $ok) { throw '自检失败: AttachLink_SelfTest 返回 False' }
+    # ---- 注入功能区标记 ----
+    . (Join-Path $PSScriptRoot 'inject-ribbon.ps1')
+    Add-AttachLinkRibbon -Xlam $outXlam -XmlPath $srcRibbonXml | Out-Null
+    $info = Get-AttachLinkRibbonInfo -Xlam $outXlam
+    if (-not $info.HasPart -or -not $info.HasRelationship) { throw '产物里没有功能区部件或包级关系。' }
+    if ($info.OverridePresent) { throw '产物的 [Content_Types].xml 登记了 customUI 的 Override（Excel 会报「已删除的部件」）。' }
+    Write-Host ("功能区标记已注入: 部件 {0}，关系 {1} 条，无 Override。" -f $info.HasPart, $info.RelationshipCount)
+
+    # ---- 冒烟自检：打开产物的副本并调用自检函数（触发模块编译，编译错误在此暴露）----
+    # 用副本 + 不重名的文件名：本机若装着同名加载项（AttachLink.xlam），不带限定的 Run 会串到那份上去
+    $smokeName = 'AttachLink17smoke.xlam'
+    $smokePath = Join-Path $tempDir $smokeName
+    Copy-Item -LiteralPath $outXlam -Destination $smokePath -Force
+    $wbTest = $excel.Workbooks.Open($smokePath)
+    try {
+        $names = @()
+        foreach ($c in $wbTest.VBProject.VBComponents) { $names += $c.Name }
+        foreach ($need in @('ThisWorkbook', 'AttachLink', 'AttachLinkRibbon')) {
+            if ($names -notcontains $need) { throw "产物缺少模块: $need（实际模块：$($names -join ', ')）" }
+        }
+        $ok = $excel.Run("'$smokeName'!AttachLink_SelfTest")
+        if (-not $ok) { throw '自检失败: AttachLink_SelfTest 返回 False' }
+        $okRib = $excel.Run("'$smokeName'!AttachLinkRibbon_SelfTest")
+        if (-not $okRib) { throw '自检失败: AttachLinkRibbon_SelfTest 返回 False' }
+        $ver = [string]$excel.Run("'$smokeName'!AttachLink_GetVersion")
+        Write-Host "产物自报版本: $ver"
+    } finally {
+        $wbTest.Close($false)
+        Remove-Item -LiteralPath $smokePath -Force -ErrorAction SilentlyContinue
+    }
 
     # ---- 看门狗启动器（v1.6.3）：与 xlam 一起产出，install-elevated.ps1 把它部署为计划任务的直接动作 ----
     & (Join-Path $PSScriptRoot 'make-launcher.ps1') -OutputDir $OutputDir
@@ -94,6 +160,7 @@ try {
 
     Write-Host "构建完成: $outXlam"
     Write-Host '自检通过: 模块编译正常。'
+    Write-Host ("功能区已注入: {0} 个组、{1} 个控件（回调 {2} 个）。" -f $ribbonCheck.Groups, $ribbonCheck.Controls, $ribbonCheck.Callbacks.Count)
     Write-Host '下一步安装: powershell -ExecutionPolicy Bypass -File install.ps1'
 }
 finally {
@@ -115,5 +182,5 @@ finally {
             Write-Warning ("AccessVBOM 还原失败 [{0}]: {1}" -f $key, $_.Exception.Message)
         }
     }
-    Remove-Item $tempBas -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
 }

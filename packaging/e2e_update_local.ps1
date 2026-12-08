@@ -7,7 +7,7 @@
 #   2) 把 exe/zip/清单复制到临时目录，改写清单 url 指向本地回环地址并用发布私钥重新签名
 #      （安装器的「--manifest-url 指向回环」测试模式允许 http 并放宽下载地址白名单，但清单验签无旁路）
 #   3) 起本地 http.server（记录 PID，结束时结束它）
-#   4) 依次验证：/check-update（读清单）→ /check-update（构造 v9.9.9 → exit 20）→
+#   4) 依次验证：/check-update（读清单）→ /check-update（构造同主版本号的「未来版本」→ exit 20）→
 #      /update --update-dry-run（下载/校验/解压）→ /selfcheck --updated-from --wait-pid 交接模拟
 # 期望末行 RESULT: PASS
 # =====================================================================
@@ -103,7 +103,10 @@ try {
     [IO.File]::WriteAllText($localManifest, (ConvertTo-Json -InputObject $mLocal), [Text.UTF8Encoding]::new($false))
     # 构造一个「未来版本」清单，验证 /check-update 的「有新版本 → exit 20」分支与 /update 的下载链路
     $mNew = Get-Content $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    $mNew.version = '9.9.9'
+    # 2026-12-08 起安装器只认本产品线的清单（签过名的 version 主版本号要与本线一致）：「未来版本」取同主版本号的最大值
+    # （如 1.999.999），不能再写 9.9.9——那会被当成另一条产品线的清单（exit 21，而不是 20）
+    $futureVersion = '{0}.999.999' -f [int](($Version -split '\.')[0])
+    $mNew.version = $futureVersion
     $mNew.url = "http://127.0.0.1:$Port/AttachLink-$Version.zip"   # 下载也走本地（回环清单的放宽只对本地测试生效）
     if ($script:haveKey) { $mNew = Sign-LocalManifest $mNew }
     $newManifest = Join-Path $serveDir 'latest-new.json'
@@ -129,10 +132,10 @@ try {
             -ArgumentList @('/check-update', '--manifest-url', "http://127.0.0.1:$Port/latest.json")
         Check ($p1.ExitCode -eq 0) "check-update：本地回环清单已重签名、可读可解析（exit=$($p1.ExitCode)，当前 v$Version 与清单同版 → 必须恰好为 0）"
 
-        # ---- 4b) /check-update：清单版本 9.9.9 → 有新版本 → exit 20 ----
+        # ---- 4b) /check-update：清单版本是同主版本号的「未来版本」→ 有新版本 → exit 20 ----
         $p1b = Start-Process -FilePath $exe -Wait -PassThru `
             -ArgumentList @('/check-update', '--manifest-url', "http://127.0.0.1:$Port/latest-new.json")
-        Check ($p1b.ExitCode -eq 20) "check-update：发现新版本 v9.9.9（exit=$($p1b.ExitCode)）"
+        Check ($p1b.ExitCode -eq 20) "check-update：发现新版本 v$futureVersion（exit=$($p1b.ExitCode)）"
 
         # ---- 4c) /update --update-dry-run：下载 → 校验 → 解压（不安装；用「未来版本」清单触发下载）----
         # v1.5.0：更新临时目录按次隔离（根目录下每次运行一个 GUID 子目录，并发更新互不干扰）
@@ -144,7 +147,7 @@ try {
         $subDirs = @(Get-ChildItem $updRoot -Directory -ErrorAction SilentlyContinue)
         Check ($subDirs.Count -eq 1) "update dry-run：临时目录按次隔离（恰好一个本次 GUID 子目录，实际 $($subDirs.Count) 个）"
         $updDir = if ($subDirs.Count -ge 1) { $subDirs[0].FullName } else { $updRoot }
-        $zipDown = Join-Path $updDir "AttachLink-$($mNew.version).zip"   # 文件名按清单版本命名（此处 9.9.9）
+        $zipDown = Join-Path $updDir "AttachLink-$($mNew.version).zip"   # 文件名按清单版本命名（此处为「未来版本」$futureVersion）
         $exeDown = Join-Path $updDir 'AttachLinkSetup.exe'
         Check (Test-Path $zipDown) "update dry-run：发布 zip 已下载到临时目录"
         Check ((Get-Item $zipDown).Length -eq $m0.size_zip) "update dry-run：zip 大小与清单一致"

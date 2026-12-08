@@ -392,6 +392,21 @@ try {
     # 只读核验：注入的注册表值原样未动
     Check ((Get-ItemProperty -LiteralPath "$officeRoot\16.0\Excel\Options").OPEN1 -eq '"AttachLink.xlam"') 'G1 只读：OPEN 值运行后原样'
 
+    # --- 场景 1a-1（2026-12-08）：watchdog.conf 白名单里有以 - 开头的词（旧版提权传参缺陷写进去的
+    #     「-Uninstall」残迹）→ machine.conf warn，说明不是进程名、看门狗不会附着任何 Excel、一键安装可自动修复
+    [IO.File]::WriteAllText("$machineDir\watchdog.conf", "ParentAllowlist=-Uninstall`r`n", [Text.UTF8Encoding]::new($false))
+    $out1b = @(& powershell -NoProfile -ExecutionPolicy Bypass -File $hcPath `
+        -LogPath $gLog -PayloadDir $payloadDir -OfficeRootKey $officeRoot `
+        -TaskName 'AttachLinkHealthTest-NoSuchTask' -MachineDir $machineDir)
+    $p1b = Parse-HcOutput $out1b
+    $confItem1b = @($p1b.Items | Where-Object { $_.Id -eq 'machine.conf' } | Select-Object -First 1)
+    Check ($confItem1b.Count -eq 1 -and $confItem1b[0].Status -eq 'warn') 'G1-1a-1 machine.conf：白名单含 -Uninstall → warn'
+    Check ($confItem1b[0].Message.Contains('-Uninstall') -and $confItem1b[0].Message.Contains('不是进程名') -and $confItem1b[0].Message.Contains('不会附着任何 Excel') -and $confItem1b[0].Message.Contains('一键安装')) ('G1-1a-1 machine.conf：warn 文案三点齐全（不是进程名 / 不附着 / 一键安装可修）；实际 ' + $confItem1b[0].Message)
+    $confHint1b = if ($p1b.Hints.ContainsKey('machine.conf')) { $p1b.Hints['machine.conf'] } else { '' }
+    Check ($confHint1b.Contains('一键安装')) 'G1-1a-1 machine.conf：HCHINT 提示重新一键安装'
+    # 恢复正常白名单，后续场景不受影响
+    [IO.File]::WriteAllText("$machineDir\watchdog.conf", "ParentAllowlist=sjp7.exe`r`n", [Text.UTF8Encoding]::new($false))
+
     # --- 场景 1a-2（2026-11-30 现场）：安装器日志里只有健康检查自己上一轮的那句「…没有 [结果] 行…」，
     #     不能被当成「最近结论」逐次嵌套；只认行首 [结果] ---
     $origSetupLog = [IO.File]::ReadAllText("$g\AttachLinkSetup.log")
@@ -496,6 +511,34 @@ try {
         -LogPath $gLog -PayloadDir $payloadDir -OfficeRootKey $officeRoot `
         -TaskName 'AttachLinkHealthTest-NoSuchTask' -MachineDir $noDir)
     Check ((Get-St (Parse-HcOutput $out2f) 'diag.logerrors') -eq 'info') 'G2f diag.logerrors：9 条（<10）即使跨度 20 分钟 → 仍 info'
+    # G2g（2026-12-08 实测误报）：12 条重试、跨度 15 分钟，但最后一条成功记录在它们之后（鼎信诺批量生成底稿时一闪而过的窗口）
+    #      → 重试已经自愈，不计入「持续」→ info，消息写明其中几条其后已成功附着或在位
+    $linesG2g = @($mins | ForEach-Object { '11-24 10:{0:D2}:00 附着失败 hwnd=5 : 测试错误（退避重试）' -f $_ }) +
+        @('11-24 10:16:00 已装载并初始化: hwnd=9 pid=9 版本=v1.7.1')
+    $linesG2g | Set-Content $gLog -Encoding UTF8
+    $out2g = @(& powershell -NoProfile -ExecutionPolicy Bypass -File $hcPath `
+        -LogPath $gLog -PayloadDir $payloadDir -OfficeRootKey $officeRoot `
+        -TaskName 'AttachLinkHealthTest-NoSuchTask' -MachineDir $noDir)
+    $le2g = @((Parse-HcOutput $out2g).Items | Where-Object { $_.Id -eq 'diag.logerrors' } | Select-Object -First 1)
+    Check ($le2g.Count -eq 1 -and $le2g[0].Status -eq 'info' -and $le2g[0].Message.Contains('12 条自愈类重试') -and $le2g[0].Message.Contains('其中 12 条其后已成功附着或在位')) ('G2g diag.logerrors：重试之后有成功装载 → 不算持续，info（实际「' + $le2g[0].Status + ' ' + $le2g[0].Message + '」）')
+    # G2g2：成功记录之后只剩 2 条重试（最后一条成功在中间）→ 仍 info，且只报「其中 10 条」已自愈
+    $linesG2g2 = @('11-24 09:59:00 已在位，无需装载: hwnd=3 pid=3') + @($mins | ForEach-Object { '11-24 10:{0:D2}:00 附着失败 hwnd=5 : 测试错误（退避重试）' -f $_ }) +
+        @('11-24 10:16:00 已在位，无需装载: hwnd=9 pid=9') +
+        @('11-24 10:17:00 附着失败 hwnd=6 : 测试错误（退避重试）', '11-24 10:18:00 附着失败 hwnd=7 : 测试错误（退避重试）')
+    $linesG2g2 | Set-Content $gLog -Encoding UTF8
+    $out2g2 = @(& powershell -NoProfile -ExecutionPolicy Bypass -File $hcPath `
+        -LogPath $gLog -PayloadDir $payloadDir -OfficeRootKey $officeRoot `
+        -TaskName 'AttachLinkHealthTest-NoSuchTask' -MachineDir $noDir)
+    $le2g2 = @((Parse-HcOutput $out2g2).Items | Where-Object { $_.Id -eq 'diag.logerrors' } | Select-Object -First 1)
+    Check ($le2g2.Count -eq 1 -and $le2g2[0].Status -eq 'info' -and $le2g2[0].Message.Contains('14 条自愈类重试') -and $le2g2[0].Message.Contains('其中 12 条其后已成功附着或在位')) ('G2g2 diag.logerrors：只数最后一条成功记录之后的 2 条 → info（实际「' + $le2g2[0].Status + ' ' + $le2g2[0].Message + '」）')
+    # G2h（反向断言）：成功记录在前、12 条跨度 15 分钟的重试在后 → 仍然 warn（真卡死的实例不能因为更早有过成功而被放过）
+    $linesG2h = @('11-24 09:59:00 已装载并初始化: hwnd=3 pid=3 版本=v1.7.1') + @($mins | ForEach-Object { '11-24 10:{0:D2}:00 附着失败 hwnd=5 : 测试错误（退避重试）' -f $_ })
+    $linesG2h | Set-Content $gLog -Encoding UTF8
+    $out2h = @(& powershell -NoProfile -ExecutionPolicy Bypass -File $hcPath `
+        -LogPath $gLog -PayloadDir $payloadDir -OfficeRootKey $officeRoot `
+        -TaskName 'AttachLinkHealthTest-NoSuchTask' -MachineDir $noDir)
+    $le2h = @((Parse-HcOutput $out2h).Items | Where-Object { $_.Id -eq 'diag.logerrors' } | Select-Object -First 1)
+    Check ($le2h.Count -eq 1 -and $le2h[0].Status -eq 'warn' -and $le2h[0].Message.Contains('看门狗持续附着失败') -and $le2h[0].Message.Contains('12 条退避重试') -and $le2h[0].Message.Contains('跨越约 15 分钟')) ('G2h diag.logerrors：成功记录之后的持续重试 → 仍 warn（实际「' + $le2h[0].Status + ' ' + $le2h[0].Message + '」）')
     # G3（NB-1b）：计划任务查询抛异常（注入）→ machine.deploy / machine.task = warn「无法确认」，其余机器项 skip 且消息可见「无法确认」
     '11-24 10:20:00 看门狗启动' | Set-Content $gLog -Encoding UTF8
     $out3 = @(& powershell -NoProfile -ExecutionPolicy Bypass -File $hcPath `

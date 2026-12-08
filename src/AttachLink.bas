@@ -24,9 +24,14 @@ Attribute VB_Name = "AttachLink"
 '      【移动】到归档目录同级（不留副本；目标同名以账套原件覆盖），
 '      并把归档目录全部底稿的附件链接改写为相对地址（处理绝对路径
 '      与 ../ 指回两种形态），使归档件自包含
-'   7. 右键菜单（单元格右键）：插入附件链接（可多选）/ 插入文件夹引用 /
-'      插入底稿引用 / 归档迁移（批量）+ 「附件管理」子菜单（附件清单 / 体检、
-'      附件断链修复、附件版本更新、重命名链接显示名、附件删除）
+'   7. 入口（1.7.1）：Excel 下是顶部功能区「AttachLink」选项卡——「链接」组（附件链接 /
+'      文件夹引用 / 底稿引用 / 重命名）、「附件管理」组（清单体检 / 断链修复 / 版本更新）、
+'      「归档清理」组（归档迁移 / 附件删除 / 清除链接）、「更新」组（检查更新）；标记在
+'      src\ribbon\customUI.xml，回调在 AttachLinkRibbon.bas。单元格右键菜单只在 WPS 表格下
+'      保留（WPS 没有功能区，菜单内容与 1.7.0 相同）。看门狗用的在位标记在两种宿主下
+'      都挂在单元格命令栏上（Excel 下不可见），见 RegisterMenu
+'   8. 检查更新（1.7.1，功能区「更新」组）：本机留有安装器副本时启动它检查，否则打开发布页；
+'      不阻塞 Excel，见「检查更新」一节
 ' 设计约定：
 '   - 与鼎信诺 COM 加载项共存（走「Excel 加载项」通道，不注册 COM）
 '   - 底稿文件保持无宏（宏全部在本加载项内，不污染底稿）
@@ -53,12 +58,23 @@ Public Const AUTO_EXTEND_CELLS As Boolean = True
 ' （三个入口相互独立）；False = 每次插入都提示
 Public Const NOTICE_ONCE_PER_FOLDER As Boolean = True
 ' 快捷键：插入附件链接 / 附件清单（改为 "" 可禁用）
-Public Const HOTKEY_INSERT As String = "^+a"    ' Ctrl+Shift+A
-Public Const HOTKEY_INDEX As String = "^+k"     ' Ctrl+Shift+K
+' 1.7.1：插入附件链接由 Ctrl+Shift+A 改为 Ctrl+Shift+K（Ctrl+Shift+A 与本机其它软件冲突，用户已指出）；
+'       附件清单 / 体检不再占全局快捷键（Ctrl+Shift+K 让给了插入），改走功能区按钮（键盘：Alt → K → I）。
+'       配置键 HOTKEY_INDEX 保留，填上组合键（如 "^+j"）即可恢复
+Public Const HOTKEY_INSERT As String = "^+k"    ' Ctrl+Shift+K
+Public Const HOTKEY_INDEX As String = ""        ' 空 = 不设快捷键（功能区「清单体检」按钮）
 ' 附件清单工作表名
 Public Const INDEX_SHEET_NAME As String = "附件清单"
 
 ' 版本号（单一事实源：安装器/看门狗日志/支持排障都以此为准；语义化递增）
+' 1.7.1：右键菜单整体迁移到顶部功能区（Excel）——新增 AttachLinkRibbon.bas 与标记 src\ribbon\customUI.xml：
+'       选项卡 AttachLink（KeyTip K）分四组：链接（附件链接 / 文件夹引用 / 底稿引用 / 重命名）、
+'       附件管理（清单体检 / 断链修复 / 版本更新）、归档清理（归档迁移 / 附件删除 / 清除链接）、
+'       更新（检查更新）。原右键菜单九项入口逐项对应，另把原先没有界面入口的「清除选区链接」也放了上去。
+'       Excel 下不再有可见的右键菜单项，只留不可见的在位标记（看门狗判定用，Tag 不变）；
+'       WPS 表格没有功能区，右键菜单原样保留。
+'       快捷键：插入附件链接改为 Ctrl+Shift+K，附件清单 / 体检不再占全局快捷键。
+'       新增「检查更新」：本机留有安装器副本时启动它检查（参数 /ribbon-check-update），否则打开发布页
 ' 1.7.0：预研基础第 5 步（不发版）——常驻看门狗换成预编译的 .NET 程序 AttachLink.Watchdog.exe（判定规则、装载流程、
 '       日志措辞与 PowerShell 版逐项等价；计划任务的直接动作仍是启动器，由它拉起 .NET 看门狗；部署时可带
 '       -LegacyPowerShell 退回 PowerShell 版）。本版 VBA 功能无变化，仅版本号
@@ -108,12 +124,27 @@ Public Const INDEX_SHEET_NAME As String = "附件清单"
 ' 1.2.1：风险处置（Issue #1）——看门狗父进程白名单（配置化默认开放）+ 装载版本日志
 ' 1.2.0：文件夹引用（复制入附件夹+夹内基线）/ 重命名链接显示名 / 插入对话框记忆上次源目录 / 右键菜单二级化
 ' ■ 发布流程约定：版本发布（GitHub Release + git push）必须先经用户确认
-Public Const ATTACHLINK_VERSION As String = "1.7.0"
+Public Const ATTACHLINK_VERSION As String = "1.7.1"
 '=====================================================================
 
 Private Const MENU_TAG As String = "AttachLinkCtx"
 ' 内容基线文件名（位于附件文件夹内，随附件夹整体迁移/同步；UTF-8，格式：相对子路径|SHA-256）
 Private Const BASELINE_FILE As String = "_attachlink_baseline.csv"
+
+' ---- 检查更新（功能区「更新」组，1.7.1；过程见「检查更新」一节）----
+' 安装器副本的位置（相对 %LOCALAPPDATA%）、发布页地址、启动安装器时带的参数
+Public Const UPDATE_INSTALLER_RELATIVE As String = "Programs\AttachLink\AttachLinkSetup.exe"
+Public Const UPDATE_RELEASES_URL As String = "https://github.com/jasonisbrave/attachlink/releases"
+Public Const UPDATE_RIBBON_ARG As String = "/ribbon-check-update"
+' 状态栏说明保留几秒后自动清掉；0 = 不自动清（一直留到别的功能改写状态栏）
+Public Const UPDATE_STATUS_SECONDS As Long = 10
+Private Const UPDATE_MSG_LAUNCH As String = "正在检查更新：结果稍后在安装器窗口里显示，期间可以继续使用 Excel"
+Private Const UPDATE_MSG_WEB As String = "本机没有安装器副本，已打开发布页，请在那里查看新版本"
+' 状态栏计时（一次性 OnTime）：预约时刻、写上去的那句话、原先的状态栏内容；到点后只在状态栏
+' 还显示着我们那句话时才恢复原样
+Private updateStatusAt As Date
+Private updateStatusText As String
+Private updateStatusPrev As Variant
 
 ' ■ VBA 位置规则：模块级 Declare 必须放在【第一条过程之前】（本声明区）。
 ' 曾放在模块中段导致全量编译失败——SaveAs(xlam) 触发全项目编译时报
@@ -140,6 +171,35 @@ Private Declare Function CryptHashData Lib "advapi32.dll" (ByVal hHash As Long, 
 Private Declare Function CryptGetHashParam Lib "advapi32.dll" (ByVal hHash As Long, ByVal dwParam As Long, ByRef pbData As Byte, ByRef pdwDataLen As Long, ByVal dwFlags As Long) As Long
 Private Declare Function CryptDestroyHash Lib "advapi32.dll" (ByVal hHash As Long) As Long
 Private Declare Function CryptReleaseContext Lib "advapi32.dll" (ByVal hProv As Long, ByVal dwFlags As Long) As Long
+#End If
+' ---- 检查更新（2026-12-08 council D）：判断 Excel 是否提权运行 + 把发布页地址写进剪贴板 ----
+' Excel 以管理员身份运行、而当前账户没有安装器副本时，不直接开浏览器（它也会以管理员权限打开、没有任何提示）；
+' 改为对话框给出发布页地址，同时放进剪贴板（CF_UNICODETEXT），提示用户到普通桌面打开。
+' IsUserAnAdmin 在 shell32（Vista 起公开导出）；剪贴板用 OpenClipboard / SetClipboardData 一小段。
+' 注意：VBA 里的函数名（AttachLink_IsUserAnAdmin）与导出名不同，必须写 Alias——不写时 VBA 按函数名去找导出、
+' 找不到（错误 453），而调用处有 On Error Resume Next，会把错误吞成「没提权」（2026-12-08 真机回归 R3 发现）。
+#If Win64 Then
+Private Declare PtrSafe Function AttachLink_IsUserAnAdmin Lib "shell32" Alias "IsUserAnAdmin" () As Long
+Private Declare PtrSafe Function AttachLink_ClipOpen Lib "user32" Alias "OpenClipboard" (ByVal hWnd As LongPtr) As Long
+Private Declare PtrSafe Function AttachLink_ClipEmpty Lib "user32" Alias "EmptyClipboard" () As Long
+Private Declare PtrSafe Function AttachLink_ClipSet Lib "user32" Alias "SetClipboardData" (ByVal uFormat As Long, ByVal hMem As LongPtr) As LongPtr
+Private Declare PtrSafe Function AttachLink_ClipClose Lib "user32" Alias "CloseClipboard" () As Long
+Private Declare PtrSafe Function AttachLink_GAlloc Lib "kernel32" Alias "GlobalAlloc" (ByVal uFlags As Long, ByVal dwBytes As LongPtr) As LongPtr
+Private Declare PtrSafe Function AttachLink_GLock Lib "kernel32" Alias "GlobalLock" (ByVal hMem As LongPtr) As LongPtr
+Private Declare PtrSafe Function AttachLink_GUnlock Lib "kernel32" Alias "GlobalUnlock" (ByVal hMem As LongPtr) As Long
+Private Declare PtrSafe Function AttachLink_GFree Lib "kernel32" Alias "GlobalFree" (ByVal hMem As LongPtr) As LongPtr
+Private Declare PtrSafe Function AttachLink_LCopyW Lib "kernel32" Alias "lstrcpyW" (ByVal dest As LongPtr, ByVal src As LongPtr) As LongPtr
+#Else
+Private Declare Function AttachLink_IsUserAnAdmin Lib "shell32" Alias "IsUserAnAdmin" () As Long
+Private Declare Function AttachLink_ClipOpen Lib "user32" Alias "OpenClipboard" (ByVal hWnd As Long) As Long
+Private Declare Function AttachLink_ClipEmpty Lib "user32" Alias "EmptyClipboard" () As Long
+Private Declare Function AttachLink_ClipSet Lib "user32" Alias "SetClipboardData" (ByVal uFormat As Long, ByVal hMem As Long) As Long
+Private Declare Function AttachLink_ClipClose Lib "user32" Alias "CloseClipboard" () As Long
+Private Declare Function AttachLink_GAlloc Lib "kernel32" Alias "GlobalAlloc" (ByVal uFlags As Long, ByVal dwBytes As Long) As Long
+Private Declare Function AttachLink_GLock Lib "kernel32" Alias "GlobalLock" (ByVal hMem As Long) As Long
+Private Declare Function AttachLink_GUnlock Lib "kernel32" Alias "GlobalUnlock" (ByVal hMem As Long) As Long
+Private Declare Function AttachLink_GFree Lib "kernel32" Alias "GlobalFree" (ByVal hMem As Long) As Long
+Private Declare Function AttachLink_LCopyW Lib "kernel32" Alias "lstrcpyW" (ByVal dest As Long, ByVal src As Long) As Long
 #End If
 ' CAPI 会话句柄（模块级保存，避免在多个函数签名里重复条件类型；0 = 未占用）
 #If Win64 Then
@@ -250,9 +310,12 @@ Public Sub Auto_Open()
     AttachLink_Initialize
 End Sub
 
-' 初始化入口（幂等，可重复调用）：挂应用事件、注册右键菜单与快捷键。
+' 初始化入口（幂等，可重复调用）：挂应用事件、注册在位标记（WPS 下是右键菜单）与快捷键。
 ' v1.6.4：挂应用事件（ThisWorkbook.AttachLink_BindEvents）挪到这里——原先在 Workbook_Open 里，
 ' 该入口已去掉（见 ThisWorkbook 模块头注释）
+' v1.7.1：Excel 下的可见右键菜单换成了顶部功能区（AttachLinkRibbon.bas）。这里注册的是看门狗用来
+'       判断「加载项在不在位」的标记，必须同步完成——看门狗调完本过程立刻去单元格命令栏查 Tag，
+'       而隐藏的自动化实例根本不加载功能区，标记不能依赖功能区的 onLoad
 Public Sub AttachLink_Initialize()
     ' 事件对象声明在 ThisWorkbook 模块里；标准模块调用文档模块里的过程必须带对象名（不带会报「子过程或函数未定义」）
     ThisWorkbook.AttachLink_BindEvents
@@ -261,9 +324,12 @@ Public Sub AttachLink_Initialize()
     If Len(HOTKEY_INDEX) > 0 Then Application.OnKey HOTKEY_INDEX, "AttachLink_BuildIndex"
 End Sub
 
-' 右键菜单自愈：菜单被其他加载项（如鼎信诺）重置/清除时，下次右键前自动补回
+' 右键菜单自愈（仅 WPS 表格）：菜单被其他加载项（如鼎信诺）重置/清除时，下次右键前自动补回。
+' v1.7.1：Excel 下已经没有可见的右键菜单，直接返回；Excel 下的在位标记如果被别的加载项清掉，
+' 看门狗会按「死菜单 / 未在位」重新装载并初始化，用不着在这里补
 Public Sub AttachLink_EnsureMenu()
     On Error Resume Next
+    If Not IsWpsHost() Then Exit Sub
     Dim cb As Object, c As Object, found As Boolean
     Set cb = Application.CommandBars("Cell")
     If cb Is Nothing Then Exit Sub
@@ -275,11 +341,63 @@ End Sub
 
 Public Sub Auto_Close()
     RegisterMenu False
+    AttachLink_UpdateStatusCancel
     If Len(HOTKEY_INSERT) > 0 Then Application.OnKey HOTKEY_INSERT
     If Len(HOTKEY_INDEX) > 0 Then Application.OnKey HOTKEY_INDEX
 End Sub
 
+' 注册 / 注销，按宿主分发：
+'   · WPS 表格：注册单元格右键菜单（RegisterContextMenu，内容与 1.7.0 相同——WPS 没有功能区）
+'   · Excel：只注册一个不可见的在位标记（RegisterBeacon）；可见入口全部在顶部功能区
+' 两种宿主下控件的 Tag 相同（MENU_TAG）：看门狗只认 Tag，不需要知道宿主是哪一种
 Private Sub RegisterMenu(ByVal adding As Boolean)
+    On Error Resume Next
+    If IsWpsHost() Then
+        RegisterContextMenu adding
+    Else
+        RegisterBeacon adding
+    End If
+End Sub
+
+' 在位标记（Excel）：单元格命令栏上一个不可见的临时控件，Tag = MENU_TAG，没有标题、没有动作。
+' 看门狗只查 Tag（WatchdogNet\Engine.cs 的 MenuExists、scripts\watchdog.ps1），不看标题、类型和
+' 可见性，所以标记不需要让人看见。必须是临时控件：非临时的控件会被 Excel 写进命令栏缓存，
+' 卸载后留下「死菜单」（test-deadmenu.ps1 的基线要求缓存是干净的）
+Private Sub RegisterBeacon(ByVal adding As Boolean)
+    Dim cb As Object, ctl As Object, beacon As Object
+    On Error Resume Next
+    Set cb = Application.CommandBars("Cell")
+    If cb Is Nothing Then Exit Sub
+    For Each ctl In cb.Controls
+        If ctl.Tag = MENU_TAG Then ctl.Delete
+    Next ctl
+    If Not adding Then Exit Sub
+    Set beacon = cb.Controls.Add(1, , , 1, True)
+    beacon.Tag = MENU_TAG
+    beacon.Visible = False
+    ' 没藏住就不能留：否则右键菜单里会多出一个空白项
+    If beacon.Visible Then beacon.Delete
+End Sub
+
+' 在位标记自检（两种宿主通用）：返回「带 Tag 的控件数|其中可见的|其中带标题的」。
+' Excel 期望 1|0|0（只有标记）；WPS 期望 5|5|5（四个一级项 + 「附件管理」）
+Public Function AttachLink_BeaconState() As String
+    Dim cb As Object, ctl As Object, n As Long, vis As Long, cap As Long
+    On Error Resume Next
+    Set cb = Application.CommandBars("Cell")
+    If cb Is Nothing Then Exit Function
+    For Each ctl In cb.Controls
+        If ctl.Tag = MENU_TAG Then
+            n = n + 1
+            If ctl.Visible Then vis = vis + 1
+            If Len(ctl.Caption & "") > 0 Then cap = cap + 1
+        End If
+    Next ctl
+    AttachLink_BeaconState = n & "|" & vis & "|" & cap
+End Function
+
+' 单元格右键菜单（仅 WPS 表格；v1.7.1 起在 Excel 下不再调用）
+Private Sub RegisterContextMenu(ByVal adding As Boolean)
     Dim cb As Object, ctl As Object, btn As Object
     On Error Resume Next
     Set cb = Application.CommandBars("Cell")
@@ -947,7 +1065,7 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
         wsIdx.Cells(r + 1, 1).Value = "未发现任何附件链接。"
     Else
         wsIdx.Cells(r + 1, 1).Value = "合计 " & total & " 个附件：正常 " & (total - brokenCnt) & _
-            "，断链 " & brokenCnt & IIf(brokenCnt > 0, "（可用右键菜单「附件断链修复」处理）", "") & _
+            "，断链 " & brokenCnt & IIf(brokenCnt > 0, "（可用「附件断链修复」处理）", "") & _
             IIf(changedCnt > 0, "，内容变更 " & changedCnt, "")
         wsIdx.Cells(r + 1, 1).Font.Bold = True
     End If
@@ -980,10 +1098,10 @@ Private Function BuildIndexInner(ByVal wb As Object, Optional ByVal cancelAfter 
         msg = "附件清单已更新：共 " & total & " 个附件，正常 " & (total - brokenCnt) & "，断链 " & brokenCnt
         If changedCnt > 0 Then
             msg = msg & "，内容变更 " & changedCnt & " 个（红字标注——未经「附件版本更新」流程的替换/篡改/同步同名覆盖）。" & vbCrLf & _
-                "如确为有意的版本更替，请选中该附件链接单元格，使用右键「附件版本更新」登记（留痕）；" & _
+                "如确为有意的版本更替，请选中该附件链接单元格，使用「附件版本更新」登记（留痕）；" & _
                 "全部重建基线才需删除附件夹内 " & BASELINE_FILE & " 后重新生成清单。"
         ElseIf brokenCnt > 0 Then
-            msg = msg & "。可用右键菜单「附件断链修复」重连。"
+            msg = msg & "。可用「附件断链修复」重连。"
         ElseIf unavailCnt > 0 Then
             msg = msg & "，内容校验不可用 " & unavailCnt & " 个（SHA-256 计算失败）。"
         ElseIf baseBroken Then
@@ -1106,7 +1224,7 @@ End Sub
 ' O-03：链接统一经 ResolveAttachTarget 规范化+边界校验——自称「附件\」却解析到
 '       附件夹外的（如 附件\..\x.pdf）计「链接路径异常」，不复制、不改指、不登记；
 '       附件夹之外的归档前指回形态（绝对路径 / ..\ 形态）仍按文件名在夹内根处理。
-' O-01：本附件夹已有同名文件夹时逐文件比对（修复源↔本地、本地↔基线），任一
+' O-01：本附件夹已有同名文件夹时逐文件比对（修复源对本地、本地对基线），任一
 '       同名文件缺失/不一致/哈希不可用即整项不动；全部一致仅改指不复制；
 '       本地多出修复源没有的文件不算冲突，但在汇总里如实说明。
 ' O-04：基线损坏 = 失败关闭（任何复制/合并/改指之前返回）。
@@ -1242,7 +1360,7 @@ Private Function RepairCoreInner(ByVal wb As Object, ByVal srcDir As String) As 
             ' ---- 文件夹链接 ----
             candPath = srcDir & "\" & fName
             If fso.FolderExists(localPath) Then
-                ' O-01：本附件夹已有同名文件夹——逐文件比对（修复源↔本地、本地↔基线），
+                ' O-01：本附件夹已有同名文件夹——逐文件比对（修复源对本地、本地对基线），
                 ' 任何不一致/缺失/哈希不可用 → 整项不动，绝不带覆盖合并（旧版 CopyFolder True
                 ' 会把本地较新文件覆盖掉、还会让「内容变更」警示消失）
                 fBad = False
@@ -1628,21 +1746,92 @@ Public Sub AttachLink_ClearSelection()
         Exit Sub
     End If
 
-    Dim cnt As Long, area As Object, c As Object
-    For Each area In Selection.Areas
-        For Each c In area.Cells
-            cnt = cnt + ClearCellLinks(c)
-        Next c
-    Next area
+    ' 成组工作表（多张表同时选中）时，Selection 只落在活动表上；清除要照顾到每一张被选中的表，
+    ' 按同一地址把每个被选中的表都算进来（2026-12-08 council E：受保护工作表混合选区也要逐格隔离）
+    Dim selSheets As Object, grouped As Boolean, addr As String
+    grouped = False
+    On Error Resume Next
+    Set selSheets = ActiveWorkbook.Windows(1).SelectedSheets
+    On Error GoTo Fail
+    If Not selSheets Is Nothing Then
+        If selSheets.Count > 1 Then grouped = True
+    End If
+    If grouped Then addr = Selection.Address
 
-    If cnt = 0 Then
+    ' 整张表受保护时直接拒绝（2026-12-08 评审会 E）：先请用户撤销工作表保护，不进入半完成；
+    ' 只有个别格子因别的原因失败才走下面的逐格隔离
+    Dim prot As Boolean, sh As Object
+    If grouped Then
+        For Each sh In selSheets
+            If sh.ProtectContents Then prot = True
+        Next sh
+    ElseIf ActiveSheet.ProtectContents Then
+        prot = True
+    End If
+    If prot Then
+        MsgBox "选区内有受保护的工作表，请先撤销工作表保护后再清除链接。", vbInformation, "AttachLink"
+        Exit Sub
+    End If
+
+    ' 先数一遍选区内的附件链接（2026-12-08 council E：清除是破坏性的动作，第一次有了可见的
+    ' 功能区按钮，先弹确认框并写明格式影响；只删链接、不动附件文件）
+    Dim wb As Object: Set wb = ActiveWorkbook
+    Dim preCnt As Long
+    If grouped Then
+        For Each sh In selSheets
+            preCnt = preCnt + CountCellLinks(sh.Range(addr), wb)
+        Next sh
+    Else
+        preCnt = CountCellLinks(Selection, wb)
+    End If
+    If preCnt = 0 Then
         MsgBox "选区内未发现附件链接。", vbInformation, "AttachLink"
+        Exit Sub
+    End If
+    If MsgBox("将在选区内清除 " & preCnt & " 个附件链接（只删链接，不删除附件文件）。" & vbCrLf & vbCrLf & _
+              "只去掉链接的下划线与链接颜色（字体颜色恢复为自动；同一格里若还有别的超链接则保持原样），单元格内容和其它格式不变。" & vbCrLf & vbCrLf & _
+              "是否继续？", vbQuestion + vbYesNo, "AttachLink") <> vbYes Then Exit Sub
+
+    ' 逐格故障隔离（2026-12-08 council E）：单格清除失败（工作表受保护等）不再中断整批，
+    ' 继续处理其余格子，结束时把未能清除的数量一并告诉用户
+    Dim cnt As Long, failCnt As Long
+    If grouped Then
+        For Each sh In selSheets
+            ClearLinksInRange sh.Range(addr), wb, cnt, failCnt
+        Next sh
+    Else
+        ClearLinksInRange Selection, wb, cnt, failCnt
+    End If
+
+    If cnt = 0 And failCnt = 0 Then
+        MsgBox "选区内未发现附件链接。", vbInformation, "AttachLink"
+    ElseIf failCnt > 0 Then
+        MsgBox "已清除 " & cnt & " 个，" & failCnt & " 个未能清除（工作表受保护等）。", vbExclamation, "AttachLink"
     Else
         MsgBox "已清除 " & cnt & " 个附件链接。", vbInformation, "AttachLink"
     End If
     Exit Sub
 Fail:
     MsgBox "清除链接时出错：" & Err.Description, vbCritical, "AttachLink"
+End Sub
+
+' 数一个区域里的附件链接个数（清除链接的确认框用；2026-12-08 council E）
+Private Function CountCellLinks(ByVal rng As Object, ByVal wb As Object) As Long
+    Dim c As Object, i As Long, n As Long
+    For Each c In rng.Cells
+        For i = 1 To c.Hyperlinks.Count
+            If IsAttachmentLink(c.Hyperlinks(i), , wb.Path) Then n = n + 1
+        Next i
+    Next c
+    CountCellLinks = n
+End Function
+
+' 在一个区域里逐格清除附件链接（2026-12-08 council E）：单格失败计入 failCnt、不中断整批
+Private Sub ClearLinksInRange(ByVal rng As Object, ByVal wb As Object, ByRef cnt As Long, ByRef failCnt As Long)
+    Dim c As Object
+    For Each c In rng.Cells
+        cnt = cnt + ClearCellLinks(c, failCnt)
+    Next c
 End Sub
 
 '============================ 5. 保存保护 =============================
@@ -1937,7 +2126,7 @@ Private Function InsertFolderCoreInner(ByVal srcDir As String) As String
     End If
 
     ' V1：同名目标存在时绝不覆盖合并（与单文件「同名同内容复用、异内容另存」同规则）——
-    ' 逐文件三方比对（源↔副本、副本↔基线）：全部一致 → 复用现有副本；任一不符 /
+    ' 逐文件三方比对（源对副本、副本对基线）：全部一致 → 复用现有副本；任一不符 /
     ' 副本缺失 / 哈希不可用 / 同名路径是文件 → 整夹另存 名(2)（现有副本任何文件不得改动）
     Dim targetDir As String, foldNote As String, extraCnt As Long
     Dim regCnt As Long, fileCnt As Long, failCnt As Long
@@ -3163,7 +3352,7 @@ End Function
 ' （无法与恶意替换区分）。本功能走受控更替流程：删除旧文件、写入新文件、
 ' 基线版本 +1 并记录更替时间——体检显示「一致 vN」绿字，且清单「更替记录」
 ' 列显式备注替换动作（审计留痕）。未经本流程的替换仍红字警示。
-' 用法：选中带附件链接的单元格 → 右键「附件版本更新」→ 选择新文件 → 确认。
+' 用法：选中带附件链接的单元格 → 功能区「版本更新」（WPS 表格：右键菜单「附件版本更新」）→ 选择新文件 → 确认。
 Public Sub AttachLink_UpdateVersion()
     On Error GoTo Fail
     Dim wb As Object
@@ -3442,6 +3631,230 @@ Private Function UpdateVersionCoreInner(ByVal fullPath As String, ByVal newPath 
     Exit Function
 Fail:
     UpdateVersionCoreInner = "失败：附件版本更新时出错（文件可能被占用，请关闭相关程序后重试；基线未被修改）：" & Err.Description
+End Function
+
+'============================ 检查更新（功能区「更新」组）=========================
+' 1.7.1 新增。与 2.0 线共用同一套契约（安装器那一侧的 /ribbon-check-update 在 packaging\setup_actions.py）：
+'   · 安装器副本在（%LOCALAPPDATA%\Programs\AttachLink\AttachLinkSetup.exe）：
+'       异步启动它并带上参数 /ribbon-check-update，不等它结束；结果稍后在安装器窗口里显示
+'   · 不在：打开发布页（默认浏览器），由用户在那里对比版本号；
+'     但 Excel 以管理员身份运行时不直接开（浏览器会跟着提权，council D 2026-12-08）——
+'     改为对话框给出发布页地址（并放进剪贴板），提示到普通桌面打开
+'   两条路都立刻返回，不阻塞 Excel；只在状态栏写一句说明，UPDATE_STATUS_SECONDS 秒后自动清掉。
+' 按钮本身不联网、不读清单：签名校验、镜像回退这些逻辑都在安装器里，这里不另抄一份。
+' 启动方式与 2.0 线同一写法：WScript.Shell.Run（直接建进程，立刻返回；不走双击运行那一路）。
+' 没能启动时：状态栏写一句，再弹一个对话框说明原因和发布页地址（只在没启动成功时才弹）。
+Public Sub AttachLink_CheckUpdate()
+    Dim res As String
+    On Error GoTo Fail
+    res = AttachLink_CheckUpdateCore(AttachLink_UpdateInstallerPath(), "run")
+    If Left$(res, 3) = "失败：" Then
+        ' 状态栏那句话几秒后就没了，容易错过；启动没成功要明确告诉用户
+        MsgBox "检查更新没能启动。" & vbCrLf & vbCrLf & _
+               "原因：" & Mid$(res, 4) & vbCrLf & vbCrLf & _
+               "请手动打开发布页查看和下载新版本：" & vbCrLf & UPDATE_RELEASES_URL, vbExclamation, "AttachLink"
+    End If
+    Exit Sub
+Fail:
+    MsgBox "检查更新时出错：" & Err.Description & vbCrLf & vbCrLf & _
+           "请手动打开发布页查看和下载新版本：" & vbCrLf & UPDATE_RELEASES_URL, vbExclamation, "AttachLink"
+End Sub
+
+' 安装器副本的完整路径（只拼路径，不判断在不在）
+Public Function AttachLink_UpdateInstallerPath() As String
+    AttachLink_UpdateInstallerPath = Environ$("LOCALAPPDATA") & "\" & UPDATE_INSTALLER_RELATIVE
+End Function
+
+' 副本在不在（只认文件，同名文件夹不算）
+Public Function AttachLink_UpdateInstallerPresent(ByVal installerPath As String) As Boolean
+    On Error Resume Next
+    AttachLink_UpdateInstallerPresent = (Len(installerPath) > 0) And (Len(Dir$(installerPath, vbNormal)) > 0)
+End Function
+
+' 启动安装器用的命令行（原样交给 RunDetached；测试也拿它核对参数拼装）
+Public Function AttachLink_UpdateCommand(ByVal installerPath As String) As String
+    AttachLink_UpdateCommand = """" & installerPath & """ " & UPDATE_RIBBON_ARG
+End Function
+
+' 核心。installerPath = 安装器副本路径；mode：
+'   "plan" = 只返回将要做什么，不做任何动作（测试用）
+'   "run"  = 真的启动，并在状态栏写一句说明
+' 返回「启动器：<命令行>」或「发布页：<网址>」；没启动成功返回「失败：<原因>」
+Public Function AttachLink_CheckUpdateCore(ByVal installerPath As String, ByVal mode As String) As String
+    Dim useInstaller As Boolean, started As Boolean
+    On Error GoTo Fail
+    useInstaller = AttachLink_UpdateInstallerPresent(installerPath)
+    If useInstaller Then
+        AttachLink_CheckUpdateCore = "启动器：" & AttachLink_UpdateCommand(installerPath)
+    Else
+        AttachLink_CheckUpdateCore = "发布页：" & UPDATE_RELEASES_URL
+    End If
+    If StrComp(mode, "run", vbTextCompare) <> 0 Then Exit Function
+
+    ' 异步启动：交给系统后立刻返回，不等程序结束。打开发布页不走 Excel 的超链接机制
+    ' （那会改选区、受工作表保护影响），交给系统的默认浏览器
+    If useInstaller Then
+        started = RunDetached(AttachLink_UpdateCommand(installerPath), 1)
+    ElseIf AttachLink_IsExcelElevated() Then
+        ' 2026-12-08 council D：Excel 以管理员（提权）身份运行且没有安装器副本时，不直接开浏览器——
+        ' 浏览器也会以管理员权限打开、没有任何提示。改为对话框给出发布页地址（并把地址放进剪贴板），
+        ' 提示用户到普通桌面打开；普通（非提权）Excel 行为不变
+        AttachLink_ElevatedWebNotice
+        AttachLink_CheckUpdateCore = "发布页：" & UPDATE_RELEASES_URL
+        UpdateStatusShow "Excel 正以管理员身份运行，没有直接打开发布页；发布页地址见弹出的提示"
+        Exit Function
+    Else
+        started = OpenUrl(UPDATE_RELEASES_URL)
+    End If
+    If started Then
+        If useInstaller Then
+            UpdateStatusShow UPDATE_MSG_LAUNCH
+        Else
+            UpdateStatusShow UPDATE_MSG_WEB
+        End If
+    ElseIf useInstaller Then
+        AttachLink_CheckUpdateCore = "失败：安装器副本没能启动"
+        UpdateStatusShow "检查更新没能启动安装器，请重新运行安装程序"
+    Else
+        AttachLink_CheckUpdateCore = "失败：发布页没能打开"
+        UpdateStatusShow "检查更新没能打开发布页，请手动打开：" & UPDATE_RELEASES_URL
+    End If
+    Exit Function
+Fail:
+    AttachLink_CheckUpdateCore = "失败：" & Err.Description
+    If useInstaller Then
+        UpdateStatusShow "检查更新没能启动安装器：" & Err.Description
+    Else
+        UpdateStatusShow "检查更新没能打开发布页，请手动打开：" & UPDATE_RELEASES_URL
+    End If
+End Function
+
+' Excel 提权运行且没有安装器副本：不开浏览器（也会以管理员权限打开），改为对话框给出发布页地址
+' 并放进剪贴板（2026-12-08 council D）。两个动作都各自容错：剪贴板写不进去就只弹地址，弹窗失败也不抛
+Private Sub AttachLink_ElevatedWebNotice()
+    On Error Resume Next
+    ' 剪贴板可能被别的程序占着（用户刚在单元格里复制过）：写不进去时如实说，别一律写「已放进剪贴板」
+    If AttachLink_CopyToClipboard(UPDATE_RELEASES_URL) Then
+        MsgBox "当前 Excel 以管理员身份运行，浏览器也会以管理员权限打开，这里没有直接打开发布页。" & vbCrLf & vbCrLf & _
+               "发布页地址（已放进剪贴板）：" & vbCrLf & UPDATE_RELEASES_URL & vbCrLf & vbCrLf & _
+               "建议在普通桌面打开浏览器访问发布页，查看和下载新版本。", vbInformation, "AttachLink"
+    Else
+        MsgBox "当前 Excel 以管理员身份运行，浏览器也会以管理员权限打开，这里没有直接打开发布页。" & vbCrLf & vbCrLf & _
+               "发布页地址（剪贴板正被别的程序占用，没能放进去，请手动复制）：" & vbCrLf & UPDATE_RELEASES_URL & vbCrLf & vbCrLf & _
+               "建议在普通桌面打开浏览器访问发布页，查看和下载新版本。", vbInformation, "AttachLink"
+    End If
+End Sub
+
+' 当前 Excel 是否以管理员（提权）身份运行（True = 提权）。IsUserAnAdmin 查不出来（罕见）按
+' 「非提权」处理——宁可照旧开浏览器，也不要在没把握时拦住正常路径
+Public Function AttachLink_IsExcelElevated() As Boolean
+    On Error Resume Next
+    AttachLink_IsExcelElevated = False
+    AttachLink_IsExcelElevated = (AttachLink_IsUserAnAdmin() <> 0)
+End Function
+
+' 把一段文本放进剪贴板（CF_UNICODETEXT）。成功返回 True；打不开剪贴板 / 分配内存失败返回 False
+Public Function AttachLink_CopyToClipboard(ByVal s As String) As Boolean
+    On Error Resume Next
+    AttachLink_CopyToClipboard = False
+    If AttachLink_ClipOpen(0&) = 0 Then Exit Function
+    AttachLink_ClipEmpty
+#If Win64 Then
+    Dim hMem As LongPtr, pMem As LongPtr
+#Else
+    Dim hMem As Long, pMem As Long
+#End If
+    hMem = AttachLink_GAlloc(2, LenB(s) + 2)   ' GMEM_MOVEABLE；文本 + 结束符，长度按字节
+    If hMem = 0 Then AttachLink_ClipClose: Exit Function
+    pMem = AttachLink_GLock(hMem)
+    If pMem <> 0 Then
+        AttachLink_LCopyW pMem, StrPtr(s)
+        AttachLink_GUnlock hMem
+        If AttachLink_ClipSet(13, hMem) <> 0 Then
+            ' 成功：内存所有权已移交剪贴板，不能再 GlobalFree
+            AttachLink_CopyToClipboard = True
+        Else
+            AttachLink_GFree hMem
+        End If
+    Else
+        AttachLink_GFree hMem
+    End If
+    AttachLink_ClipClose
+End Function
+
+' 用系统默认浏览器打开网址（异步，立即返回；启动命令发出去了返回 True）
+' 窗口样式：rundll32 这一步用 1（正常显示）。rundll32 自己没有窗口，不会闪；但它转手启动的浏览器可能沿用
+' 这一步的显示方式——浏览器还没开着的时候若用 0（隐藏）启动，窗口可能不显示，而 rundll32 照样返回 0，
+' 退路永远不触发。cmd start 退路自己会闪黑框，保持 0（它只在 rundll32 没能启动时才走）。
+' 与 2.0 线（AttachLinkUpdate_OpenUrl）同一写法。
+Private Function OpenUrl(ByVal url As String) As Boolean
+    On Error Resume Next
+    OpenUrl = False
+    OpenUrl = RunDetached("rundll32.exe url.dll,FileProtocolHandler " & Quote(url), 1)
+    If Not OpenUrl Then
+        OpenUrl = RunDetached("cmd.exe /c start """" " & Quote(url), 0)
+    End If
+End Function
+
+' 启动一个进程后立即返回（不等待）。style = 窗口样式（0 隐藏，1 正常）。启动成功返回 True。
+' 与 2.0 线（AttachLinkUpdate 模块）同一写法
+Private Function RunDetached(ByVal cmd As String, ByVal style As Long) As Boolean
+    Dim sh As Object, rc As Long
+    On Error Resume Next
+    RunDetached = False
+    rc = -1
+    Set sh = CreateObject("WScript.Shell")
+    rc = sh.Run(cmd, style, False)
+    RunDetached = (Err.Number = 0) And (rc = 0)
+End Function
+
+Private Function Quote(ByVal s As String) As String
+    Quote = """" & s & """"
+End Function
+
+' 状态栏说明：写一句话，UPDATE_STATUS_SECONDS 秒后由 AttachLink_UpdateStatusClear 恢复原样。
+' 这是一次性的 OnTime，不是常驻监听；它到点只碰状态栏（1.7.0 起保存后的归一化提醒用的是同样的做法）
+Private Sub UpdateStatusShow(ByVal msg As String)
+    On Error Resume Next
+    ' 上一次的预约先取消，免得两句话互相覆盖；状态栏若还显示着我们上一句话，原先的内容沿用第一次记下的
+    AttachLink_UpdateStatusCancel
+    If StrComp(CStr(Application.StatusBar), updateStatusText, vbBinaryCompare) <> 0 Then
+        updateStatusPrev = Application.StatusBar
+    End If
+    updateStatusText = msg
+    Application.StatusBar = msg
+    If UPDATE_STATUS_SECONDS > 0 Then
+        updateStatusAt = Now + UPDATE_STATUS_SECONDS / 86400#
+        Application.OnTime updateStatusAt, "AttachLink_UpdateStatusClear"
+    End If
+End Sub
+
+' 到点：状态栏还显示着我们那句话才恢复（期间别的功能写过状态栏就不动它）
+Public Sub AttachLink_UpdateStatusClear()
+    On Error Resume Next
+    updateStatusAt = 0
+    If StrComp(CStr(Application.StatusBar), updateStatusText, vbBinaryCompare) <> 0 Then Exit Sub
+    If VarType(updateStatusPrev) = vbString Then
+        Application.StatusBar = CStr(updateStatusPrev)
+    Else
+        Application.StatusBar = False
+    End If
+    updateStatusText = ""
+End Sub
+
+' Auto_Close 调用：取消还没到点的预约（加载项关掉以后 OnTime 找不到过程会报错）
+Public Sub AttachLink_UpdateStatusCancel()
+    On Error Resume Next
+    If updateStatusAt > 0 Then
+        Application.OnTime updateStatusAt, "AttachLink_UpdateStatusClear", , False
+        updateStatusAt = 0
+    End If
+End Sub
+
+' 测试钩子：只在状态栏写一句话并预约自动清除，不启动任何程序。返回写上去的文字
+Public Function AttachLink_UpdateStatusTest() As String
+    UpdateStatusShow "AttachLink 状态栏计时测试"
+    AttachLink_UpdateStatusTest = "AttachLink 状态栏计时测试"
 End Function
 
 '============================ 自检 ====================================
@@ -4942,16 +5355,26 @@ Private Function WorkbookByPath(ByVal fullPath As String) As Object
     Next w
 End Function
 
-' 清除单个单元格上的附件链接；清完无残留链接时恢复字体格式
-Private Function ClearCellLinks(ByVal c As Object) As Long
+' 清除单个单元格上的附件链接；清完无残留链接时恢复默认字体颜色、去掉下划线
+' （2026-12-08 council E：确认框文案向用户写明这一格式影响；格式逻辑本身不变）。
+' failOut 传回本格未能清除的链接数（Hyperlinks.Delete 出错，典型原因是工作表受保护）——
+' 出错在本格内消化、不往调用方抛（逐格故障隔离；2026-12-08 council E）
+Private Function ClearCellLinks(ByVal c As Object, ByRef failOut As Long) As Long
     Dim wb As Object: Set wb = ActiveWorkbook
     Dim i As Long, removed As Long
+    On Error Resume Next
     For i = c.Hyperlinks.Count To 1 Step -1
+        Err.Clear
         If IsAttachmentLink(c.Hyperlinks(i), , wb.Path) Then
             c.Hyperlinks(i).Delete
-            removed = removed + 1
+            If Err.Number <> 0 Then
+                failOut = failOut + 1
+            Else
+                removed = removed + 1
+            End If
         End If
     Next i
+    On Error GoTo 0
     If removed > 0 Then
         If c.Hyperlinks.Count = 0 Then
             With c.Font

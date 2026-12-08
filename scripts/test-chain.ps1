@@ -3,7 +3,8 @@
 # ---------------------------------------------------------------------
 # 场景：用 COM 自动化（CreateObject）拉起 Excel——精确复刻鼎信诺的启动
 # 方式（跳过一切加载项初始化），再由看门狗完成外部装载。验证：
-#   基线（装载前右键菜单不存在） → 看门狗附着 → 菜单 Tag 在位 → SelfTest
+#   基线（装载前在位标记不存在） → 看门狗附着 → 标记 Tag 在位（v1.7.1 起 Excel 下是不可见的在位标记，
+#   没有可见菜单项；WPS 表格下是右键菜单项） → SelfTest
 #   → 会话内已装载（在位副本路径 = 配置路径；v1.6.0 R1 起不再要求 AddIn Installed）
 #   → 登记零差异（实例退出后，HKCU OPEN/OPENn 与 Add-in Manager 的 AttachLink 相关值
 #     与测试前完全一致；实例内 AddIns 的 Installed 不被看门狗改动）
@@ -46,7 +47,8 @@ function Release-Com($obj) {
     try { while ([System.Runtime.InteropServices.Marshal]::ReleaseComObject($obj) -gt 0) { } } catch {}
 }
 function Test-Menu($app) {
-    # 右键菜单 Tag 是否在位。集合与条目逐个释放，不留给 GC。
+    # 在位标记是否在位：Cell 命令栏上有没有带 AttachLinkCtx 标签的控件。v1.7.1 起 Excel 下它是不可见的标记
+    # （右键菜单已迁移到功能区），WPS 表格下是右键菜单项——看门狗只认标签，两种形态都算在位。集合与条目逐个释放，不留给 GC。
     $found = $false
     $bars = $null; $bar = $null; $ctrls = $null
     try {
@@ -62,8 +64,28 @@ function Test-Menu($app) {
     } finally { Release-Com $ctrls; Release-Com $bar; Release-Com $bars }
     return $found
 }
+function Get-MenuFacts($app) {
+    # Cell 命令栏上带 AttachLinkCtx 标签的控件：总数、可见数、带标题数（值取好再逐个释放 COM 对象）。
+    # v1.7.1 起 Excel 下应只有 1 个、不可见、没有标题；WPS 表格下是 10 个可见的菜单项。
+    $facts = @{ Tagged = 0; Visible = 0; Captioned = 0 }
+    $bars = $null; $bar = $null; $ctrls = $null
+    try {
+        $bars = $app.CommandBars
+        $bar = $bars.Item('Cell')
+        $ctrls = $bar.Controls
+        $n = [int]$ctrls.Count
+        for ($i = 1; $i -le $n; $i++) {
+            $ctrl = $null
+            try {
+                $ctrl = $ctrls.Item($i)
+                if ($ctrl.Tag -eq 'AttachLinkCtx') { $facts.Tagged++; if ($ctrl.Visible) { $facts.Visible++ }; if ([string]$ctrl.Caption -ne '') { $facts.Captioned++ } }
+            } finally { Release-Com $ctrl }
+        }
+    } finally { Release-Com $ctrls; Release-Com $bar; Release-Com $bars }
+    return $facts
+}
 function Remove-MenuTagControls($app) {
-    # 删除右键菜单上所有带 AttachLinkCtx 标签的控件（仅用于清理命令栏缓存残留；集合与条目逐个释放）
+    # 删除 Cell 命令栏上所有带 AttachLinkCtx 标签的控件（仅用于清理命令栏缓存残留的死标记；集合与条目逐个释放）
     $bars = $null; $bar = $null; $ctrls = $null
     try {
         $bars = $app.CommandBars
@@ -188,7 +210,7 @@ if ($AssumeSameVersion) {
     '***        只有在常驻看门狗已暂停时才有意义；它在运行的话，下面的结果无法归因于被测脚本。'
 }
 
-$menu = $false; $installed = $null; $sessionLoaded = $false; $loadedPath = $null; $selfTestOk = $false
+$menu = $false; $menuClean = $true; $installed = $null; $sessionLoaded = $false; $loadedPath = $null; $selfTestOk = $false
 $pinOk = $true; $warmOk = $true; $regOk = $true; $installedUntouched = $true; $installedBefore = $null; $hostUiUntouched = $true; $hostUiPreloaded = $false; $hostUiRace = $false; $hostUiLoadedEarly = $false
 $snapBefore = Get-AttachLinkRegistrySnapshot          # 登记零差异（R1）的「前」快照：实例创建之前
 $wd = $null; $wd2 = $null; $log1 = $null; $log2 = $null
@@ -214,7 +236,7 @@ try {
     [void][AttachLinkChainPid]::GetWindowThreadProcessId([IntPtr][long]$xl.Hwnd, [ref]$testPid)
     "    pid=$testPid"
 
-    '[2] 基线：该实例不应有右键菜单'
+    '[2] 基线：该实例不应有在位标记（Cell 命令栏上没有带 AttachLinkCtx 标签的控件）'
     $baseline = Test-Menu $xl
     if ($baseline) {
         # 三态区分（真三态，不是「一切异常都算死菜单」）：
@@ -271,7 +293,7 @@ try {
     $log1 = Join-Path $env:TEMP ('AttachLinkTestChain_wd_' + [guid]::NewGuid().ToString('N') + '.log')
     $wd = Start-TestWatchdog -Log $log1 -Xlam $trustedXlam -AttachHidden
 
-    '[4] 轮询验证菜单与装载状态（最多 25 秒）'
+    '[4] 轮询验证在位标记与装载状态（最多 25 秒）'
     $deadline = (Get-Date).AddSeconds(25)
     while ((Get-Date) -lt $deadline -and -not ($menu -and $sessionLoaded)) {
         Start-Sleep -Milliseconds 1000
@@ -285,7 +307,7 @@ try {
     $installedAfter = $installed
     "    会话内已装载（在位副本 = 配置路径）= $sessionLoaded" + $(if ($loadedPath) { "（在位路径: $loadedPath）" } else { "（尚未取到在位副本）" })
     "    AddIn Installed（登记位，看门狗不应改动）: 测试前 = $installedBefore，装载后 = $installedAfter"
-    "    右键菜单 Tag 在位 = $menu"
+    "    在位标记 Tag 在位 = $menu"
 
     # 装载前后宿主的 DisplayAlerts / ScreenUpdating 必须不变（上面已设为 False）：看门狗须恢复原值——否则别的
     # 程序关掉的警告会被重新打开，一个「是否替换」提示框就能把隐藏的自动化实例卡死（实测卡了 22 分钟，WORKLOG #34）
@@ -311,6 +333,10 @@ try {
 
     # v1.6.4：加载项不再处理「打开工作簿」事件。装载完成之后再打开一本工作簿，宿主的两项设置不得被改回 True——
     # v1.6.3 及之前会：加载项的「打开工作簿」处理一执行就复位，而看门狗只在装载那一刻写回一次（第二轮预研 4.3 节）
+    # v1.7.1 功能区（2026-12-08 实测，与 2.0 线 2026-12-04 的结论一致）：带动态回调的 VBA 功能区在【可见】实例里
+    # 每出现一个新窗口框架都会重跑一遍回调，Excel 跑完 VBA 回调会把 ScreenUpdating 复位为 True（DisplayAlerts 不受影响；
+    # 隐藏实例根本不装载功能区）。所以这里只把 DisplayAlerts 被改回 True 判为 FAIL（会把隐藏自动化实例卡死的那一项）；
+    # ScreenUpdating 单独被改回 True 记为 warn，不算失败——它只影响画面是否刷新，不会弹框。
     if ($deployedDiffers) {
         '    SKIP 打开工作簿后的宿主设置检查：机器级常驻看门狗与被测脚本版本不一致'
     } elseif ($null -eq $uiAfter) {
@@ -323,6 +349,8 @@ try {
             '    SKIP 打开工作簿后的宿主设置检查：打开工作簿后读不到宿主设置'
         } elseif ((-not $uiOpened.alerts) -and (-not $uiOpened.screen)) {
             '    pass: 装载完成后再打开一本工作簿，宿主的 DisplayAlerts / ScreenUpdating 仍为 False（加载项不再处理「打开工作簿」事件）'
+        } elseif (-not $uiOpened.alerts) {
+            "    warn: 装载完成后再打开一本工作簿，ScreenUpdating 被改回 True（DisplayAlerts=$($uiOpened.alerts) ScreenUpdating=$($uiOpened.screen)）——功能区回调所致，属 Excel 固有行为，见上方注释"
         } else {
             $hostUiUntouched = $false
             "    FAIL: 装载完成后再打开一本工作簿，宿主设置被改回 True（DisplayAlerts=$($uiOpened.alerts) ScreenUpdating=$($uiOpened.screen)）"
@@ -330,10 +358,33 @@ try {
     }
 
     if ($menu) {
-        '[5] 冒烟：在目标实例中运行 SelfTest'
+        '[5] 冒烟：在目标实例中运行 SelfTest；核对标记形态'
         $t = $xl.Run('AttachLink_SelfTest')
         $selfTestOk = [bool]$t
         "    AttachLink_SelfTest = $t"
+        # v1.7.1 起（Excel 下）：右键菜单整体迁移到功能区，命令栏上只应剩 1 个不可见、无标题的在位标记
+        $loadedVer = ''
+        try { $loadedVer = [string]$xl.Run('AttachLink_GetVersion') } catch {}
+        "    在位副本自报版本 = $loadedVer"
+        $vm = [regex]::Match($loadedVer, '^(\d+)\.(\d+)\.(\d+)')
+        if ($vm.Success) {
+            $major = [int]$vm.Groups[1].Value; $minor = [int]$vm.Groups[2].Value; $build = [int]$vm.Groups[3].Value
+            $menuless = (($major -gt 1) -or ($major -eq 1 -and ($minor -gt 7 -or ($minor -eq 7 -and $build -ge 1))))
+            $facts = Get-MenuFacts $xl
+            "    带标签控件：$($facts.Tagged) 个（可见 $($facts.Visible)、带标题 $($facts.Captioned)）"
+            if ($menuless) {
+                if ($facts.Tagged -eq 1 -and $facts.Visible -eq 0 -and $facts.Captioned -eq 0) {
+                    '    pass: 装载的是功能区版本：命令栏上只有 1 个不可见、无标题的在位标记，没有可见的右键菜单项'
+                } else {
+                    $menuClean = $false
+                    "    FAIL: 装载的是功能区版本，但命令栏上的带标签控件不是「1 个不可见、无标题」（共 $($facts.Tagged) 个，可见 $($facts.Visible)，带标题 $($facts.Captioned)）"
+                }
+            } else {
+                "    （在位副本 $loadedVer 仍是右键菜单版本，不按功能区版本的形态核对）"
+            }
+        } else {
+            '    （在位副本自报版本读不到或不合格式，不核对标记形态）'
+        }
     }
 
     '[6] 清理与「关后即退」检查：被测看门狗全程存活；Quit 后本脚本仍持着 Application / Workbooks 引用 5 秒'
@@ -460,4 +511,4 @@ try {
     # 提前终止时 $log2 可能尚未赋值：先滤掉空值，否则 Remove-Item 会报参数绑定错误（-ErrorAction 管不住）
     Remove-Item (@($log1, $log2) | Where-Object { $_ }) -Force -ErrorAction SilentlyContinue
 }
-if ($menu -and $sessionLoaded -and $selfTestOk -and $pinOk -and $warmOk -and $regOk -and $installedUntouched -and $hostUiUntouched) { "RESULT: PASS"; exit 0 } else { "RESULT: FAIL"; exit 1 }
+if ($menu -and $menuClean -and $sessionLoaded -and $selfTestOk -and $pinOk -and $warmOk -and $regOk -and $installedUntouched -and $hostUiUntouched) { "RESULT: PASS"; exit 0 } else { "RESULT: FAIL"; exit 1 }

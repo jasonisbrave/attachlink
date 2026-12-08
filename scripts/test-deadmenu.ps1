@@ -7,13 +7,13 @@
 #   ② 装载之前先【从外部】删除残留控件——根除。只靠装载后的初始化在会话内删除不够：实测非临时控件在
 #      Workbook_Open 里被加载项删除后，实例正常退出时仍会被写回 Excel15.xlb，死菜单在每个新实例重现
 #      （2026-11-26，WORKLOG #34）；
-#   ③ 打开配置路径副本并初始化，菜单可用；
+#   ③ 打开配置路径副本并初始化，入口可用（v1.7.1 起是 1 个不可见的在位标记；旧版是一级 5 项的右键菜单）；
 #   ④ 实例正常退出后，新实例不再带着该控件启动（缓存已清）。
 #
 # 做法：COM 自动化拉起隐藏 Excel（复刻鼎信诺启动方式，加载项未装载），建工作簿出 EXCEL7 窗口后【立刻】
 # 在 Cell 命令栏放一个【非临时】的 AttachLinkCtx 占位控件，抢在看门狗首次附着之前（隐藏实例有一个周期的宽限）；
 # 随后在看门狗日志里等「按未装载处理」「已删除死菜单控件」「已装载并初始化」三行，并在实例内核实 SelfTest
-# 可用、一级菜单恰好是 5 个正式项。最后新起实例核实缓存已清。
+# 可用、占位控件已被正式入口替换（功能区版本：恰有 1 个不可见、无标题的在位标记；旧版：一级菜单恰好是 5 个正式项）。最后新起实例核实缓存已清。
 #
 # v1.6.2 起常驻看门狗不再附着隐藏实例：装载改由本脚本自己启动的被测看门狗完成（带 -AttachHiddenInstances 回到
 # 旧规则，独立日志）；下文所说「看门狗日志」自闸检查之后均指这份独立日志，常驻看门狗的主日志只用于运行前的闸。
@@ -121,9 +121,16 @@ function Remove-TaggedControls($app) {
     } finally { Release-Com $ctrl; Release-Com $h.ctrls; Release-Com $h.bar; Release-Com $h.bars }
     return $removed
 }
+function Test-IsFormalEntry($ctrl, [string[]]$keepCaptions) {
+    # 带标签的控件是不是「正式入口」而不是测试占位：旧版 = 标题是 5 个正式菜单项之一；
+    # v1.7.1 起（Excel 下）= 没有标题且不可见的在位标记。占位控件有标题；标题没设成功时它仍是可见的普通按钮，也算占位。
+    $cap = [string]$ctrl.Caption
+    if ($keepCaptions -contains $cap) { return $true }
+    return (($cap -eq '') -and (-not [bool]$ctrl.Visible))
+}
 function Remove-PlaceholderControls($app, [string[]]$keepCaptions) {
-    # 收尾清理：从外部删除「带 AttachLinkCtx 标签、但标题不是正式菜单项」的一级控件——即测试放入的占位控件
-    #（无论它的标题是否设置成功；正式菜单项的标题见 $keepCaptions）。删除后再数一遍，返回 @{ removed = n; left = m }。
+    # 收尾清理：从外部删除「带 AttachLinkCtx 标签、但不是正式入口」的一级控件——即测试放入的占位控件
+    #（无论它的标题是否设置成功；正式入口见 Test-IsFormalEntry）。删除后再数一遍，返回 @{ removed = n; left = m }。
     # 读不到时抛异常（调用方按「无法确认」处理）。
     $removed = 0; $left = 0
     $h = Get-CellControls $app
@@ -136,7 +143,7 @@ function Remove-PlaceholderControls($app, [string[]]$keepCaptions) {
                 $ctrl = $h.ctrls.Item($i)
                 $tag = $ctrl.Tag
                 if ($null -eq $tag) { throw ('控件 Tag 读不到（宿主繁忙），下标 ' + $i) }
-                if ($tag -eq 'AttachLinkCtx' -and ($keepCaptions -notcontains ([string]$ctrl.Caption))) { [void]$ctrl.Delete(); $removed++ }
+                if ($tag -eq 'AttachLinkCtx' -and -not (Test-IsFormalEntry $ctrl $keepCaptions)) { [void]$ctrl.Delete(); $removed++ }
             } finally { Release-Com $ctrl }
         }
         $n2 = [int]$h.ctrls.Count
@@ -146,7 +153,7 @@ function Remove-PlaceholderControls($app, [string[]]$keepCaptions) {
                 $ctrl = $h.ctrls.Item($i)
                 $tag2 = $ctrl.Tag
                 if ($null -eq $tag2) { throw ('控件 Tag 读不到（宿主繁忙），下标 ' + $i) }
-                if ($tag2 -eq 'AttachLinkCtx' -and ($keepCaptions -notcontains ([string]$ctrl.Caption))) { $left++ }
+                if ($tag2 -eq 'AttachLinkCtx' -and -not (Test-IsFormalEntry $ctrl $keepCaptions)) { $left++ }
             } finally { Release-Com $ctrl }
         }
     } finally { Release-Com $ctrl; Release-Com $h.ctrls; Release-Com $h.bar; Release-Com $h.bars }
@@ -272,9 +279,12 @@ if (-not (Test-Path $wdLog)) { Say ('SKIP: 看门狗日志不存在（' + $wdLog
 if (((Get-Date) - (Get-Item $wdLog).LastWriteTime).TotalSeconds -gt 90) {
     Say 'SKIP: 看门狗日志超过 90 秒未刷新，看门狗可能没有在运行'; Say 'RESULT: SKIP'; exit 0
 }
-$runningExcel = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue)
+# 「没有 Excel」指没有活着的 Excel：被别的进程句柄拖住、早已退出主循环的 EXCEL 僵尸进程（工作集 0 MB、没有窗口，
+# 本机实测一放就是好几天）既不占命令栏缓存也不妨碍本测试——规则与 scripts\setup.ps1 的 Get-BlockingExcelProcesses
+# 和 test-watchdog-units 的「无存活 Excel」前置一致（2026-12-08）。
+$runningExcel = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | Where-Object { $_.WorkingSet64 -gt 1MB })
 if ($runningExcel.Count -gt 0) {
-    Say 'FAIL 前置：运行前已有 EXCEL.EXE 在运行，为避免误伤用户的实例不执行：'
+    Say 'FAIL 前置：运行前已有活着的 EXCEL.EXE，为避免误伤用户的实例不执行：'
     $runningExcel | ForEach-Object { Say ('    pid=' + $_.Id + '  ' + $_.MainWindowTitle) }
     $script:ok = $false
 }
@@ -368,10 +378,33 @@ function Invoke-Attempt([int]$n) {
         $loadedPath = Get-SessionLoadedPath $inst.wbs
         Check ($loadedPath -and ($loadedPath -ieq $trustedXlam)) ('第 {0} 次：在位副本就是配置路径（{1}）' -f $n, $loadedPath)
         $caps = @(Get-TaggedTop $inst.app)
-        Say ('    一级菜单: ' + ($caps -join ' | '))
-        $same = ($caps.Count -eq $expectedTop.Count)
-        if ($same) { for ($i = 0; $i -lt $expectedTop.Count; $i++) { if ($caps[$i] -ne $expectedTop[$i]) { $same = $false } } }
-        Check $same ('第 {0} 次：占位控件已被正式菜单替换（一级 5 项、顺序正确、无占位标题、无重复）' -f $n)
+        # v1.7.1 起（Excel 下）正式入口是不可见的在位标记：带标签控件应恰有 1 个、没有标题；旧版是一级 5 项菜单
+        $loadedVer = ''
+        try { $loadedVer = [string]$inst.app.Run('AttachLink_GetVersion') } catch {}
+        $vm = [regex]::Match($loadedVer, '^(\d+)\.(\d+)\.(\d+)')
+        if ($vm.Success) {
+            $menuless = (([int]$vm.Groups[1].Value -gt 1) -or ([int]$vm.Groups[1].Value -eq 1 -and (([int]$vm.Groups[2].Value -gt 7) -or ([int]$vm.Groups[2].Value -eq 7 -and [int]$vm.Groups[3].Value -ge 1))))
+        } else { $menuless = $false }
+        if ($menuless) {
+            $vis = 0
+            try {
+                $h2 = Get-CellControls $inst.app
+                try {
+                    for ($i = 1; $i -le [int]$h2.ctrls.Count; $i++) {
+                        $cc = $null
+                        try { $cc = $h2.ctrls.Item($i); if ([string]$cc.Tag -eq 'AttachLinkCtx' -and [bool]$cc.Visible) { $vis++ } } finally { Release-Com $cc }
+                    }
+                } finally { Release-Com $h2.ctrls; Release-Com $h2.bar; Release-Com $h2.bars }
+            } catch { $vis = -1 }
+            Say ('    在位副本 {0}：带标签的一级控件 {1} 个（可见 {2}），标题: {3}' -f $loadedVer, $caps.Count, $vis, ($caps -join ' | '))
+            $same = ($caps.Count -eq 1 -and $caps[0] -eq '' -and $vis -eq 0)
+            Check $same ('第 {0} 次：占位控件已被正式入口替换（功能区版本：恰有 1 个不可见、无标题的在位标记，无占位标题、无重复）' -f $n)
+        } else {
+            Say ('    一级菜单（在位副本 {0}）: {1}' -f $loadedVer, ($caps -join ' | '))
+            $same = ($caps.Count -eq $expectedTop.Count)
+            if ($same) { for ($i = 0; $i -lt $expectedTop.Count; $i++) { if ($caps[$i] -ne $expectedTop[$i]) { $same = $false } } }
+            Check $same ('第 {0} 次：占位控件已被正式菜单替换（一级 5 项、顺序正确、无占位标题、无重复）' -f $n)
+        }
         if ($same) { $script:verdict = 'PASS' }
     } finally {
         if ($null -ne $inst) {

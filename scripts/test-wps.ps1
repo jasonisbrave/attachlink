@@ -22,6 +22,11 @@ $wps.Visible = $false
 try { $wps.DisplayAlerts = $false } catch {}
 
 $xlamPath = Join-Path $PSScriptRoot '..\dist\AttachLink.xlam'
+# 期望版本号取自源码常量（单一事实源），不再写死
+$verSrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\src\AttachLink.bas'), [Text.Encoding]::UTF8)
+$expVer = [regex]::Match($verSrc, 'ATTACHLINK_VERSION\s+As\s+String\s*=\s*"([0-9.]+)"').Groups[1].Value
+# v1.7.1：WPS 表格没有功能区，右键菜单原样保留（Excel 下只剩不可见的在位标记）。在位标记计数 = 「带 Tag 的顶层控件数|可见数|有标题数」
+$expBeacon = '5|5|5'
 
 '--- 1) 打开 xlam + SelfTest ---'
 try {
@@ -29,11 +34,16 @@ try {
     # v1.6.4：加载项不再带 Workbook_Open，打开不隐式初始化；菜单、快捷键、应用事件都由显式的 AttachLink_Initialize 建立
     $menuOnOpen = @(@($wps.CommandBars.Item('Cell').Controls) | Where-Object { [string]$_.Caption -eq '插入附件链接（可多选）' }).Count
     Check ($menuOnOpen -eq 0) "打开 xlam 不隐式初始化（Cell 菜单上 AttachLink 控件数 $menuOnOpen）"
+    $bs0 = [string]$wps.Run('AttachLink_BeaconState')
+    Check ($bs0 -eq '0|0|0') "初始化前没有在位标记（实际 $bs0）"
     $null = $wps.Run('AttachLink_Initialize')
     $r = $wps.Run('AttachLink_SelfTest')
     Check ($r -eq $true) 'SelfTest（晚绑定改造后可编译）'
     $v = $wps.Run('AttachLink_GetVersion')
-    Check ("$v" -eq '1.7.0') "GetVersion=1.7.0（实际 $v）"
+    Check ("$v" -eq $expVer) "GetVersion=$expVer（实际 $v）"
+    $bs1 = [string]$wps.Run('AttachLink_BeaconState')
+    Check ($bs1 -eq $expBeacon) "WPS 下初始化后右键菜单在位：5 个带 Tag 的顶层控件、都可见、都有标题（实际 $bs1）"
+    Check ([string]$wps.Run('AttachLinkRibbon_SelfTest') -eq 'True') '功能区模块在 WPS 下也能编译自检（功能区本身不显示，入口靠右键菜单）'
 } catch { Check $false "打开/SelfTest 失败: $($_.Exception.Message.Split("`n")[0])" }
 
 '--- 2) 清单/体检（含标记回退） ---'
@@ -83,12 +93,25 @@ try {
     "--- 汇总: $($r3 -replace "`r`n", ' | ')"
 } catch { Check $false "文件夹失败: $($_.Exception.Message.Split("`n")[0])" }
 
-'--- 4) 右键菜单（CommandBars 兼容性观察） ---'
+'--- 4) 右键菜单（WPS 表格没有功能区：v1.7.1 起右键菜单在 WPS 下原样保留） ---'
 try {
     $ctrls = @($wps.CommandBars.Item('Cell').Controls)
     $names = $ctrls | ForEach-Object { $_.Caption }
     "    顶层前5: $(($names | Select-Object -First 5) -join ' | ')"
     Check (@($ctrls | Where-Object { "$($_.Caption)" -eq '插入附件链接（可多选）' }).Count -eq 1) '菜单注册可见'
+    $tagged = @($ctrls | Where-Object { [string]$_.Tag -eq 'AttachLinkCtx' })
+    $caps = @($tagged | ForEach-Object { [string]$_.Caption })
+    Check ($tagged.Count -eq 5) "WPS 右键菜单顶层 5 项（4 个按钮 + 「附件管理」子菜单；实际 $($tagged.Count)）"
+    $expTop = @('插入附件链接（可多选）', '插入文件夹引用', '插入底稿引用', '归档迁移（批量）', '附件管理')
+    $capOk = ($caps.Count -eq 5)
+    for ($i = 0; $i -lt 5; $i++) { if ($i -ge $caps.Count -or $caps[$i] -ne $expTop[$i]) { $capOk = $false } }
+    Check $capOk ("顶层标题与顺序同 v1.7.0（实际 " + ($caps -join ' | ') + '）')
+    Check (@($tagged | Where-Object { -not $_.Visible }).Count -eq 0) '顶层 5 项全部可见（Excel 下才收成不可见的在位标记）'
+    $pop = $tagged | Where-Object { [string]$_.Caption -eq '附件管理' } | Select-Object -First 1
+    $subCaps = @()
+    if ($pop) { $subCaps = @($pop.Controls | ForEach-Object { [string]$_.Caption }) }
+    $expSub = @('附件清单 / 体检', '附件断链修复', '附件版本更新', '重命名链接显示名', '附件删除（删链接+文件）')
+    Check ((($subCaps -join '|') -eq ($expSub -join '|'))) ("「附件管理」子菜单 5 项、顺序同 v1.7.0（实际 " + ($subCaps -join ' | ') + '）')
 } catch { Check $false "CommandBars 不可用: $($_.Exception.Message.Split("`n")[0])" }
 
 '--- 5) 哈希引擎（R4：CAPI 主路径）与性能守卫 ---'
@@ -183,6 +206,31 @@ try {
     Check ($sumLine -notlike '失败：*') "InsertCore 5MB 汇总非失败（实际 [$sumLine]）"
     Check (Test-Path "$perfDir\$attach\rand5mb.bin") '5MB 附件已复制入全新附件夹'
 } catch { Check $false "哈希引擎段失败: $($_.Exception.Message.Split("`n")[0])" }
+
+'--- 6) 关闭：Auto_Close 清掉右键菜单 ---'
+# 2026-12-08 实测：WPS 的 Application.Run 不认裸名 Auto_Close / Auto_Open（报 0x800A03EC，且宏体根本不执行），
+# 必须带工作簿名限定（'AttachLink.xlam'!Auto_Close）；WPS 卸载加载项时自己调 Auto_Close 不受影响。
+try {
+    $closeName = "'" + (Split-Path $xlamPath -Leaf) + "'!Auto_Close"
+    $null = $wps.Run($closeName)
+    $bs2 = [string]$wps.Run('AttachLink_BeaconState')
+    Check ($bs2 -eq '0|0|0') "Auto_Close 后右键菜单已注销（实际 $bs2）"
+    $null = $wps.Run('AttachLink_Initialize')
+    Check ([string]$wps.Run('AttachLink_BeaconState') -eq $expBeacon) 'Auto_Close 后可再次初始化，右键菜单恢复'
+} catch { Check $false "Auto_Close 失败: $($_.Exception.Message.Split("`n")[0])" }
+
+'--- 6b) 观察（不断言）：经 COM 关闭加载项工作簿后，WPS 是否收走临时控件 ---'
+# 2026-12-08 实测：v1.7.0 与 v1.7.1 表现相同——WPS 不因 Workbook.Close 触发 Auto_Close，临时控件留在命令栏上，
+# 直到退出 WPS 才消失。这是 WPS 的既有行为，不是 1.7.1 引入的回归；这里只打印，不计入判定。
+try {
+    $addin = $null
+    foreach ($w in @($wps.Workbooks)) { if ("$($w.Name)" -eq (Split-Path $xlamPath -Leaf)) { $addin = $w } }
+    if ($null -eq $addin) { $addin = $wps.Workbooks.Open($xlamPath) }
+    $addin.Close($false)
+    Start-Sleep -Milliseconds 800
+    $left = @(@($wps.CommandBars.Item('Cell').Controls) | Where-Object { [string]$_.Tag -eq 'AttachLinkCtx' }).Count
+    "    info: 经 COM 关闭加载项后，Cell 命令栏上仍有 $left 个带 Tag 的控件（v1.7.0 实测相同；退出 WPS 即消失）"
+} catch { "    info: 关闭加载项观察未完成: $($_.Exception.Message.Split("`n")[0])" }
 
 try { foreach ($w in @($wps.Workbooks)) { $w.Saved = $true }; $wps.Quit() } catch {}
 Start-Sleep 3

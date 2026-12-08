@@ -3,7 +3,7 @@
 # 前置：python + pyinstaller（本机已验证 6.21.0 + Python 3.14 + tkinter）
 # 产物：release\AttachLink-<版本>\AttachLinkSetup.exe（单文件，内嵌全部载荷）
 # 语义：版本号唯一来源 = src\AttachLink.bas 的 ATTACHLINK_VERSION 常量
-# 测试包（预研阶段用）：加 -TestKit，额外把「测试记录」工具打进安装器（一键安装结束后自动开始记录），
+# 测试包（发给人实机验证用，不发版）：加 -TestKit，额外把「测试记录」工具打进安装器（一键安装结束后自动开始记录），
 #   产物改到 release\AttachLink-<版本>-test\，并多带安装包根目录用的 Stop-and-Pack.cmd 与 TEST-README.txt。
 #   测试包不要跑 make-manifest.ps1、不要发 Release。正式发布包不带这个开关，行为与之前一致。
 # =====================================================================
@@ -111,4 +111,4 @@ if ($TestKit) {
     Copy-Item (Join-Path $root 'packaging\testkit\TEST-README.txt') "$releaseDir\TEST-README.txt" -Force
 }
 Write-Host "构建完成：$releaseDir\AttachLinkSetup.exe"
-Write-Host "自检：AttachLinkSetup.exe /selfcheck（应列出全部 OK）"
+Write-Host "自检：AttachLinkSetup.exe /selfcheck（安装器是无控制台窗口的程序，屏幕上看不到它打印的清单；看退出码：0 = 载荷齐全且版本号可读，3 = 缺文件或读不到版本号）"

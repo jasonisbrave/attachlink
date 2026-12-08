@@ -2,8 +2,14 @@
 # 覆盖：版本解析与比较、清单校验逐类非法样例、fetch_manifest 逐前缀回退（内容非法也换）、_http_get 打桩四态、
 # download_package 逐镜像回退、extract_installer（正常 / 无 exe / 多 exe / zip-slip / 哈希不符）、build_handoff_args、
 # replace_old_exe（结构化字典：replaced / recreated / same / missing / failed，回滚失败如实报告备份路径）、
-# 中途断流换来源（B3）、镜像缓存直连复核（B4）、run_update 汇总文本与交接成功后删 zip（B5）。
-# 用法：python packaging\test_setup_update.py   期望末行 RESULT: PASS
+# 中途断流换来源（B3）、镜像缓存直连复核（B4）、run_update 汇总文本与交接成功后删 zip（B5）、
+# 过渡期旧发布密钥信任（2g：旧钥签的清单只允许得出「没有新版本」，含线上 v1.5.1 的真实样本）、
+# 当前版本号不可读时拒绝更新、replace_old_exe(running_exe=) 指定本安装器（v1.7.1 自 2.0 线移植，2026-12-08）；
+# 第 9 节（更新频道分离；2.0 线第八轮第三段实现，v1.7.1 移植）：产品线两道判断（channel 与签过名的 version 主版本号）、
+# 清单地址（2.0 线固定标签 latest-2.0 / 1.x 线「最新版」）、镜像与直连复核两条路都受约束、全部 404 时说明
+# 「清单还没有发布」、(iv) GitHub API 资产直连末位候选（取清单与下载安装包，排在全部内置地址之后）、
+# `--verify-manifest --line`。旧用例把被测模块配成 1.x 线运行；第 9 节在 as_line() 里临时切换产品线。
+# 用法：python packaging\test_setup_update.py   期望末行 RESULT: PASS、退出码 0
 import base64
 import hashlib
 import http.client
@@ -110,6 +116,16 @@ def sign_manifest_wrong_key(m) -> str:
 su.RELEASE_KEY_N = format(_TEST_N, "x")
 su.RELEASE_KEY_E = _TEST_E
 
+# 【频道分离】产品线配置：既有用例的清单版本都是 1.x，所以把被测模块配置成 1.x 线（读 GitHub「最新版」、
+# 不启用 (iv) 末位候选），保持这些用例的原有语义。本线（1.x）源码里的缺省值本来就是 1.x 线，下面三行里
+# 对产品线三项是原地赋值，实际只关掉了末位候选；第 9 节的 9.1 用 importlib 重新加载源码核对真实缺省值，
+# 2.0 线的行为在 as_line() 里临时切换验证。
+_LINE_DEFAULTS = dict(PRODUCT_LINE=su.PRODUCT_LINE, EXPECTED_MAJOR=su.EXPECTED_MAJOR, CHANNEL_TAG=su.CHANNEL_TAG,
+                      MANIFEST_URL=su.MANIFEST_URL, ENABLE_API_FALLBACK=su.ENABLE_API_FALLBACK)
+su.PRODUCT_LINE, su.EXPECTED_MAJOR, su.CHANNEL_TAG = "1.x", 1, None
+su.MANIFEST_URL = su.channel_manifest_url(None)
+su.ENABLE_API_FALLBACK = False
+
 # ---------------- 1) 版本解析与比较 ----------------
 check(su.parse_version("1.4.5") == (1, 4, 5), "parse_version：1.4.5 → (1,4,5)")
 check(su.parse_version("1.10.0") == (1, 10, 0), "parse_version：逐段按整数比（1.10 > 1.9）")
@@ -129,7 +145,8 @@ SHA = "a" * 64
 def manifest(**over):
     m = {"version": "1.4.5", "published": "2026-11-25", "url": GOOD_URL,
          "size_zip": 123, "sha256_zip": SHA, "sha256_exe": SHA,
-         "notes_url": "https://github.com/jasonisbrave/attachlink/releases/tag/v1.4.5"}
+         "notes_url": "https://github.com/jasonisbrave/attachlink/releases/tag/v1.4.5",
+         "channel": "1.x"}   # 产品线字段（不参与签名）；本文件前面的用例都是 1.x 线清单
     m.update(over)
     m = {k: v for k, v in m.items() if v is not None}
     m["sig_alg"] = su.SIG_ALG
@@ -404,6 +421,89 @@ check(not su.verify_manifest_signature(tamper_signed(manifest(), signature=sign_
       "verify_manifest_signature：另一对密钥签的名 → False")
 check(not su.verify_manifest_signature("not a dict") and not su.verify_manifest_signature(None),
       "verify_manifest_signature：非 dict 入参 → False，不抛异常")
+
+# ---------------- 2g) 过渡期信任旧发布密钥（2.0 第八轮，2026-12-08）：旧钥签的清单只允许得出「没有新版本」 ----------------
+# 背景：2026-11-26 换过发布密钥（旧私钥文件丢失后重建，不是泄露；提交 1082d4d），线上 v1.5.1 的 latest.json 仍是旧钥签的。
+# 过渡措施：除现行公钥外再接受旧公钥，但旧钥签的清单只有在「没有新版本」时才被采用——当前版本号读不出、
+# 或清单声称有更新的版本，一律按验签失败处理（绝不下载安装）。过渡期结束把 TRUST_LEGACY_RELEASE_KEY 改成 False。
+_TEST_N3, _TEST_E3, _TEST_D3 = _make_keypair()   # 第三对测试密钥：既不是现行钥也不是旧钥（「未知密钥」用例）
+
+def signed_with(n, d, m) -> dict:
+    """用指定的测试私钥给清单签名（sig_alg + signature），返回新字典"""
+    m = dict(m)
+    m["sig_alg"] = su.SIG_ALG
+    m["signature"] = base64.b64encode(pkcs1v15_sign(su.manifest_signing_text(m).encode("utf-8"), n, d)).decode("ascii")
+    return m
+
+def _body_of(m) -> bytes:
+    return json.dumps(m).encode("utf-8")
+
+_new_signed = signed_with(_TEST_N, _TEST_D, manifest(version="1.6.0"))          # 现行钥（测试对 1）
+_old_signed = signed_with(_TEST_N2, _TEST_D2, manifest(version="1.5.1"))        # 旧钥（测试对 2）
+_unknown_signed = signed_with(_TEST_N3, _TEST_D3, manifest(version="1.6.0"))    # 未知钥（测试对 3）
+
+with mock.patch.object(su, "LEGACY_RELEASE_KEY_N", format(_TEST_N2, "x")), \
+     mock.patch.object(su, "LEGACY_RELEASE_KEY_E", _TEST_E2):
+    check(su.TRUST_LEGACY_RELEASE_KEY is True, "旧钥过渡信任：开关缺省打开（TRUST_LEGACY_RELEASE_KEY = True）")
+    check(su.manifest_signature_key(_new_signed) == "current", "manifest_signature_key：现行钥签 → current")
+    check(su.manifest_signature_key(_old_signed) == "legacy", "manifest_signature_key：旧钥签 → legacy")
+    check(su.manifest_signature_key(_unknown_signed) is None, "manifest_signature_key：别的密钥签 → None")
+    check(su.verify_manifest_signature(_old_signed) is False and su.verify_manifest_signature(_new_signed) is True,
+          "verify_manifest_signature：仍只认现行公钥（含义不变）")
+    man, reason = su._parse_manifest_body(_body_of(_old_signed), False, current_version="1.7.1")
+    check(man is not None and man["version"] == "1.5.1" and reason is None,
+          "旧钥签 + 清单版本不比当前新 → 采用（安装器据此显示「已是最新版本」）")
+    man, reason = su._parse_manifest_body(_body_of(_old_signed), False, current_version="1.5.1")
+    check(man is not None and reason is None, "旧钥签 + 版本相同 → 采用（没有新版本）")
+    man, reason = su._parse_manifest_body(_body_of(_old_signed), False, current_version="1.4.4")
+    check(man is None and reason is not None and "旧发布密钥" in reason and "v1.5.1" in reason,
+          "旧钥签 + 清单声称有新版本 → 按验签失败处理，不采用")
+    man, reason = su._parse_manifest_body(_body_of(_old_signed), False, current_version="未知版本")
+    check(man is None and reason is not None and "旧发布密钥" in reason,
+          "旧钥签 + 当前版本号读不出 → 按验签失败处理（宁可报失败也不冒险）")
+    man, reason = su._parse_manifest_body(_body_of(_old_signed), False)
+    check(man is None and reason is not None, "旧钥签 + 没给当前版本 → 按验签失败处理")
+    man, reason = su._parse_manifest_body(_body_of(_new_signed), False, current_version="1.4.4")
+    check(man is not None and man["version"] == "1.6.0" and reason is None, "现行钥签 + 有新版本 → 行为不变（采用）")
+    man, reason = su._parse_manifest_body(_body_of(_new_signed), False, current_version="未知版本")
+    check(man is not None and reason is None, "现行钥签 + 当前版本号读不出 → 清单本身仍采用（行为不变）")
+    man, reason = su._parse_manifest_body(_body_of(_unknown_signed), False, current_version="1.7.1")
+    check(man is None and "清单签名校验失败" in reason, "未知密钥签 → 仍是原来的「清单签名校验失败」")
+    with mock.patch.object(su, "TRUST_LEGACY_RELEASE_KEY", False):
+        check(su.manifest_signature_key(_old_signed) is None, "关掉过渡开关 → 旧钥签的清单不再被识别")
+        man, reason = su._parse_manifest_body(_body_of(_old_signed), False, current_version="1.7.1")
+        check(man is None and reason is not None and "旧发布密钥" not in reason,
+              "关掉过渡开关 → 旧钥签的清单走原来的验签失败")
+
+# 真实样本：线上 v1.5.1 的 latest.json（2026-12-07 23:23 取自 GitHub 发布资产，旧钥签的）。用模块里的真实公钥核对——
+# 它必须被识别为 legacy、不被现行公钥接受；当前 1.7.1 时得出「没有新版本」，当前 1.4.0 时按验签失败处理。
+REAL_V151_MANIFEST = {
+    "version": "1.5.1",
+    "published": "2026-11-25",
+    "url": "https://github.com/jasonisbrave/attachlink/releases/download/v1.5.1/AttachLink-1.5.1.zip",
+    "size_zip": 11890574,
+    "sha256_zip": "3d85f58b89754e2e13094177887f430d8620d35c83e095182450a0920d7e3a84",
+    "sha256_exe": "ba1f3c473b78e367469f89a16072ad7d51fef054b0788f89f8402039d8e1dbfb",
+    "notes_url": "https://github.com/jasonisbrave/attachlink/releases/tag/v1.5.1",
+    "sig_alg": "RS256-SHA256-PKCS1v15:v1",
+    "signature": ("kr89qVhj7jaq/wxtABYY+hqef1OQXzXnR3S1nvNr8HVurY6BkWfuuW5LsP0fbg25zjzAn5Ce1HrhZ4QNugpnWWZ5nEy2gtI"
+                  "yeRWRC7KQhAzKre/4yjBA/pnGipWK0ri7Fb58kt5jePIl9bKarM6kq0PXny+acko98xHgR9e4bt5tA4rBqnMDsxJZPn"
+                  "5DBMF2wL9qu7EZtDdQMncAxt4i3iolbLPP68Y+Gio3jzzxjgZ3mYEGcRN28lafVQwPlWQMNXKLcshzorQ2dCjsTAdj0Fqmf"
+                  "wqvLhpA5zF0AIYTUJ+NxR8YYDMg/ojzX7XIjU4UQabXQmkfyKzi/O5OOclQEQ=="),
+}
+check(su.manifest_signature_key(REAL_V151_MANIFEST) == "legacy",
+      "真实样本 v1.5.1 latest.json：旧发布公钥验签通过 → legacy（模块里的旧公钥常量没抄错）")
+check(su.verify_manifest_signature(REAL_V151_MANIFEST) is False,
+      "真实样本 v1.5.1 latest.json：现行发布公钥不接受（换钥属实）")
+man, reason = su._parse_manifest_body(_body_of(REAL_V151_MANIFEST), False, current_version="1.7.1")
+check(man is not None and man["version"] == "1.5.1" and reason is None,
+      "真实样本：当前 v1.7.1 → 得出「已是最新版本 v1.7.1」，不再是「清单签名校验失败」")
+man, reason = su._parse_manifest_body(_body_of(REAL_V151_MANIFEST), False, current_version="1.4.0")
+check(man is None and reason is not None and "旧发布密钥" in reason,
+      "真实样本：当前 v1.4.0（清单声称更新）→ 按验签失败处理")
+with mock.patch.object(su, "TRUST_LEGACY_RELEASE_KEY", False):
+    man, reason = su._parse_manifest_body(_body_of(REAL_V151_MANIFEST), False, current_version="1.7.1")
+    check(man is None and "旧发布密钥" not in reason, "真实样本：关掉过渡开关 → 恢复「清单签名校验失败」")
 
 # fetch_manifest：字段合法但签名错误 → 弃用该地址并换下一个前缀（本地回环模式同样验签，无旁路）
 _SIG_BAD_MJSON = json.dumps(tamper_signed(manifest(version="1.4.9", size_zip=10),
@@ -899,6 +999,30 @@ with tempfile.TemporaryDirectory() as d:
         sleeper.kill()  # 只结束本测试自己启动并记录了 PID 的进程
         sleeper.wait()
 
+# ---------------- 7a) replace_old_exe(running_exe=…)：显式指定「本安装器」（安装器副本那一段给自己改过名之后用） ----------------
+with tempfile.TemporaryDirectory() as d:
+    renamed_me = os.path.join(d, "renamed-self.exe")          # 本安装器给自己改过名之后的样子
+    copy_path = os.path.join(d, "Programs", "AttachLink", "AttachLinkSetup.exe")
+    os.makedirs(os.path.dirname(copy_path))
+    with open(renamed_me, "wb") as f:
+        f.write(b"NEW-ME")
+    with open(copy_path, "wb") as f:
+        f.write(b"OLD-COPY")
+    with mock.patch.object(su, "_running_exe", lambda: os.path.join(d, "no-such.exe")):   # 缺省来源故意指向不存在的文件
+        r = su.replace_old_exe(copy_path, running_exe=renamed_me)
+    check(r["ok"] and r["status"] == "replaced" and open(copy_path, "rb").read() == b"NEW-ME",
+          "replace_old_exe：running_exe= 指定本安装器 → 以它为准覆盖旧副本")
+    with open(copy_path, "wb") as f:
+        f.write(b"OLD-COPY")
+    with mock.patch.object(su, "_running_exe", lambda: renamed_me):
+        r2 = su.replace_old_exe(copy_path)
+    check(r2["ok"] and r2["status"] == "replaced" and open(copy_path, "rb").read() == b"NEW-ME",
+          "replace_old_exe：不传 running_exe → 仍取 _running_exe()（行为不变）")
+    with mock.patch.object(su, "_running_exe", lambda: os.path.join(d, "no-such.exe")):
+        r3 = su.replace_old_exe(renamed_me, running_exe=renamed_me)
+    check(r3["ok"] and r3["status"] == "same",
+          "replace_old_exe：目标就是本安装器 → same（运行中的 exe 不会被复制到自己身上）")
+
 # ---------------- 7b) NB-4：更新临时目录按次隔离（GUID 子目录 + 只清 24 小时旧子目录） ----------------
 import time  # noqa: E402
 with tempfile.TemporaryDirectory() as d:
@@ -995,5 +1119,650 @@ with tempfile.TemporaryDirectory() as d:
           "run_update：交接成功后本次下载的 zip 已删除（B5）")
     check(os.path.isfile(os.path.join(upd4, "AttachLinkSetup.exe")),
           "run_update：交接成功后解压出的新安装器保留（正在运行）")
+    # 2026-12-08 修：当前版本号读不出（VERSION.txt 缺失 →「未知版本」）时拒绝更新——
+    # 以前按「有新版本」继续下载安装，可能把更新的版本装回旧版本
+    _handed_off = [False]
+    def _must_not_handoff(args):
+        _handed_off[0] = True
+        return 0
+    with mock.patch.object(sa_mod, "read_version", lambda: "未知版本"), \
+         mock.patch.object(su, "_update_tmp_dir", lambda: os.path.join(d, "upd5")), \
+         mock.patch.object(su, "launch_handoff", _must_not_handoff), \
+         mock.patch.object(su.sys, "frozen", True, create=True), \
+         mock.patch("urllib.request.urlopen", route):
+        summary5 = su.run_update(dry_run=False, out=lambda s: None)
+    check(summary5.startswith("失败：") and "当前版本号不可读" in summary5 and "未知版本" in summary5
+          and "本次不更新" in summary5,
+          "run_update：当前版本号不可读 → 「失败：」并拒绝更新（不再按有新版本处理）")
+    check(not _handed_off[0] and not os.path.exists(os.path.join(d, "upd5", "AttachLink-1.4.5.zip")),
+          "run_update：当前版本号不可读 → 不下载、不交接")
+    # 旧钥过渡信任走完整流程：旧钥签的清单说「没有新版本」→ 已是最新；说「有新版本」→ 失败（manifest），不下载
+    old_signed_manifest = signed_with(_TEST_N2, _TEST_D2, manifest(version="1.4.5", url=GOOD_URL,
+                                                                   sha256_zip=PKG_SHA, sha256_exe=EXE_SHA,
+                                                                   size_zip=len(PKG_BODY)))
+    def route_old(request, timeout=None):
+        if request.full_url.endswith("latest.json"):
+            return FakeResp(json.dumps(old_signed_manifest).encode())
+        return responses_by_kind["pkg"]()
+    with mock.patch.object(su, "LEGACY_RELEASE_KEY_N", format(_TEST_N2, "x")), \
+         mock.patch.object(su, "LEGACY_RELEASE_KEY_E", _TEST_E2):
+        with mock.patch.object(sa_mod, "read_version", lambda: "1.7.1"), \
+             mock.patch.object(su, "_update_tmp_dir", lambda: os.path.join(d, "upd6")), \
+             mock.patch.object(su, "launch_handoff", _must_not_handoff), \
+             mock.patch("urllib.request.urlopen", route_old):
+            summary6 = su.run_update(dry_run=False, out=lambda s: None)
+        check(summary6 == "当前已是最新版本 v1.7.1" and not _handed_off[0]
+              and not os.path.exists(os.path.join(d, "upd6", "AttachLink-1.4.5.zip")),
+              "run_update：旧钥签的清单 + 当前版本更新 → 已是最新，不下载")
+        with mock.patch.object(sa_mod, "read_version", lambda: "1.4.4"), \
+             mock.patch.object(su, "_update_tmp_dir", lambda: os.path.join(d, "upd7")), \
+             mock.patch.object(su, "launch_handoff", _must_not_handoff), \
+             mock.patch("urllib.request.urlopen", route_old):
+            summary7 = su.run_update(dry_run=False, out=lambda s: None)
+        check(summary7.startswith("失败：") and "旧发布密钥" in summary7 and "manifest" in summary7
+              and not _handed_off[0] and not os.path.exists(os.path.join(d, "upd7", "AttachLink-1.4.5.zip")),
+              "run_update：旧钥签的清单却声称有新版本 → 失败（manifest），不下载、不交接")
+
+# ---------------- 9) 更新频道分离 + (iv) GitHub API 资产直连（2.0 线第八轮第三段实现，v1.7.1 移植，2026-12-08） ----------------
+# 前面的用例把被测模块配置成 1.x 线；这一节在 as_line() 里临时切到 2.0 线或 1.x 线（本线源码的真实缺省值），
+# 退出时还原。全部打桩，不访问外网。
+import contextlib
+
+U20 = "https://github.com/jasonisbrave/attachlink/releases/download/v2.0.1/AttachLink-2.0.1.zip"
+U20_0 = "https://github.com/jasonisbrave/attachlink/releases/download/v2.0.0/AttachLink-2.0.0.zip"
+LATEST_20 = su.channel_manifest_url("latest-2.0")
+LATEST_1X = su.channel_manifest_url(None)
+API_REL_20 = "https://api.github.com/repos/jasonisbrave/attachlink/releases/tags/latest-2.0"
+API_REL_V201 = "https://api.github.com/repos/jasonisbrave/attachlink/releases/tags/v2.0.1"
+API_REL_LATEST = "https://api.github.com/repos/jasonisbrave/attachlink/releases/latest"
+API_ASSET = "https://api.github.com/repos/jasonisbrave/attachlink/releases/assets/999001"
+API_ASSET_ZIP = "https://api.github.com/repos/jasonisbrave/attachlink/releases/assets/999002"
+
+def m20(version="2.0.1", url=U20, **over):
+    """2.0 线清单（测试密钥签名）"""
+    kw = dict(version=version, url=url, channel="2.0",
+              notes_url="https://github.com/jasonisbrave/attachlink/releases/tag/v" + version)
+    kw.update(over)
+    return manifest(**kw)
+
+def m1x(version="1.7.1", channel="1.x", **over):
+    """1.x 线清单（测试密钥签名）；channel=None = 早期没有这个字段的清单"""
+    kw = dict(version=version, channel=channel,
+              url="https://github.com/jasonisbrave/attachlink/releases/download/v%s/AttachLink-%s.zip" % (version, version),
+              notes_url="https://github.com/jasonisbrave/attachlink/releases/tag/v" + version)
+    kw.update(over)
+    return manifest(**kw)
+
+_LINE_KEYS = ("PRODUCT_LINE", "EXPECTED_MAJOR", "CHANNEL_TAG", "MANIFEST_URL", "ENABLE_API_FALLBACK")
+# 旧用例运行时的配置（1.x 线、末位候选关）；_LINE_DEFAULTS 是源码里的真实缺省值（1.x 线，只差末位候选开关）
+_LINE_BASE = dict(PRODUCT_LINE="1.x", EXPECTED_MAJOR=1, CHANNEL_TAG=None, MANIFEST_URL=LATEST_1X, ENABLE_API_FALLBACK=False)
+
+@contextlib.contextmanager
+def as_line(line, api=True):
+    """把被测模块临时切到指定产品线：'2.0' = 固定标签 latest-2.0；'1.x' = 读 GitHub「最新版」（本线源码的真实缺省值）。退出时还原。"""
+    saved = {k: getattr(su, k) for k in _LINE_KEYS}
+    if line == "2.0":
+        su.PRODUCT_LINE, su.EXPECTED_MAJOR, su.CHANNEL_TAG = "2.0", 2, "latest-2.0"
+    else:
+        su.PRODUCT_LINE, su.EXPECTED_MAJOR, su.CHANNEL_TAG = "1.x", 1, None
+    su.MANIFEST_URL = su.channel_manifest_url(su.CHANNEL_TAG)
+    su.ENABLE_API_FALLBACK = api
+    su._last_good_prefix = ""
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            setattr(su, k, v)
+        su._last_good_prefix = ""
+
+def _router(table):
+    """替代 _http_get：按 URL 查表（'*' 兜底）。值为一元可调用 → 调用（可返回三元组或抛异常）；
+    bytes = 200 响应体；三元组原样返回。.calls 记录每次调用的 URL。"""
+    def _get(url, timeout, **kw):
+        _get.calls.append(url)
+        item = table.get(url, table.get("*"))
+        if item is None:
+            _get.unexpected.append(url)
+            item = NF
+        if callable(item):
+            item = item(url)
+        if isinstance(item, Exception):
+            raise item
+        if isinstance(item, bytes):
+            return 200, "application/json", item
+        return item
+    _get.calls = []
+    _get.unexpected = []
+    return _get
+
+NF = lambda url: (404, "text/html", b"not found")                  # noqa: E731
+DOWN = lambda url: (_ for _ in ()).throw(su.UpdateError("network", f"请求失败：{url}（timed out）"))   # noqa: E731
+
+def _fetch(log=lambda s: None, **kw):
+    """跑 fetch_manifest；每次都从空的「上次成功的镜像」开始，地址顺序固定"""
+    su._last_good_prefix = ""
+    return su.fetch_manifest(log=log, **kw)
+
+def _fetch_fail(**kw):
+    """跑 fetch_manifest，期望抛 UpdateError 并返回它；没抛出时记一条 FAIL 并返回 None"""
+    try:
+        _fetch(**kw)
+    except su.UpdateError as e:
+        return e
+    check(False, f"fetch_manifest 应当失败（{kw}）")
+    return None
+
+# ---- 9.1 源码里的缺省值与清单地址 ----
+_spec_fresh = importlib.util.spec_from_file_location("setup_update_fresh", os.path.join(_HERE, "setup_update.py"))
+su_fresh = importlib.util.module_from_spec(_spec_fresh)
+_spec_fresh.loader.exec_module(su_fresh)
+check(su_fresh.PRODUCT_LINE == "1.x" and su_fresh.EXPECTED_MAJOR == 1 and su_fresh.CHANNEL_TAG is None
+      and su_fresh.ENABLE_API_FALLBACK is True,
+      "频道：源码缺省 = 1.x 线（PRODUCT_LINE / EXPECTED_MAJOR / CHANNEL_TAG / 末位候选开关）")
+check(su_fresh.MANIFEST_URL == LATEST_1X ==
+      "https://github.com/jasonisbrave/attachlink/releases/latest/download/latest.json",
+      "频道：1.x 线的清单地址 = GitHub「最新版」里的 latest.json（与频道分离之前的地址相同）")
+check(LATEST_20 == "https://github.com/jasonisbrave/attachlink/releases/download/latest-2.0/latest.json"
+      and su_fresh.channel_manifest_url("latest-2.0") == LATEST_20,
+      "频道：CHANNEL_TAG 给定时清单地址 = 固定标签下的 latest.json（2.0 线用 latest-2.0）")
+check(su_fresh._is_github_release_asset_url(LATEST_20) and su_fresh._is_github_release_asset_url(LATEST_1X)
+      and su_fresh._mirror_targets_release_asset(su_fresh.MIRROR_PREFIXES[0] + LATEST_20)
+      and su_fresh._final_url_allowed("https://release-assets.githubusercontent.com/blob", LATEST_20, False),
+      "频道：新地址仍在 Release 资产白名单内 → 镜像前缀与 302 放行规则都不用改")
+check("channel" not in su_fresh.manifest_signing_text(m20()) and "channel" not in su.manifest_signing_text(m20()),
+      "频道：channel 不参与签名正文（加这个字段不影响老安装器验签）")
+check(su_fresh.validate_manifest(m20()) is None and su_fresh.validate_manifest(m1x()) is None,
+      "频道：带 channel 的清单照常通过字段校验")
+
+# ---- 9.2 产品线判断（纯函数）正反例 ----
+P = su.manifest_line_problem_for
+check(P(m20(), "2.0", 2) is None, "产品线判断：2.0 清单 → 2.0 安装器通过")
+_p = P(m1x(), "2.0", 2)
+check(_p is not None and "channel=1.x" in _p and "本安装器是 2.0 线" in _p,
+      f"产品线判断：1.x 清单 → 2.0 安装器被拒（实际 {_p}）")
+check("channel=1.x" in (P(m1x(channel=None), "2.0", 2) or ""), "产品线判断：缺 channel 按 1.x → 2.0 安装器拒绝")
+_forged = m1x()
+_forged["channel"] = "2.0"                      # channel 不签名：镜像可以随便改
+check("不属于 2.0 线" in (P(_forged, "2.0", 2) or ""),
+      "产品线判断：1.x 清单把 channel 改成 2.0 → 仍被拒（签过名的 version 主版本号是 1）")
+check("不属于 2.0 线" in (P(m20(version="1.9.9"), "2.0", 2) or ""), "产品线判断：channel 对但主版本号不对 → 拒")
+_p = P(m20(), "1.x", 1)
+check(_p is not None and "channel=2.0" in _p and "本安装器是 1.x 线" in _p,
+      f"产品线判断：2.0 清单 → 1.x 安装器被拒（模拟移植后的 1.x 线；实际 {_p}）")
+check(P(m1x(), "1.x", 1) is None and P(m1x(channel=None), "1.x", 1) is None,
+      "产品线判断：1.x 安装器接受 1.x 清单与早期无 channel 的清单")
+_stripped = m20()
+_stripped.pop("channel")                        # 2.0 清单被抹掉 channel
+check("主版本号应为 1" in (P(_stripped, "1.x", 1) or ""),
+      "产品线判断：2.0 清单被抹掉 channel → 1.x 安装器仍拒绝（主版本号是 2）")
+check(P(m20(channel="3.0"), "2.0", 2) is not None, "产品线判断：未知 channel → 拒")
+check(P(m20(channel=123), "2.0", 2) is not None, "产品线判断：channel 不是字符串 → 拒")
+check(P(m20(channel=" 2.0 "), "2.0", 2) is None, "产品线判断：channel 首尾空白容忍")
+check(P(m20(version="abc"), "2.0", 2) is not None, "产品线判断：version 解析不了 → 拒")
+with as_line("2.0"):
+    check(su.manifest_line_problem(m20()) is None and su.manifest_line_problem(m1x()) is not None,
+          "产品线判断：manifest_line_problem 取模块常量（2.0 线）")
+with as_line("1.x"):
+    check(su.manifest_line_problem(m1x()) is None and su.manifest_line_problem(m20()) is not None,
+          "产品线判断：manifest_line_problem 取模块常量（1.x 线）")
+
+# ---- 9.3 解析清单：验签通过后再看产品线 ----
+with as_line("2.0"):
+    man, reason = su._parse_manifest_body(_body_of(m20()), False, current_version="2.0.0")
+    check(man is not None and reason is None and man["channel"] == "2.0", "解析清单（2.0 线）：本线清单通过")
+    man, reason = su._parse_manifest_body(_body_of(m1x(version="9.9.9")), False, current_version="2.0.0")
+    check(man is None and "另一条产品线" in reason, "解析清单（2.0 线）：1.x 线清单哪怕声称 v9.9.9 也不采用")
+    man, reason = su._parse_manifest_body(_body_of(m1x(channel=None)), False, current_version="2.0.0")
+    check(man is None and "另一条产品线" in reason and "channel=1.x" in reason,
+          "解析清单（2.0 线）：缺 channel 的 1.x 清单不采用")
+    man, reason = su._parse_manifest_body(_body_of(_forged), False, current_version="2.0.0")
+    check(man is None and "不属于 2.0 线" in reason, "解析清单（2.0 线）：channel 被改成 2.0 的 1.x 清单仍不采用")
+    _bad = m20()
+    _bad["version"] = "1.5.1"                    # 改了签名覆盖的字段
+    man, reason = su._parse_manifest_body(_body_of(_bad), False, current_version="2.0.0")
+    check(man is None and "签名校验失败" in reason, "解析清单（2.0 线）：篡改 version → 先倒在验签上")
+    man, reason = su._parse_manifest_body(_body_of(REAL_V151_MANIFEST), False, current_version="2.0.0")
+    check(man is None and "另一条产品线" in reason, "解析清单（2.0 线）：线上 v1.5.1 的真实清单（旧钥签、无 channel）不采用")
+with as_line("1.x"):
+    man, reason = su._parse_manifest_body(_body_of(m20()), False, current_version="1.7.1")
+    check(man is None and "本安装器是 1.x 线" in reason, "解析清单（1.x 线）：2.0 清单不采用")
+    check(su._parse_manifest_body(_body_of(m1x()), False, current_version="1.7.1")[0] is not None
+          and su._parse_manifest_body(_body_of(m1x(channel=None)), False, current_version="1.7.1")[0] is not None,
+          "解析清单（1.x 线）：1.x 清单与无 channel 的清单照常通过")
+    man, reason = su._parse_manifest_body(_body_of(REAL_V151_MANIFEST), False, current_version="1.7.1")
+    check(man is not None and man["version"] == "1.5.1", "解析清单（1.x 线）：线上 v1.5.1 的真实清单照常可用")
+
+# ---- 9.4 fetch_manifest：镜像路 / 直连复核路都受产品线约束；404 的说法 ----
+with as_line("2.0", api=False):
+    FP = su.MIRROR_PREFIXES
+    body_x99 = _body_of(m1x(version="9.9.9"))
+    r = _router({FP[0] + LATEST_20: body_x99,
+                 FP[1] + LATEST_20: lambda url: (_ for _ in ()).throw(su.UpdateError("network", "请求失败：timeout")),
+                 FP[2] + LATEST_20: _body_of(m20())})
+    with mock.patch.object(su, "_http_get", r):
+        man, worked = _fetch(current_version="2.0.0")
+    check(man["version"] == "2.0.1" and worked == FP[2] and r.calls[0] == FP[0] + LATEST_20,
+          "取清单（2.0 线）：加速镜像给出 1.x 线清单 → 不采用、换下一个地址")
+    check(r.calls[0].startswith(FP[0]) and LATEST_20 in r.calls[0] and r.calls[1].startswith(FP[1]),
+          "取清单（2.0 线）：加速镜像前缀照旧套在 latest-2.0 地址上")
+    # 直连复核：镜像说没有新版本 → 直连拿到 1.x 清单 → 不采用，保留镜像结果
+    logs = []
+    r = _router({FP[0] + LATEST_20: _body_of(m20(version="2.0.0", url=U20_0)), LATEST_20: body_x99})
+    with mock.patch.object(su, "_http_get", r):
+        man, worked = _fetch(current_version="2.0.0", log=logs.append)
+    check(man["version"] == "2.0.0" and worked == FP[0] and LATEST_20 in r.calls,
+          "取清单（2.0 线）：直连复核拿到 1.x 线清单 → 不采用，保留加速镜像的本线清单")
+    check(any("直连复核未成功" in s and "另一条产品线" in s for s in logs),
+          "取清单（2.0 线）：日志说明直连复核拿到的是别的产品线的清单")
+    r = _router({FP[0] + LATEST_20: _body_of(m20(version="2.0.0", url=U20_0)), LATEST_20: _body_of(m20())})
+    with mock.patch.object(su, "_http_get", r):
+        man, worked = _fetch(current_version="2.0.0")
+    check(man["version"] == "2.0.1" and worked == "", "取清单（2.0 线）：直连复核拿到更新的本线清单 → 以直连为准（原有行为不变）")
+    # 全部地址都是别的产品线
+    with mock.patch.object(su, "_http_get", _router({"*": body_x99})):
+        e = _fetch_fail(current_version="2.0.0")
+    check(e is not None and e.code == "manifest" and "另一条产品线" in e.message and "本安装器是 2.0 线" in e.message
+          and e.not_published is False and "已是最新" not in e.message,
+          "取清单（2.0 线）：所有地址都是 1.x 线清单 → 检查失败（不说「已是最新」）")
+    # 404：全部 404 → 如实说「清单还没有发布」
+    with mock.patch.object(su, "_http_get", _router({"*": NF})):
+        e = _fetch_fail(current_version="2.0.0")
+    check(e is not None and e.code == "network" and e.not_published is True
+          and e.message.startswith("GitHub 上还没有 2.0 线的更新清单（「latest-2.0」版本里找不到 latest.json")
+          and "4 个地址返回 404" in e.message and "正式发布后才会出现" in e.message,
+          f"取清单（2.0 线）：全部地址 404 → 说明「清单还没有发布」（实际 {e.message if e else None}）")
+    check(e is not None and e.message.count("HTTP 404") == 4 and "HTTP 404：" not in e.message,
+          "取清单：失败清单每条只写一次地址（「HTTP 状态码：地址」里的地址不重复）")
+    with mock.patch.object(su, "_http_get", _router({FP[0] + LATEST_20: NF, FP[1] + LATEST_20: DOWN,
+                                                     FP[2] + LATEST_20: NF, LATEST_20: NF})):
+        e = _fetch_fail(current_version="2.0.0")
+    check(e is not None and e.not_published is True and "3 个地址返回 404" in e.message and "请求失败" in e.message,
+          "取清单（2.0 线）：3 个 404 + 1 个超时 → 仍判「清单还没有发布」")
+    with mock.patch.object(su, "_http_get", _router({FP[0] + LATEST_20: NF, "*": DOWN})):
+        e = _fetch_fail(current_version="2.0.0")
+    check(e is not None and e.not_published is False and "1 个地址返回 404" in e.message
+          and not e.message.startswith("GitHub 上还没有"),
+          "取清单（2.0 线）：只有 1 个 404 → 只附一句「可能还没有发布」，不下定论")
+    with mock.patch.object(su, "_http_get", _router({"*": DOWN})):
+        e = _fetch_fail(current_version="2.0.0")
+    check(e is not None and e.not_published is False and "404" not in e.message,
+          "取清单（2.0 线）：全部超时 → 普通网络失败，不提「没有发布」")
+    # _http_get 抛「HTTP 404：地址」的那条路也计入
+    with mock.patch.object(su, "_http_get", _router({FP[0] + LATEST_20: NF, "*": lambda url: (_ for _ in ()).throw(
+            su.UpdateError("network", f"HTTP 404：{url}"))})):
+        e = _fetch_fail(current_version="2.0.0")
+    check(e is not None and e.not_published is True and "4 个地址返回 404" in e.message
+          and "HTTP 404：http" not in e.message,
+          "取清单：_http_get 抛「HTTP 404：地址」同样计入 404 并去掉重复地址")
+with as_line("1.x", api=False):
+    FP = su.MIRROR_PREFIXES
+    check(su.MANIFEST_URL == LATEST_1X, "取清单（1.x 线）：清单地址回到 GitHub「最新版」")
+    body_20 = _body_of(m20(version="9.9.9", url="https://github.com/jasonisbrave/attachlink/releases/download/v9.9.9/AttachLink-9.9.9.zip"))
+    with mock.patch.object(su, "_http_get", _router({"*": body_20})):
+        e = _fetch_fail(current_version="1.7.1")
+    check(e is not None and e.code == "manifest" and "本安装器是 1.x 线" in e.message and "channel=2.0" in e.message,
+          "取清单（1.x 线）：镜像把 Latest 换成 2.0 清单（哪怕声称 v9.9.9）→ 1.x 安装器不采用")
+    with mock.patch.object(su, "_http_get", _router({FP[0] + LATEST_1X: _body_of(m1x(version="1.7.1"))})):
+        man, worked = _fetch(current_version="1.7.1")
+    check(man is not None and man["version"] == "1.7.1", "取清单（1.x 线）：1.x 清单照常取得")
+    with mock.patch.object(su, "_http_get", _router({"*": NF})):
+        e = _fetch_fail(current_version="1.7.1")
+    check(e is not None and e.not_published is True and e.message.startswith("GitHub 上还没有 1.x 线的更新清单（「最新版」"),
+          "取清单（1.x 线）：全部 404 → 同样如实说明")
+_now = {k: getattr(su, k) for k in _LINE_KEYS}
+check(_now == _LINE_BASE, f"产品线配置：as_line 退出后模块常量已还原（实际 {_now}，应为 {_LINE_BASE}）")
+
+# ---- 9.5 run_update：别的产品线的清单 → 失败、不下载、不交接 ----
+with tempfile.TemporaryDirectory() as _d, as_line("2.0"), \
+     mock.patch.object(sa_mod, "read_version", lambda: "2.0.0"), \
+     mock.patch.object(su, "_update_tmp_dir", lambda: os.path.join(_d, "upd-x")), \
+     mock.patch.object(su.sys, "frozen", True, create=True), \
+     mock.patch.object(su, "launch_handoff", _must_not_handoff), \
+     mock.patch("urllib.request.urlopen", lambda request, timeout=None: FakeResp(_body_of(m1x(version="9.9.9")))):
+    summary_x = su.run_update(dry_run=False, out=lambda s: None)
+check(summary_x.startswith("失败：") and "另一条产品线" in summary_x and "manifest" in summary_x
+      and not os.path.exists(os.path.join(_d, "upd-x", "AttachLink-9.9.9.zip")) and _handed_off[0] is False,
+      f"run_update（2.0 线）：拿到 1.x 线清单 → 「失败：…」不下载、不交接（实际 {summary_x}）")
+
+# ---- 9.6 (iv) GitHub API 资产直连：末位候选 ----
+check(su._api_tag_name(U20) == ("v2.0.1", "AttachLink-2.0.1.zip") and su._api_tag_name(LATEST_20) == ("latest-2.0", "latest.json"),
+      "(iv) 地址解析：本仓库的发布附件 → (标签, 附件名)")
+check(su._api_tag_name("http://127.0.0.1:9/x/AttachLink-2.0.1.zip") is None
+      and su._api_tag_name(su.MIRROR_PREFIXES[0] + U20) is None
+      and su._api_tag_name("https://github.com/other/repo/releases/download/v2.0.1/AttachLink-2.0.1.zip") is None
+      and su._api_tag_name("") is None,
+      "(iv) 地址解析：回环 / 镜像前缀 / 别的仓库一律不走 API")
+check(su._api_release_url("latest-2.0") == API_REL_20 and su._api_release_url(None) == API_REL_LATEST,
+      "(iv) 版本信息地址：固定标签 / 「最新版」")
+check(su._is_github_api_asset_url(API_ASSET)
+      and not su._is_github_api_asset_url("https://api.github.com/repos/other/x/releases/assets/1")
+      and not su._is_github_api_asset_url("http://api.github.com/repos/jasonisbrave/attachlink/releases/assets/1")
+      and not su._is_github_api_asset_url("https://evil.example/repos/jasonisbrave/attachlink/releases/assets/1")
+      and not su._is_github_api_asset_url("https://api.github.com/repos/jasonisbrave/attachlink/releases/assets/abc"),
+      "(iv) 资产地址白名单：只认 https://api.github.com/repos/<本仓库>/releases/assets/<数字>")
+check(su._final_url_allowed("https://release-assets.githubusercontent.com/x", API_ASSET, False)
+      and su._final_url_allowed(API_ASSET, API_ASSET, False)
+      and not su._final_url_allowed("https://release-assets.githubusercontent.com/x", "https://gh-proxy.com/https://evil.example/a", False)
+      and not su._final_url_allowed("https://evil.example/x", API_ASSET, False),
+      "(iv) 重定向放行：API 资产接口可以 302 到 GitHub 资产主机；别的来源仍然不行")
+ASSET_JSON = json.dumps({"tag_name": "latest-2.0", "assets": [
+    {"name": "AttachLink-2.0.0.zip", "url": API_ASSET_ZIP}, {"name": "latest.json", "url": API_ASSET}]}).encode()
+_h = []
+with mock.patch("urllib.request.urlopen", fake_urlopen({API_REL_20: lambda: FakeResp(ASSET_JSON)}, record_headers=_h)):
+    data = su._api_get_json(API_REL_20, 3)
+    check(isinstance(data, dict) and data.get("tag_name") == "latest-2.0", "(iv) 取版本信息：返回 JSON 对象")
+    _hd = dict(_h[0].items())
+    check(_hd.get("Accept") == "application/vnd.github+json" and _hd.get("User-agent", "").startswith("AttachLinkSetup/"),
+          f"(iv) 取版本信息：请求头带 Accept: application/vnd.github+json 与 User-Agent（实际 {_hd}）")
+    check(su._api_asset_url("latest-2.0", "latest.json", 3) == API_ASSET and su._api_asset_url("latest-2.0", "ghost.json", 3) is None,
+          "(iv) 找附件：按名字在附件列表里找；找不到返回 None")
+    _h2 = []
+    def _two(request, timeout=None):
+        _h2.append(dict(request.header_items()))
+        return FakeResp(ASSET_JSON) if request.full_url == API_REL_20 else FakeResp(_body_of(m20()), ctype="application/octet-stream")
+    with mock.patch("urllib.request.urlopen", _two):
+        body_api = su._api_fetch_release_asset("latest-2.0", "latest.json", 3)
+    check(body_api == _body_of(m20()), "(iv) 取附件：返回附件原始字节")
+    check(len(_h2) == 2 and dict(_h2[1].items()).get("Accept") == "application/octet-stream",
+          f"(iv) 取附件：资产接口请求带 Accept: application/octet-stream（实际 {[dict(x.items()).get('Accept') for x in _h2]}）")
+with mock.patch("urllib.request.urlopen", fake_urlopen({"*": urllib.error.HTTPError(API_REL_20, 404, "Not Found", None, io.BytesIO(b"nf"))})):
+    expect_update_error(lambda: su._api_get_json(API_REL_20, 3), "network", "(iv) API 404 → network", contains="HTTP 404")
+    expect_update_error(lambda: su._api_fetch_release_asset("latest-2.0", "latest.json", 3), "network",
+                        "(iv) 版本不存在 → network（附状态码）", contains="HTTP 404")
+with mock.patch("urllib.request.urlopen", fake_urlopen({"*": FakeResp(b"<html>")})):
+    expect_update_error(lambda: su._api_get_json(API_REL_20, 3), "network", "(iv) API 返回非 JSON → network")
+with mock.patch("urllib.request.urlopen", fake_urlopen({"*": FakeResp(b"[1,2]")})):
+    expect_update_error(lambda: su._api_get_json(API_REL_20, 3), "network", "(iv) API 返回的不是 JSON 对象 → network")
+with mock.patch("urllib.request.urlopen", fake_urlopen({"*": TimeoutError()})):
+    expect_update_error(lambda: su._api_get_json(API_REL_20, 3), "network", "(iv) API 超时 → network")
+with mock.patch("urllib.request.urlopen", fake_urlopen({API_REL_20: lambda: FakeResp(b'{"assets": []}')})):
+    expect_update_error(lambda: su._api_fetch_release_asset("latest-2.0", "latest.json", 3), "network",
+                        "(iv) 版本下没有这个附件 → 提示可能还没发布", contains="可能还没发布")
+with as_line("2.0"):
+    FP = su.MIRROR_PREFIXES
+    order = []
+    def _builtin_404(url):
+        order.append("builtin")
+        return NF(url)
+    def _api_ok(url, timeout):
+        order.append("api")
+        check(url == API_REL_20, f"(iv) 取清单：问的是 latest-2.0 的版本信息（实际 {url}）")
+        return {"assets": [{"name": "latest.json", "url": API_ASSET}]}
+    def _get_ok(url, timeout, **kw):
+        if url == API_ASSET:
+            order.append("asset")
+            check(kw.get("headers", {}).get("Accept") == "application/octet-stream", "(iv) 取清单：资产请求带 Accept")
+            return 200, "application/json", _body_of(m20())
+        return _builtin_404(url)
+    with mock.patch.object(su, "_api_get_json", _api_ok), mock.patch.object(su, "_http_get", _get_ok):
+        man, worked = _fetch(current_version="2.0.0")
+    check(man["version"] == "2.0.1" and worked == "", "(iv) 取清单：内置地址全部 404 → API 直连取得本线清单")
+    check(order == ["builtin"] * 4 + ["api", "asset"],
+          f"(iv) 取清单：API 排在全部内置地址之后、只试一次（实际 {order}）")
+    with mock.patch.object(su, "_api_get_json", _api_ok), \
+         mock.patch.object(su, "_http_get", _router({API_ASSET: _body_of(m1x(version="9.9.9")), "*": NF})):
+        e = _fetch_fail(current_version="2.0.0")
+    check(e is not None and e.code == "manifest" and "GitHub API 直连：清单属于另一条产品线" in e.message
+          and e.not_published is False,
+          "(iv) 取清单：API 取回的是别的产品线的清单 → 同样不采用")
+    def _api_404(url, timeout):
+        raise su.UpdateError("network", f"HTTP 404：{url}")
+    with mock.patch.object(su, "_api_get_json", _api_404), mock.patch.object(su, "_http_get", _router({"*": NF})):
+        e = _fetch_fail(current_version="2.0.0")
+    check(e is not None and e.not_published is True and "GitHub API 直连：HTTP 404（api.github.com）" in e.message
+          and "5 个地址返回 404" in e.message,
+          f"(iv) 取清单：内置地址与 API 都是 404 → 明确说「清单还没有发布」（实际 {e.message if e else None}）")
+    _never = []
+    with mock.patch.object(su, "_api_get_json", lambda url, timeout: _never.append(url) or {"assets": []}), \
+         mock.patch.object(su, "_http_get", _router({"*": NF})):
+        e_loop = _fetch_fail(manifest_url="http://127.0.0.1:9/latest.json")
+    check(e_loop is not None and not _never, "(iv) 取清单：回环地址（本地测试）不走 API")
+    with mock.patch.object(su, "_api_get_json", lambda url, timeout: _never.append(url) or {"assets": []}), \
+         mock.patch.object(su, "_http_get", _router({"*": NF})):
+        e_explicit = _fetch_fail(manifest_url="https://github.com/jasonisbrave/attachlink/releases/download/v9.9.9/latest.json")
+    check(e_explicit is not None and not _never, "(iv) 取清单：显式指定的清单地址不走 API")
+with as_line("2.0", api=False):
+    _never2 = []
+    with mock.patch.object(su, "_api_get_json", lambda url, timeout: _never2.append(url) or {"assets": []}), \
+         mock.patch.object(su, "_http_get", _router({"*": NF})):
+        e_off = _fetch_fail(current_version="2.0.0")
+    check(e_off is not None and not _never2 and e_off.not_published is True and "4 个地址返回 404" in e_off.message,
+          "(iv) 取清单：开关关掉 → 一步 API 都不调（整段可撤）")
+with as_line("1.x"):
+    def _api_latest(url, timeout):
+        check(url == API_REL_LATEST, f"(iv) 取清单（1.x 线）：问的是「最新版」（实际 {url}）")
+        return {"assets": [{"name": "latest.json", "url": API_ASSET}]}
+    with mock.patch.object(su, "_api_get_json", _api_latest), \
+         mock.patch.object(su, "_http_get", _router({API_ASSET: _body_of(m1x()), "*": NF})):
+        man, worked = _fetch(current_version="1.4.0")
+    check(man is not None and man["version"] == "1.7.1" and worked == "", "(iv) 取清单（1.x 线）：Latest 也可以经 API 取到")
+
+# ---- 9.7 (iv) 下载安装包：内置地址全失败后走 API，校验照旧 ----
+with tempfile.TemporaryDirectory() as _d, as_line("2.0"):
+    def _dl_manifest(url=U20, version="2.0.1", body_sha=ZIP_SHA, size=None):
+        m = m20(version=version, url=url, sha256_zip=body_sha, sha256_exe=SHA)
+        m["size_zip"] = len(ZIP_BODY) if size is None else size
+        return m
+    ZIP_JSON = json.dumps({"assets": [{"name": "AttachLink-2.0.1.zip", "url": API_ASSET_ZIP}]}).encode()
+    _calls, _ah = [], []
+    def _dl_ok(request, timeout=None):
+        url = request.full_url
+        _calls.append(url)
+        if url == API_REL_V201:
+            return FakeResp(ZIP_JSON)
+        if url == API_ASSET_ZIP:
+            _ah.append(dict(request.header_items()))
+            return FakeResp(ZIP_BODY, ctype="application/octet-stream")
+        raise urllib.error.URLError("slow")
+    with mock.patch("urllib.request.urlopen", _dl_ok):
+        su._last_good_prefix = ""
+        out_path = su.download_package(_dl_manifest(), _d, log=lambda s: None)
+    check(open(out_path, "rb").read() == ZIP_BODY and os.path.basename(out_path) == "AttachLink-2.0.1.zip",
+          "(iv) 下载：内置地址全失败 → API 直连下载，大小 / SHA-256 照常校验")
+    check(len(_ah) == 1 and dict(_ah[0].items()).get("Accept") == "application/octet-stream",
+          "(iv) 下载：资产接口请求带 Accept: application/octet-stream")
+    check(_calls[0].startswith(su.MIRROR_PREFIXES[0]) and _calls[3] == U20 and _calls[4] == API_REL_V201
+          and _calls[5] == API_ASSET_ZIP,
+          f"(iv) 下载：顺序 = 3 个镜像 → 直连 → API 版本信息 → API 资产（实际 {len(_calls)} 次请求：{_calls}）")
+    check(not os.path.exists(os.path.join(_d, "AttachLink-2.0.1.zip.part")), "(iv) 下载：成功后不留 .part")
+    def _dl_404(request, timeout=None):
+        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", None, io.BytesIO(b"nf"))
+    with mock.patch("urllib.request.urlopen", _dl_404):
+        su._last_good_prefix = ""
+        try:
+            su.download_package(_dl_manifest(), _d, log=lambda s: None)
+            check(False, "(iv) 下载：API 也失败时应当抛错")
+        except su.UpdateError as e:
+            check(e.code == "network" and "GitHub API 直连：HTTP 404" in e.message and e.message.count("GitHub API 直连") == 1,
+                  f"(iv) 下载：API 也 404 → 失败清单里多一条（实际 {e.message}）")
+    def _dl_bad(request, timeout=None):
+        if request.full_url == API_REL_V201:
+            return FakeResp(ZIP_JSON)
+        if request.full_url == API_ASSET_ZIP:
+            return FakeResp(BAD_BODY, ctype="application/octet-stream")
+        raise urllib.error.URLError("slow")
+    with mock.patch("urllib.request.urlopen", _dl_bad):
+        try:
+            su.download_package(_dl_manifest(), _d, log=lambda s: None)
+            check(False, "(iv) 下载：哈希不符时应当抛错")
+        except su.UpdateError as e:
+            check(e.code == "verify" and "GitHub API 直连" in e.message, f"(iv) 下载：API 取回的包哈希不符 → verify 失败（实际 {e.code}：{e.message}）")
+    check(not os.path.exists(os.path.join(_d, "AttachLink-2.0.1.zip.part")), "(iv) 下载：失败后不留 .part")
+    _calls_loop = []
+    def _dl_loop(request, timeout=None):
+        _calls_loop.append(request.full_url)
+        raise urllib.error.URLError("slow")
+    with mock.patch("urllib.request.urlopen", _dl_loop):
+        try:
+            su.download_package(_dl_manifest(url="http://127.0.0.1:9/AttachLink-2.0.1.zip"), _d, log=lambda s: None)
+            check(False, "(iv) 下载：回环地址失败时应当抛错")
+        except su.UpdateError:
+            check(True, "(iv) 下载：回环地址 → 只直连一次")
+    check(_calls_loop == ["http://127.0.0.1:9/AttachLink-2.0.1.zip"], "(iv) 下载：回环地址不拼镜像、不走 API")
+    with mock.patch.object(su, "ENABLE_API_FALLBACK", False), mock.patch("urllib.request.urlopen", _dl_loop):
+        try:
+            su.download_package(_dl_manifest(), _d, log=lambda s: None)
+            check(False, "(iv) 下载：开关关掉时应当抛错")
+        except su.UpdateError:
+            check(True, "(iv) 下载：开关关掉 → 不走 API")
+    check(all(not c.startswith("https://api.github.com") for c in _calls_loop[1:]), "(iv) 下载：开关关掉时没有任何 API 请求")
+
+# ---- 9.8 --verify-manifest --line（发版后核对用） ----
+def _cli(args):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = su._verify_manifest_argv(args)
+    return rc, buf.getvalue()
+
+with tempfile.TemporaryDirectory() as _d:
+    def _dump(name, m):
+        p = os.path.join(_d, name)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(m, f)
+        return p
+    f20, f1x, f1x_nc = _dump("latest-20.json", m20()), _dump("latest-1x.json", m1x()), _dump("latest-1x-nc.json", m1x(channel=None))
+    rc, out = _cli(["--verify-manifest", f20, "--line", "2.0"])
+    check(rc == 0 and out.splitlines()[0] == "OK" and "channel=2.0" in out and "version=2.0.1" in out
+          and "line=2.0" in out and "现行发布密钥" in out,
+          f"--verify-manifest --line 2.0：2.0 清单 → 第一行 OK（实际 {rc}：{out.strip()!r}）")
+    rc, out = _cli(["--verify-manifest", f20, "--line", "1.x"])
+    check(rc == 1 and out.startswith("失败：清单属于另一条产品线") and "要核对的是 1.x 线" in out,
+          f"--verify-manifest --line 1.x：2.0 清单 → 失败（实际 {rc}：{out.strip()!r}）")
+    rc, out = _cli(["--verify-manifest", f1x, "--line", "1.x"])
+    check(rc == 0 and out.splitlines()[0] == "OK" and "channel=1.x" in out, "--verify-manifest --line 1.x：1.x 清单 → OK")
+    rc, out = _cli(["--verify-manifest", f1x_nc, "--line", "1.x"])
+    check(rc == 0 and out.splitlines()[0] == "OK" and "清单未写，按缺省" in out,
+          "--verify-manifest --line 1.x：早期无 channel 的清单 → OK（按缺省 1.x）")
+    rc, out = _cli(["--verify-manifest", f1x, "--line", "2.0"])
+    check(rc == 1 and "channel=1.x" in out, "--verify-manifest --line 2.0：1.x 清单 → 失败")
+    rc, out = _cli(["--verify-manifest", _dump("forged.json", _forged), "--line", "2.0"])
+    check(rc == 1 and "不属于 2.0 线" in out, "--verify-manifest --line 2.0：channel 被改成 2.0 的 1.x 清单 → 失败")
+    rc, out = _cli(["--verify-manifest", f20])
+    check(rc == 0 and out.splitlines()[0] == "OK" and "line=" not in out, "--verify-manifest（不带 --line）：只做字段校验 + 验签（原有行为）")
+    rc, out = _cli(["--verify-manifest", f20, "--line", "3.0"])
+    check(rc == 1 and "--line 只认" in out, "--verify-manifest --line 3.0：未知产品线 → 失败")
+    rc, out = _cli(["--verify-manifest", f20, "--line"])
+    check(rc == 1 and "--line 只认" in out, "--verify-manifest --line（缺值）→ 失败，不崩")
+    rc, out = _cli(["--verify-manifest", os.path.join(_d, "ghost.json"), "--line", "2.0"])
+    check(rc == 1 and "无法读取" in out, "--verify-manifest：文件不存在 → 失败")
+    check(_cli(["--something-else", "x"])[0] is None and _cli(["--verify-manifest"])[0] is None,
+          "命令行入口：不是这条命令 / 缺路径 → 返回 None")
+    _bad = m20()
+    _bad["sha256_zip"] = "b" * 64
+    rc, out = _cli(["--verify-manifest", _dump("bad.json", _bad), "--line", "2.0"])
+    check(rc == 1 and "签名" in out, "--verify-manifest --line：签名不对 → 失败（产品线判断排在验签之后）")
+    f_real = _dump("real-151.json", REAL_V151_MANIFEST)
+    rc, out = _cli(["--verify-manifest", f_real, "--line", "1.x"])
+    check(rc == 0 and out.splitlines()[0] == "OK" and "过渡期信任的旧发布密钥" in out,
+          f"--verify-manifest --line 1.x：线上 v1.5.1 真实清单（旧钥签）→ OK 并注明密钥类别（实际 {rc}：{out.strip()!r}）")
+    rc, out = _cli(["--verify-manifest", f_real, "--line", "2.0"])
+    check(rc == 1 and "另一条产品线" in out, "--verify-manifest --line 2.0：线上 v1.5.1 真实清单 → 失败（属 1.x 线）")
+
+# ---- 9.9 packaging\verify_channels.py（发版后核对两条线）：分类与判断是纯函数；取清单整体打桩 ----
+_vc_spec = importlib.util.spec_from_file_location("verify_channels_t", os.path.join(_HERE, "verify_channels.py"))
+vc = importlib.util.module_from_spec(_vc_spec)
+_vc_spec.loader.exec_module(vc)
+check(vc.su is su, "verify_channels：用的是同一份 setup_update（取清单代码与安装器一致）")
+check([l[0] for l in vc.LINES] == ["1.x", "2.0"] and vc.LINES[1][2] == "latest-2.0" and vc.LINES[0][2] is None,
+      "verify_channels：核对两条线——1.x 看「最新版」，2.0 看 latest-2.0")
+def _err(code, message, np=False):
+    e = su.UpdateError(code, message)
+    e.not_published = np
+    return e
+st = vc.classify_error(_err("network", "GitHub 上还没有 2.0 线的更新清单（「latest-2.0」版本里找不到 latest.json）…", True), "2.0")
+check(st[0] == "未发布" and st[1] == 2, f"verify_channels 分类：全部 404 → 未发布（退出码 2；实际 {st[:2]}）")
+st = vc.classify_error(_err("network", "获取更新清单失败…超时"), "2.0")
+check(st[0] == "取不到" and st[1] == 3, "verify_channels 分类：普通网络失败 → 取不到（退出码 3，不误报通过）")
+st = vc.classify_error(_err("manifest", "…清单属于另一条产品线（channel=2.0，本安装器是 1.x 线），已忽略该清单"), "1.x")
+check(st[0] == "不对" and st[1] == 1 and "不能标「最新版」" in st[2],
+      f"verify_channels 分类：「最新版」被 2.0 占了 → 不对（退出码 1）+ 处理办法（实际 {st}）")
+st = vc.classify_error(_err("manifest", "…清单签名校验失败…"), "1.x")
+check(st[0] == "不对" and st[1] == 1 and st[2] == "", "verify_channels 分类：签名不对 → 不对（退出码 1）")
+st = vc.classify_error(_err("manifest", "…清单属于另一条产品线（channel=1.x，本安装器是 2.0 线），已忽略该清单"), "2.0")
+check(st[0] == "不对" and st[2] == "", "verify_channels 分类：2.0 通道里放的是 1.x 清单 → 不对（没有「最新版」那句提示）")
+pr, info = vc.judge("2.0", 2, m20())
+check(pr == [] and info["key"] == "current" and info["channel"] == "2.0", "verify_channels 判断：2.0 清单（现行密钥、channel=2.0）→ 通过")
+pr, info = vc.judge("2.0", 2, m20(), expect="2.0.0")
+check(len(pr) == 1 and "不是预期的 v2.0.0" in pr[0], "verify_channels 判断：通道里的清单不是预期版本 → 不对")
+pr, info = vc.judge("1.x", 1, m1x(channel=None))
+check(pr == [] and info["channel"].startswith("未写"), "verify_channels 判断：1.x 线早期无 channel 的清单 → 通过")
+pr, info = vc.judge("1.x", 1, REAL_V151_MANIFEST)
+check(pr == [] and "旧发布密钥" in info["note"], "verify_channels 判断：线上 v1.5.1（旧钥签）→ 通过并注明过渡期密钥")
+_unk = m20()
+_unk["signature"] = "AAAA"
+pr, info = vc.judge("2.0", 2, _unk)
+check(any("签名不可信" in p for p in pr), "verify_channels 判断：签名不是任何一把可信密钥 → 不对")
+pr, info = vc.judge("1.x", 1, m20())
+check(any("不属于 1.x 线" in p for p in pr), "verify_channels 判断：2.0 清单出现在「最新版」→ 不对")
+with as_line("2.0"):
+    with mock.patch.object(su, "fetch_manifest", lambda **kw: (m1x(), "")):
+        res = vc.check_line("1.x", 1, None)
+    check(res["state"] == "通过" and res["code"] == 0 and res["info"]["version"] == "1.7.1" and res["url"] == LATEST_1X
+          and res["info"]["via"].startswith("直连"),
+          f"verify_channels 取清单：切到 1.x 线去取「最新版」，用安装器同一段代码（实际 {res}）")
+    def _np_fetch(**kw):
+        raise _err("network", "GitHub 上还没有 2.0 线的更新清单（「latest-2.0」版本里找不到 latest.json）。…", True)
+    with mock.patch.object(su, "fetch_manifest", _np_fetch):
+        res = vc.check_line("2.0", 2, "latest-2.0")
+    check(res["state"] == "未发布" and res["code"] == 2 and res["url"] == LATEST_20 and "还没有上传" in res["hint"],
+          f"verify_channels 取清单：全部 404 → 如实报「未发布」（实际 {res['state']} {res['code']}）")
+    _seen_major = []
+    def _rec_fetch(current_version=None, **kw):
+        _seen_major.append(current_version)
+        raise _err("network", "请求失败：timeout")
+    with mock.patch.object(su, "fetch_manifest", _rec_fetch):
+        r1 = vc.check_line("1.x", 1, None)
+        r2 = vc.check_line("2.0", 2, "latest-2.0")
+    check(r1["state"] == "取不到" and r1["code"] == 3 and r2["code"] == 3
+          and _seen_major == ["1.999.999", "2.999.999"],
+          f"verify_channels 取清单：超时 → 取不到（退出码 3）；比较用的版本取本线最大值（实际 {_seen_major}）")
+check(su.PRODUCT_LINE == "1.x" and su.CHANNEL_TAG is None and su.ENABLE_API_FALLBACK is False and su.MANIFEST_URL == LATEST_1X,
+      "verify_channels：核对结束后 setup_update 的产品线常量已还原")
+_canned = {"1.x": {"line": "1.x", "tag": "最新版", "url": LATEST_1X, "state": "通过", "code": 0,
+                   "info": {"version": "1.7.1", "channel": "1.x", "key": "current", "note": "", "via": "直连（或 GitHub API）"}, "logs": []},
+           "2.0": {"line": "2.0", "tag": "latest-2.0", "url": LATEST_20, "state": "未发布", "code": 2,
+                   "detail": "GitHub 上还没有 2.0 线的更新清单（「latest-2.0」版本里找不到 latest.json）。获取更新清单失败；尝试过的地址：x",
+                   "hint": "这条产品线的清单还没有上传（正式版发布前这是预期现象）", "logs": ["获取清单：x"]}}
+def _run_main(args):
+    buf = io.StringIO()
+    with mock.patch.object(vc, "check_line", lambda line, major, tag, expect=None: dict(_canned[line])), \
+         contextlib.redirect_stdout(buf):
+        rc = vc.main(args)
+    return rc, buf.getvalue()
+rc, out = _run_main([])
+check(rc == 2 and "结论：1.x 通过；2.0 未发布（退出码 2）" in out and "[1.x] 通过" in out and "预期现象" in out,
+      f"verify_channels 入口：1.x 通过 + 2.0 未发布 → 退出码 2，如实输出（实际 {rc}：{out.strip()!r}）")
+rc, out = _run_main(["--json"])
+check(rc == 2 and out.splitlines()[-1].startswith("JSON ") and json.loads(out.splitlines()[-1][5:])["exit"] == 2
+      and "logs" not in json.loads(out.splitlines()[-1][5:])["results"][0],
+      "verify_channels 入口：--json 末尾一行 JSON（不含日志明细）")
+_canned["2.0"] = dict(_canned["1.x"], line="2.0", tag="latest-2.0", url=LATEST_20)
+rc, out = _run_main([])
+check(rc == 0 and "两条线" not in out and "结论：1.x 通过；2.0 通过（退出码 0）" in out, "verify_channels 入口：两条都通过 → 退出码 0")
+_canned["2.0"] = {"line": "2.0", "tag": "latest-2.0", "url": LATEST_20, "state": "不对", "code": 1, "problems": ["清单是 v2.0.0，不是预期的 v2.0.1"], "logs": [],
+                  "info": {"version": "2.0.0", "channel": "2.0", "key": "current", "note": "", "via": "直连"}}
+rc, out = _run_main([])
+check(rc == 1 and "不对：清单是 v2.0.0" in out, "verify_channels 入口：有不对 → 退出码 1，列出问题")
+_canned["2.0"] = {"line": "2.0", "tag": "latest-2.0", "url": LATEST_20, "state": "取不到", "code": 3, "detail": "请求失败：timeout", "hint": "", "logs": []}
+rc, out = _run_main([])
+check(rc == 3 and "[2.0] 取不到" in out and "退出码 3" in out, "verify_channels 入口：有取不到 → 退出码 3（比未发布更严重）")
+_canned["1.x"] = {"line": "1.x", "tag": "最新版", "url": LATEST_1X, "state": "未发布", "code": 2, "detail": "…", "hint": "", "logs": []}
+rc, out = _run_main([])
+check(rc == 3 and "1.x 未发布；2.0 取不到" in out, "verify_channels 入口：取不到（3）优先于未发布（2）")
+rc, out = _run_main(["--expect", "2.0:2.0.0"])
+check(rc == 3 and "写法应为" in out, "verify_channels 入口：--expect 写法不对 → 退出码 3")
+_exp = []
+with mock.patch.object(vc, "check_line", lambda line, major, tag, expect=None: _exp.append((line, expect)) or dict(_canned["2.0"], line=line)), \
+     contextlib.redirect_stdout(io.StringIO()):
+    rc = vc.main(["--expect", "2.0=2.0.0", "--expect", "1.x=1.7.1"])
+check(rc == 3 and dict(_exp) == {"1.x": "1.7.1", "2.0": "2.0.0"}, "verify_channels 入口：--expect 按产品线传给核对函数")
+# build\verify-channels.ps1：入口把参数转给上面这个脚本并透传退出码（静态核对）
+_psw = os.path.join(_HERE, "..", "build", "verify-channels.ps1")
+with open(_psw, "rb") as f:
+    _psb = f.read()
+check(_psb.startswith(b"\xef\xbb\xbf") and b"\r\n" in _psb and b"verify_channels.py" in _psb and b"exit $code" in _psb,
+      "build\\verify-channels.ps1：UTF-8 BOM、调用 verify_channels.py、以 Python 的退出码退出")
 
 print("RESULT:", "PASS" if ok else "FAIL")
+# 退出码与结果一致（2026-12-09 复核 P3）：只看退出码的自动化 / 回归驱动不能把 RESULT: FAIL 当成通过
+raise SystemExit(0 if ok else 1)

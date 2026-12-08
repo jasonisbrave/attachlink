@@ -1,5 +1,5 @@
 ﻿# =====================================================================
-# AttachLink v1.2.0 功能测试：文件夹引用 / 菜单二级化 / 文件夹行体检
+# AttachLink v1.2.0 功能测试：文件夹引用 / 入口在位标记（v1.7.1 起功能区） / 文件夹行体检
 # + 修复批 V1：同名文件夹绝不覆盖（复用 / 整夹另存 名(2) 五场景）
 # 用法：powershell -ExecutionPolicy Bypass -File test-folder.ps1
 # 注意：含中文，必须 UTF-8 with BOM。
@@ -68,23 +68,19 @@ while ($row -le 40) {
 }
 Check ($rowF2 -eq '■ 内容变更')                   '夹内篡改被检测（红字）'
 
-'--- 4) 右键菜单结构（v1.6.0：AttachLink 5 顶项，第 5 项为「附件管理」子菜单 5 项；原生菜单项共存，仅做存在性断言；完整结构断言见 test-crossref-menu.ps1） ---'
+'--- 4) 入口形态（v1.7.1：Excel 下右键菜单已迁移到功能区，Cell 命令栏上只留 1 个不可见的在位标记给看门狗判定；WPS 表格下的菜单结构见 test-crossref-menu.ps1） ---'
 $ctrls = @($xl.CommandBars.Item('Cell').Controls)
-$names = $ctrls | ForEach-Object { $_.Caption }
-"    顶层: $($names -join ' | ')"
-Check (@($ctrls | Where-Object { $_.Caption -eq '插入附件链接（可多选）' }).Count -eq 1) '顶项1 插入附件链接'
-Check (@($ctrls | Where-Object { $_.Caption -eq '插入文件夹引用' }).Count -eq 1)       '顶项2 插入文件夹引用'
-Check (@($ctrls | Where-Object { $_.Caption -eq '插入底稿引用' }).Count -eq 1)        '顶项3 插入底稿引用'
-Check (@($ctrls | Where-Object { $_.Caption -eq '归档迁移（批量）' }).Count -eq 1)     '顶项4 归档迁移（v1.6.0 提级到一级）'
-$popManage = @($ctrls | Where-Object { $_.Caption -eq '附件管理' })[0]
-Check ($popManage.Type -eq 10 -and $popManage.Controls.Count -eq 5)          '子菜单「附件管理」=5 项'
-Check (@($popManage.Controls | Where-Object { $_.Caption -eq '附件清单 / 体检' }).Count -eq 1) '  含 体检'
-Check (@($popManage.Controls | Where-Object { $_.Caption -eq '附件断链修复' }).Count -eq 1)   '  含 断链修复'
-Check (@($popManage.Controls | Where-Object { $_.Caption -eq '附件版本更新' }).Count -eq 1)    '  含 版本更新'
-Check (@($popManage.Controls | Where-Object { $_.Caption -eq '重命名链接显示名' }).Count -eq 1) '  含 重命名链接显示名'
-Check (@($popManage.Controls | Where-Object { $_.Caption -eq '附件删除（删链接+文件）' }).Count -eq 1) '  含 附件删除'
-Check (@($ctrls | Where-Object { $_.Caption -eq '归档' }).Count -eq 0)     '旧「归档」子菜单已更名为「附件管理」'
-Check (@($ctrls | Where-Object { $_.Caption -eq '重命名链接显示名' }).Count -eq 0) '「重命名链接显示名」已移入子菜单（一级无残留）'
+$tagged = @($ctrls | Where-Object { [string]$_.Tag -eq 'AttachLinkCtx' })
+$legacyCaps = @('插入附件链接（可多选）', '插入文件夹引用', '插入底稿引用', '归档迁移（批量）', '附件管理',
+                '附件清单 / 体检', '附件断链修复', '附件版本更新', '重命名链接显示名', '附件删除（删链接+文件）')
+$legacyHits = @($ctrls | Where-Object { $legacyCaps -contains [string]$_.Caption })
+$actionHits = @($ctrls | Where-Object { [string]$_.Tag -ne 'AttachLinkCtx' -and [string]$_.OnAction -like '*AttachLink_*' })
+"    Cell 命令栏共 $($ctrls.Count) 个控件；带标签 $($tagged.Count) 个；旧菜单标题 $($legacyHits.Count) 个；指向 AttachLink 过程的菜单项 $($actionHits.Count) 个"
+Check ($tagged.Count -eq 1) 'Cell 命令栏上恰有 1 个带 AttachLinkCtx 标签的在位标记'
+Check ($tagged.Count -eq 1 -and -not [bool]$tagged[0].Visible -and [string]$tagged[0].Caption -eq '') '在位标记不可见、没有标题'
+Check ([string]$xl.Run('AttachLink_BeaconState') -eq '1|0|0') 'AttachLink_BeaconState = 1|0|0'
+Check ($legacyHits.Count -eq 0) '右键菜单的 10 个旧标题都不再出现在 Cell 命令栏上'
+Check ($actionHits.Count -eq 0) '没有指向 AttachLink 过程的菜单项（入口都走功能区）'
 
 '--- 5) oracle 复核回归：G 列串行 / 路径防护 ---'
 # 构造：v2 文件 → 文件夹 → 断链文件 三连行，断言 G 列不串行、断链行 F=—
