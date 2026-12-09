@@ -388,7 +388,7 @@ Check ((Get-Const $bs 'HOTKEY_INSERT') -eq '^+k') 'HOTKEY_INSERT = ^+k（Ctrl+Sh
 Check ((Get-Const $bs 'HOTKEY_INDEX') -eq '') 'HOTKEY_INDEX 为空（清单体检不再占快捷键；键盘路径 Alt → K → I）'
 Check ($initBody -match 'If Len\(HOTKEY_INDEX\) > 0 Then') '初始化对空快捷键是跳过而不是报错'
 Check ((Get-Const $bs 'ATTACHLINK_VERSION') -match '^\d+\.\d+\.\d+$') "版本号是纯数字三段式（安装器按它比较新旧）：$(Get-Const $bs 'ATTACHLINK_VERSION')"
-Check ((Get-Const $bs 'ATTACHLINK_VERSION') -eq '1.7.1') 'ATTACHLINK_VERSION = 1.7.1'
+Check ((Get-Const $bs 'ATTACHLINK_VERSION') -eq '1.7.2') 'ATTACHLINK_VERSION = 1.7.2'
 Check ((Get-Const $bs 'UPDATE_RIBBON_ARG') -eq '/ribbon-check-update') '安装器参数 = /ribbon-check-update'
 Check ((Get-Const $bs 'UPDATE_INSTALLER_RELATIVE') -eq 'Programs\AttachLink\AttachLinkSetup.exe') '安装器副本相对路径 = Programs\AttachLink\AttachLinkSetup.exe'
 Check ((Get-Const $bs 'UPDATE_RELEASES_URL') -eq 'https://github.com/jasonisbrave/attachlink/releases') '发布页网址 = https://github.com/jasonisbrave/attachlink/releases'
@@ -398,8 +398,12 @@ Check ($upd -match 'OpenUrl\(UPDATE_RELEASES_URL\)') '副本不在时交给 Open
 Check ($upd -match 'ElseIf AttachLink_IsExcelElevated\(\) Then' -and $upd -match 'AttachLink_ElevatedWebNotice') '副本不在且 Excel 以管理员身份运行时不直接开浏览器（ council D 2026-12-08）：先提权判断、改走对话框给出发布页地址'
 Check ($upd -match '(?s)ElseIf AttachLink_IsExcelElevated\(\) Then.*?Else\s*\r?\n\s*started = OpenUrl\(UPDATE_RELEASES_URL\)') '提权分支排在普通分支之前（非提权的 Excel 才走 OpenUrl，行为不变）'
 $elevBody = Get-ProcBody $bs 'AttachLink_ElevatedWebNotice'
-Check ($null -ne $elevBody -and $elevBody -match 'AttachLink_CopyToClipboard\(UPDATE_RELEASES_URL\)' -and $elevBody -match 'MsgBox' -and $elevBody -match '以管理员身份运行') 'D-1 提权且无副本：弹对话框给出发布页地址，剪贴板写得进去就一并放进去'
-Check ($elevBody -match 'If AttachLink_CopyToClipboard\(UPDATE_RELEASES_URL\) Then' -and $elevBody -match '没能放进去' -and $elevBody -match '发布页地址（已放进剪贴板）') 'D-1 提权且无副本：按剪贴板的返回值分两句——写得进去才说「已放进剪贴板」，写不进去如实说「没能放进去」（修复轮独立复核 2026-12-08）'
+$elevAskIdx = $elevBody.IndexOf('要把这个地址放进剪贴板吗')
+$elevCopyIdx = $elevBody.IndexOf('AttachLink_CopyToClipboard(UPDATE_RELEASES_URL)')
+Check ($elevBody -match '以管理员身份运行' -and $elevBody -match 'MsgBox' -and $elevAskIdx -ge 0) 'D-1 提权且无副本：对话框给出发布页地址并问是否放进剪贴板'
+Check ($elevAskIdx -ge 0 -and $elevCopyIdx -gt $elevAskIdx) 'D-1 先问后写：提问发生在 AttachLink_CopyToClipboard 之前（GLM-R3 2026-12-09）'
+Check ($elevBody.Contains('vbYesNo + vbQuestion') -and $elevBody -match '替换剪贴板里现有的内容' -and $elevBody -match 'If ans <> vbYes Then Exit Sub') 'D-1 提问写明「会用上面的地址替换剪贴板里现有的内容」，答「否」直接退出、不碰剪贴板'
+Check ($elevBody -match '发布页地址已放进剪贴板' -and $elevBody -match '没能放进去，请手动复制上面的地址') 'D-1 答「是」后只报结果：写得进去 / 写不进去两句如实分述'
 Check ($elevBody -notmatch 'OpenUrl|RunDetached|WScript|Shell') 'D-1 提权且无副本：不启动任何外部程序（只弹框 + 剪贴板）'
 Check ($upd -match '(?s)If useInstaller Then\s*\r?\n\s*started = RunDetached' -and $upd -match 'UpdateStatusShow UPDATE_MSG_LAUNCH') 'D-2 非提权且有副本：行为不变（RunDetached 启动安装器副本 + 状态栏提示）'
 Check ($upd -match '(?s)Else\s*\r?\n\s*started = OpenUrl\(UPDATE_RELEASES_URL\)') 'D-3 非提权且无副本：照常交给 OpenUrl 打开浏览器（计划断言见运行期 plan 用例）'
@@ -477,7 +481,7 @@ if ($hiddenOk) {
         Release-Com $opened
 
         '--- 2a. 自检与回调 ---'
-        Check (([string]$xl.Run($q + 'AttachLink_GetVersion')) -eq '1.7.1') "产物自报版本 1.7.1（Excel pid $excelPid）"
+        Check (([string]$xl.Run($q + 'AttachLink_GetVersion')) -eq '1.7.2') "产物自报版本 1.7.2（Excel pid $excelPid）"
         Check ($xl.Run($q + 'AttachLink_SelfTest') -eq $true) 'AttachLink_SelfTest = True'
         Check ($xl.Run($q + 'AttachLinkRibbon_SelfTest') -eq $true) 'AttachLinkRibbon_SelfTest = True'
         $ids = @($expect | ForEach-Object { ($_ -split '\|')[2] })
@@ -578,6 +582,25 @@ if ($hiddenOk) {
         Check ([string]$xl.StatusBar -eq 'AttachLink 状态栏计时测试') '状态栏能显示提示文字'
         [void]$xl.Run($q + 'AttachLink_UpdateStatusClear')
         Check ([string]$xl.StatusBar -eq '测试原有文字') '提示清除后恢复原先的状态栏文字'
+        $xl.StatusBar = $false
+
+        # 2d-1. 提权发布页提示：先问是否放进剪贴板（GLM-R3 2026-12-09）。代答模式不弹框、
+        # 不碰真实剪贴板（用户可能正用着），只按代答推进并计数。
+        # 包 try/finally：中途异常时也要把代答复位成 0（真弹框），否则同一实例里后续调用会带着非 0 代答
+        $xl.StatusBar = '提权提示前的状态栏'
+        try {
+            [void]$xl.Run($q + 'AttachLink_TestSetElevatedAnswer', 7)   # vbNo
+            [void]$xl.Run($q + 'AttachLink_TestElevatedNotice')
+            Check ($xl.Run($q + 'AttachLink_TestElevatedClipWrites') -eq 0) '代答「否」：不写剪贴板，计数 0'
+            Check ([string]$xl.StatusBar -eq '提权提示前的状态栏') '代答「否」：状态栏提示照旧（没有别的框）'
+            [void]$xl.Run($q + 'AttachLink_TestSetElevatedAnswer', 6)   # vbYes
+            [void]$xl.Run($q + 'AttachLink_TestElevatedNotice')
+            Check ($xl.Run($q + 'AttachLink_TestElevatedClipWrites') -eq 1) '代答「是」：写剪贴板一次（只计数，不动真实剪贴板）'
+            Check ([string]$xl.StatusBar -eq '提权提示前的状态栏') '代答「是」：状态栏提示照旧'
+        } finally {
+            try { [void]$xl.Run($q + 'AttachLink_TestSetElevatedAnswer', 0) } catch {}   # 复位为真弹框
+        }
+        Check ($xl.Run($q + 'AttachLink_TestElevatedClipWrites') -eq 0) '复位为真弹框后计数清零'
         $xl.StatusBar = $false
 
         '--- 2e. 卸载 ---'

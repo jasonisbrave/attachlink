@@ -136,17 +136,17 @@ else {
         if ($liveXlPre.Count -eq 0 -and -not $fileLocked) { break }
         $reason = @()
         if ($liveXlPre.Count -gt 0) {
-            $reason += ('检测到 Excel / WPS 表格正在运行（pid ' + (($liveXlPre | ForEach-Object { $_.Id }) -join '、') + '）')
+            $reason += ('检测到 Excel 或 WPS 正在运行（WPS 表格、文字、演示都算；pid ' + (($liveXlPre | ForEach-Object { $_.Id }) -join '、') + '）')
         }
         if ($fileLocked) { $reason += "加载项文件被占用：$preXlam" }
         if ($NonInteractive) {
             Write-Host ('>> 错误：' + ($reason -join '；') + '。')
-            Write-Host '>> 卸载未执行：请先关闭所有 Excel（含鼎信诺、WPS 表格）以及其它打开了该加载项的程序，然后重新运行卸载。'
+            Write-Host '>> 卸载未执行：请先关闭所有 Excel（含鼎信诺）与 WPS（表格、文字、演示）以及其它打开了该加载项的程序，然后重新运行卸载。'
             exit 2
         }
         Write-Host ''
         Write-Host ('>> 无法卸载：' + ($reason -join '；'))
-        Write-Host '   请关闭所有 Excel（含鼎信诺、WPS 表格）以及其它打开了该加载项的程序。'
+        Write-Host '   请关闭所有 Excel（含鼎信诺）与 WPS（表格、文字、演示）以及其它打开了该加载项的程序。'
         $ans = (Read-Host '   关闭后直接回车重新检查；输入 Q 退出').Trim().ToUpper()
         if ($ans -eq 'Q') { Write-Host '已取消卸载。'; exit 1 }
     }

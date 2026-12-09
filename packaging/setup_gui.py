@@ -266,6 +266,19 @@ class App:
             font=("Microsoft YaHei UI", 9, "bold"),
         )
         self.banner_label.pack(side="left", padx=(12, 6), pady=9)
+        # 折行说明（2026-12-09 oracle 第三步 A）：换线时在这一行显示「换线提示：…」，
+        # 与发布说明链接分两行，不滚动日志也能看到；同线升级时这个标签不 pack
+        self.banner_note = tk.Label(
+            banner,
+            text="",
+            anchor="w",
+            justify="left",
+            background=BANNER_BG,
+            foreground=BANNER_TEXT,
+            font=("Microsoft YaHei UI", 9),
+            wraplength=760,
+        )
+        banner.bind("<Configure>", self._fit_banner_note)
         self.banner_notes = tk.Label(
             self.banner_msg,
             text="发布说明",
@@ -370,8 +383,9 @@ class App:
         self.logbox.configure(state="disabled")
 
     # ---------------- 更新提示条 ----------------
-    def _show_banner(self, latest: str, current: str, notes_url: str | None = None) -> None:
-        """检查到新版本：在日志框上方展示内联提示条（文字 + 一键更新 + 发布说明链接）"""
+    def _show_banner(self, latest: str, current: str, notes_url: str | None = None,
+                     note: str | None = None) -> None:
+        """检查到新版本：在日志框上方展示内联提示条（文字 + 一键更新 + 发布说明链接；可选一行折行说明）"""
         self.update_info = {"latest": latest, "notes": notes_url}
         self.update_notes_url = notes_url
         self.banner_label.configure(text=f"发现新版本 v{latest}（当前 v{current}）")
@@ -379,14 +393,34 @@ class App:
             self.banner_notes.pack(side="left", padx=(0, 4), pady=9)
         else:
             self.banner_notes.pack_forget()
+        if note:
+            self.banner_note.configure(text=note)
+        else:
+            self.banner_note.pack_forget()
         self._reset_progress()
         self.banner_progress.pack_forget()
         self.banner_msg.pack(fill="x")
+        if note:
+            # 说明必须排在标题行之后：banner_msg 被 _banner_to_progress 收起过时，先 pack 的说明会排到
+            # 重新 pack 的标题行上面（窗口里变成说明在上、标题在下），所以用 after= 指定紧跟标题行
+            self.banner_note.pack(fill="x", padx=(12, 12), pady=(0, 9), after=self.banner_msg)
+            self._fit_banner_note()
         self.update_banner.pack(fill="x", padx=20, pady=(0, 8), before=self.logbox)
+
+    def _fit_banner_note(self, event=None) -> None:
+        """提示条里的折行说明按提示条宽度折行（窗口缩小时不漏字）"""
+        width = event.width if event is not None else self.update_banner.winfo_width()
+        try:
+            width = int(width)
+        except (TypeError, ValueError):
+            width = 0
+        if width > 120:
+            self.banner_note.configure(wraplength=width - 40)
 
     def _banner_to_progress(self) -> None:
         """开始更新：提示条转为进度状态（收起文字与按钮，换上进度条）"""
         self.banner_msg.pack_forget()
+        self.banner_note.pack_forget()
         self._reset_progress()
         self.progress_label.configure(text="准备下载…")
         self.banner_progress.pack(fill="x")
@@ -396,6 +430,7 @@ class App:
     def _hide_banner(self) -> None:
         self.update_banner.pack_forget()
         self.banner_progress.pack_forget()
+        self.banner_note.pack_forget()
         self.banner_msg.pack(fill="x")
         self.update_info = None
         self.update_notes_url = None
@@ -579,13 +614,29 @@ class App:
             self.status.configure(text=f"✓ {result.title} v{self.ver}", foreground=STATUS_OK)
         elif result.kind == PARTIAL:
             self.status.configure(text="⚠ " + result.title, foreground=STATUS_WARN)
-            # 发布说明地址：后端在 body 里以「发布说明：」单独一行给出（清单没有则没有这一行）
+            if (result.title.startswith("本机装的不是本安装器的版本")
+                    or result.title.startswith("本机装的是另一条产品线")):
+                # 本机装的加载项不是本安装器的这一份（2026-12-09 council GLM-R1）：这不是「有新版本」，不能给
+                # 提示条上的「一键更新」（那会把本机换成本安装器的版本；本机装的本来就更新时等于降级）。
+                # 指向上方的「一键安装」按钮，原因用后端给的那段正文（换线 / 更新没装完 / 分不清三种措辞都在里面）。
+                self._hide_banner()
+                if self.ribbon_check:
+                    self.log("\n" + (result.body or "").strip())
+                return
+            # 发布说明地址与换线说明：后端各以「发布说明：」/「换线提示：」单独一行给出（没有就没有这一行）
             notes_url = None
+            cross_note = None
             for line in (result.body or "").splitlines():
                 if line.startswith("发布说明："):
                     notes_url = line[len("发布说明："):].strip() or None
-            self._show_banner(latest=self._parse_latest(result.title), current=self.ver, notes_url=notes_url)
+                elif line.startswith("换线提示："):
+                    cross_note = line[len("换线提示："):].strip() or None
+            self._show_banner(latest=self._parse_latest(result.title), current=self.ver,
+                              notes_url=notes_url, note=cross_note)
             if self.ribbon_check:
+                if cross_note:
+                    # 功能区入口只把结果留在日志里（随快照落盘）：换线说明必须进去，否则用户只看到「发现新版本」
+                    self.log("\n换线提示：" + cross_note)
                 self.log("\n有新版本：点提示条里的「一键更新」即可自动下载并安装（更新前请先保存并关闭 Excel）。")
         else:
             self._hide_banner()

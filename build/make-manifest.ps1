@@ -4,6 +4,7 @@
 #       可选: -ReleaseDir <发布目录>  -Version <版本号>（默认从 src\AttachLink.bas 读取）
 #              -KeyFile <私钥 XML>（默认 %USERPROFILE%\.attachlink\release-key.xml）
 #              -Line <1.x|2.0>  产品线 / 更新频道（2026-12-08 起；默认按版本号主版本推断：1 → 1.x，2 → 2.0）
+#              -Python <python.exe>  互操作自检用的 Python（默认 C:\Python314\python.exe，没有就找 PATH 里的 python）
 # 产物:
 #   release\AttachLink-<版本>.zip     只含 AttachLinkSetup.exe + README.md 两个顶层条目（无目录前缀）
 #   release\AttachLink-<版本>\latest.json  发布清单（UTF-8 无 BOM；含签名与 channel）
@@ -14,7 +15,7 @@
 #     写完后自动调用 packaging\setup_update.py --verify-manifest <文件> --line <产品线> 做互操作自检，不通过直接失败
 #   - New-ManifestSignature / Get-Sha256Hex 可供其它脚本点源调用（如 e2e_update_local.ps1 造签名测试清单）
 # 更新频道（2026-12-08 起，两条产品线分开）:
-#   - 1.x 线（当前 v1.7.1）：清单放在版本自己的 Release 里，同时是 GitHub「最新版」（Latest）
+#   - 1.x 线（当前 v1.7.2）：清单放在版本自己的 Release 里，同时是 GitHub「最新版」（Latest）
 #   - 2.0 线：版本 Release 一律不标「最新版」（否则 1.6～1.10.0 的老安装器会把 2.0 当成新版本）；
 #     清单另外上传到固定标签 latest-2.0 的「通道版本」里，安装器只从那里取
 #   - 清单里的 channel 不参与签名（老安装器的验签不受影响）；安装器靠「签过名的 version 主版本号」兜底，
@@ -24,7 +25,8 @@ param(
     [string]$ReleaseDir = "",
     [string]$Version = "",
     [string]$KeyFile = "$env:USERPROFILE\.attachlink\release-key.xml",
-    [AllowEmptyString()] [ValidateSet('1.x', '2.0')] [string]$Line = ""
+    [AllowEmptyString()] [ValidateSet('1.x', '2.0')] [string]$Line = "",
+    [string]$Python = 'C:\Python314\python.exe'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -208,7 +210,14 @@ function Invoke-MakeManifest {
 
     # ---- 互操作自检：安装器侧的纯 Python 验签必须接受 PowerShell 签出的签名，并确认清单属于本产品线 ----
     $py = Join-Path $script:root 'packaging\setup_update.py'
-    $checkOut = & C:\Python314\python.exe -X utf8 $py --verify-manifest $manifestPath --line $Line 2>&1
+    # Python：缺省 C:\Python314\python.exe，没有就找 PATH 里的 python（与 build\verify-channels.ps1 同一规则；-Python 可指定）
+    $pyExe = $Python
+    if (-not (Test-Path $pyExe)) {
+        $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+        if (-not $pyCmd) { throw "找不到 Python（$Python 不存在，PATH 里也没有 python），无法做签名互操作自检；用 -Python <python.exe> 指定" }
+        $pyExe = $pyCmd.Source
+    }
+    $checkOut = & $pyExe -X utf8 $py --verify-manifest $manifestPath --line $Line 2>&1
     $checkCode = $LASTEXITCODE
     if ($checkCode -ne 0 -or $checkOut -notcontains 'OK') {
         throw "签名互操作自检失败（退出码 $checkCode）：$checkOut"
@@ -231,9 +240,11 @@ function Invoke-MakeManifest {
         Write-Host "2.0 线发版步骤（顺序不能乱）："
         Write-Host "  1) 版本 Release 一律不标「最新版」（--latest=false）："
         Write-Host "       gh release create v$Version `"$zipPath`" `"$manifestPath`" --target 2.0 --title `"AttachLink v$Version`" --notes-file <说明文件> --latest=false"
-        Write-Host "  2) 把清单上传到固定标签 latest-2.0 的通道版本（第一次发布前先建它，同样不标「最新版」）："
-        Write-Host "       gh release create latest-2.0 --target 2.0 --title `"AttachLink 2.0 更新通道`" --notes `"2.0 线的更新清单放在这里，不要删除`" --latest=false"
-        Write-Host "       gh release upload latest-2.0 `"$manifestPath`" --clobber"
+        Write-Host "  2) 更新通道：固定标签 latest-2.0 的 Release（客户端写死了从这里取 latest.json）。固定两步，第一次发布和中途续作相同："
+        Write-Host "       通道不存在才建（不带附件，同样不标「最新版」）："
+        Write-Host "         gh release create latest-2.0 --target 2.0 --title `"AttachLink 2.0 更新通道`" --notes `"2.0 线的更新清单放在这里，不要删除`" --latest=false"
+        Write-Host "       每次都上传清单："
+        Write-Host "         gh release upload latest-2.0 `"$manifestPath`" --clobber"
         Write-Host "  3) 核对两条线各就各位：powershell -NoProfile -ExecutionPolicy Bypass -File build\verify-channels.ps1"
     } else {
         Write-Host ""

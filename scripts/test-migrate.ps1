@@ -54,7 +54,15 @@ $xl.Run('AttachLink_ArchiveMigrateCore', $srcA)
 
 # ---- 断言 ----
 $ok = $true
-function Check($cond, $label) { if (-not $cond) { $script:ok = $false; "FAIL: $label" } else { "pass: $label" } }
+$script:pass = 0
+$script:skip = 0
+$script:criticalSkip = 0
+function Check($cond, $label) {
+    if (-not $cond) { $script:ok = $false; "FAIL: $label" }
+    else { $script:pass++; "pass: $label" }
+}
+function Skip([string]$label) { $script:skip++; 'skip: ' + $label }
+function SkipCritical([string]$label) { $script:skip++; $script:criticalSkip++; 'skip: ' + $label }
 
 Check (-not (Test-Path $srcA))                          '源附件文件夹移动后移除'
 Check (Test-Path $zht)                                  '账套根目录保留'
@@ -119,7 +127,340 @@ try {
 } finally { $lock5.Close() }
 Remove-Item $base5 -Recurse -Force -ErrorAction SilentlyContinue
 
+# ---- V6：已打开的底稿经 8.3 别名参与迁移 → 别名直接命中、就地改写、不关闭、不另开一份 ----
+'--- V6：归档底稿已经打开（8.3 短路径）→ 别名直接命中、就地改写、不关闭 ---'
+$base6 = Join-Path $env:TEMP 'opencode\alm6'
+$zht6 = "$base6\zht\14370003000"; $srcA6 = "$zht6\$attach"
+# 归档目录名取长名只是让「扫描到的长路径」与「打开时的短名写法」在文本上不同；
+# 迁移按 OpenWorkbookForPath（精确 + 8.3 短名等可确认别名）识别，这里会直接命中，
+# 不会走到 Workbooks.Open（T-07：旧注释称「必然走到快照兜底」，与实测相反）
+$arch6 = "$base6\archive_directory_long_name"; $dstA6 = "$arch6\$attach"
+Remove-Item $base6 -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $srcA6, $arch6 | Out-Null
+Set-Content "$srcA6\x.pdf" -Value 'X6-content'
+$wbHost6 = $xl.Workbooks.Add()
+$wbHost6.Sheets.Item(1).Range('A1').Value2 = 'HOST6'
+$wbHost6.SaveAs("$arch6\WP-HOST.xlsx", 51)
+$wbHost6.Close($false)
+$wbD = $xl.Workbooks.Add()
+$null = $wbD.Worksheets.Item(1).Hyperlinks.Add($wbD.Worksheets.Item(1).Cells.Item(1, 1), "$srcA6\x.pdf", '', 'L6')
+$wbD.SaveAs("$arch6\WP-D.xlsx", 51)
+$wbD.Close($false)
+$dLong = "$arch6\WP-D.xlsx"
+$fso6 = New-Object -ComObject Scripting.FileSystemObject
+$dShort = ''
+try { $dShort = [string]$fso6.GetFile($dLong).ShortPath } catch { $dShort = '' }
+if (($dShort.Length -eq 0) -or ($dShort -ieq $dLong)) {
+    SkipCritical '本卷没有 8.3 短名（ShortPath 等于长路径），V6 别名用例无法实测'
+} else {
+    '    别名：' + $dShort
+    # 宿主以长路径打开并保持活动 → 归档目录按长路径扫描；目标底稿用短名打开，
+    # 扫描到的长路径与它的 FullName 文本不同，只能靠别名识别命中
+    $wbHost6b = $xl.Workbooks.Open("$arch6\WP-HOST.xlsx")
+    # 用户以读写方式打开并留下未保存的修改
+    $wbD2 = $xl.Workbooks.Open($dShort)
+    $wbD2.Sheets.Item(1).Range('A3').Value2 = '未保存标记D'
+    $wbHost6b.Activate()
+    $cnt6 = $xl.Workbooks.Count
+    $s6 = [string]$xl.Run('AttachLink_ArchiveMigrateCore', $srcA6)
+    ($s6 -split "`n") | ForEach-Object { "    $_" }
+    Check ($s6 -notlike '失败*') 'V6: 迁移没有整体失败'
+    # R2：必须确实处理了目标，不能靠「跳过」蒙混过关
+    Check ($s6 -notmatch '打开失败|无法确认') ('V6: 汇总里没有「打开失败 / 无法确认」（' + ($s6 -replace "`r`n", ' / ') + '）')
+    # 该底稿仍开着（读得到名字就不算被关掉）
+    $alive = $false
+    try { $alive = ([string]$wbD2.Name -ne '') } catch { $alive = $false }
+    Check $alive 'V6: 用户打开的底稿仍开着（没有被关闭）'
+    # 只有一份（没有残留的只读副本）
+    $copies = 0
+    foreach ($w in @($xl.Workbooks)) {
+        $nm = ''
+        try { $nm = [string]$w.Name } catch { $nm = '' }
+        if ($nm -ieq 'WP-D.xlsx') { $copies++ }
+    }
+    Check ($copies -eq 1) ('V6: 该底稿只有一份，无残留只读副本（实际 ' + $copies + '）')
+    Check ($xl.Workbooks.Count -eq $cnt6) ('V6: 工作簿数不变（实际 ' + $xl.Workbooks.Count + '，迁移前 ' + $cnt6 + '）')
+    $markD = ''
+    try { $markD = [string]$wbD2.Sheets.Item(1).Range('A3').Value2 } catch { $markD = '<读取失败>' }
+    Check ($markD -eq '未保存标记D') ('V6: 未保存标记还在（实际 ' + $markD + '）')
+    $addrD = ''
+    try { $addrD = [string]$wbD2.Sheets.Item(1).Hyperlinks.Item(1).Address } catch { $addrD = '<读取失败>' }
+    Check ($addrD -eq "$attach\x.pdf") ('V6: 链接已就地改写为相对地址（' + $addrD + '）')
+    # 该夹具的 WP-D 确实有需要改写的链接 → 按「已打开的工作簿」规则，有改写才保存
+    $savedD = $null
+    try { $savedD = [bool]$wbD2.Saved } catch { $savedD = $null }
+    Check ($savedD -eq $true) ('V6: 有需要改写的链接 → 已就地保存（Saved=' + $savedD + '）')
+    '    说明：本夹具的 WP-D 含需要改写的链接，因此走「有改写才保存」分支（Saved=True 为预期）。'
+    try { $wbD2.Close($false) } catch {}
+    try { $wbHost6b.Close($false) } catch {}
+}
+try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($fso6) } catch {}
+Remove-Item $base6 -Recurse -Force -ErrorAction SilentlyContinue
+
+# ---- V7：别名直接命中、但该底稿没有需要改写的链接 → 就地不动、不保存、不关闭 ----
+# （迁移先按 OpenWorkbookForPath：完整路径 + 可确认的别名写法（8.3 短名 / 正斜杠 /
+#   大小写）直接命中 → 就地处理，不另开副本；认不出的别名（映射盘 / UNC）才会去
+#   Workbooks.Open，届时按对象身份判定归属，见 R1 的专门文案与 V11。）
+'--- V7：别名直接命中、无需改写 → 不接管、不保存、不关闭 ---'
+$base7 = Join-Path $env:TEMP 'opencode\alm7'
+$zht7 = "$base7\zht\14370003000"; $srcA7 = "$zht7\$attach"
+# 归档目录用长名 → 扫描到的长路径与短名打开那本的 FullName 文本不同，靠别名识别命中
+$arch7 = "$base7\archive_directory_long_name"
+Remove-Item $base7 -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $srcA7, $arch7 | Out-Null
+Set-Content "$srcA7\x.pdf" -Value 'X7-content'
+$wbHost7 = $xl.Workbooks.Add()
+$wbHost7.Sheets.Item(1).Range('A1').Value2 = 'HOST7'
+$wbHost7.SaveAs("$arch7\WP-HOST.xlsx", 51)
+$wbHost7.Close($false)
+# WP-G 不含任何链接 → 迁移不该保存它
+$wbG = $xl.Workbooks.Add()
+$wbG.Sheets.Item(1).Range('A1').Value2 = 'G7'
+$wbG.SaveAs("$arch7\WP-G.xlsx", 51)
+$wbG.Close($false)
+$gLong = "$arch7\WP-G.xlsx"
+$gShort = ''
+$fso7 = New-Object -ComObject Scripting.FileSystemObject
+try { $gShort = [string]$fso7.GetFile($gLong).ShortPath } catch { $gShort = '' }
+if (($gShort.Length -eq 0) -or ($gShort -ieq $gLong)) {
+    SkipCritical '本卷没有 8.3 短名，V7 别名兜底用例无法实测'
+} else {
+    $wbH7 = $xl.Workbooks.Open("$arch7\WP-HOST.xlsx")
+    $wbG2 = $xl.Workbooks.Open($gShort)
+    $wbG2.Sheets.Item(1).Range('A3').Value2 = '未保存标记G'
+    # 活动必须是长路径打开的宿主（归档目录取自活动工作簿所在目录）
+    $wbH7.Activate()
+    $cnt7 = $xl.Workbooks.Count
+    $s7 = [string]$xl.Run('AttachLink_ArchiveMigrateCore', $srcA7)
+    ($s7 -split "`n") | ForEach-Object { "    $_" }
+    Check ($s7 -notlike '失败*') 'V7: 迁移没有整体失败'
+    # R2：必须确实处理了目标——不能靠「跳过 / 打开失败」空过
+    Check ($s7 -notmatch '打开失败|无法确认') ('V7: 汇总里没有「打开失败 / 无法确认」（' + ($s7 -replace "`r`n", ' / ') + '）')
+    Check ($s7 -match '扫描底稿 2 个') ('V7: 归档目录下的底稿都被扫描处理（' + ($s7 -replace "`r`n", ' / ') + '）')
+    $aliveG = $false
+    try { $aliveG = ([string]$wbG2.Name -ne '') } catch { $aliveG = $false }
+    Check $aliveG 'V7: 用户打开的底稿仍开着（没有被关闭）'
+    $copies7 = 0
+    foreach ($w in @($xl.Workbooks)) {
+        $nm = ''
+        try { $nm = [string]$w.Name } catch { $nm = '' }
+        if ($nm -ieq 'WP-G.xlsx') { $copies7++ }
+    }
+    Check ($copies7 -eq 1) ('V7: 该底稿只有一份，无残留副本（实际 ' + $copies7 + '）')
+    Check ($xl.Workbooks.Count -eq $cnt7) ('V7: 工作簿数不变（实际 ' + $xl.Workbooks.Count + '，迁移前 ' + $cnt7 + '）')
+    $markG = ''
+    try { $markG = [string]$wbG2.Sheets.Item(1).Range('A3').Value2 } catch { $markG = '<读取失败>' }
+    Check ($markG -eq '未保存标记G') ('V7: 未保存标记还在（实际 ' + $markG + '）')
+    Check (-not [bool]$wbG2.Saved) 'V7: 没有需要改写的链接 → 没有被保存（Saved=False）'
+    try { $wbG2.Close($false) } catch {}
+    try { $wbH7.Close($false) } catch {}
+}
+try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($fso7) } catch {}
+Remove-Item $base7 -Recurse -Force -ErrorAction SilentlyContinue
+
+# ---- V8 / V9：快照不可信 → 跳过那一本、不关任何工作簿、记进汇总 ----
+# 注意：V8/V9 验的是「快照不可信时不打开任何文件」。迁移先按 OpenWorkbookForPath 找
+# 已打开的那一本，短名别名会直接命中、根本走不到快照——所以这两例用
+# AttachLink_TestSetSkipAlias 强制跳过别名识别（与 V11 同一手法），把流程逼到
+# 「拍快照 → 快照不可信 → 跳过」这条分支上。
+'--- V8：快照失败 → 跳过底稿、不关任何工作簿、汇总里注明 ---'
+$base8 = Join-Path $env:TEMP 'opencode\alm8'
+$zht8 = "$base8\zht\14370003000"; $srcA8 = "$zht8\$attach"
+$arch8 = "$base8\archive_directory_long_name"
+Remove-Item $base8 -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $srcA8, $arch8 | Out-Null
+Set-Content "$srcA8\x.pdf" -Value 'X8-content'
+# 宿主（活动工作簿）用长路径打开 → 归档目录按长路径扫描；
+# 目标底稿用 8.3 短名打开 → 迁移里按短名别名本来能直接命中，V8/V9 再用
+# AttachLink_TestSetSkipAlias 强制跳过别名识别，才落到「拍快照」这一步
+$wbHost8 = $xl.Workbooks.Add()
+$wbHost8.Sheets.Item(1).Range('A1').Value2 = 'HOST8'
+$wbHost8.SaveAs("$arch8\WP-HOST.xlsx", 51)
+$wbHost8.Close($false)
+$wbF = $xl.Workbooks.Add()
+$null = $wbF.Worksheets.Item(1).Hyperlinks.Add($wbF.Worksheets.Item(1).Cells.Item(1, 1), "$srcA8\x.pdf", '', 'L8')
+$wbF.SaveAs("$arch8\WP-F.xlsx", 51)
+$wbF.Close($false)
+$fLong = "$arch8\WP-F.xlsx"
+$fso8 = New-Object -ComObject Scripting.FileSystemObject
+$fShort = ''
+try { $fShort = [string]$fso8.GetFile($fLong).ShortPath } catch { $fShort = '' }
+if (($fShort.Length -eq 0) -or ($fShort -ieq $fLong)) {
+    SkipCritical '本卷没有 8.3 短名，V8/V9「快照不可信」用例无法实测'
+} else {
+    $wbH8 = $xl.Workbooks.Open("$arch8\WP-HOST.xlsx")
+    $wbF2 = $xl.Workbooks.Open($fShort)
+    '    目标经短名打开：' + [string]$wbF2.FullName
+    $wbF2.Sheets.Item(1).Range('A3').Value2 = '未保存标记F'
+    # 迁移以「活动工作簿所在目录」为归档目录：活动必须是长路径打开的宿主，
+    # 目标底稿（短名打开、FullName 是短名写法）才会按路径找不到
+    $wbH8.Activate()
+    $cnt8 = $xl.Workbooks.Count
+    $null = $xl.Run('AttachLink_TestSetSkipAlias', $true)
+    $null = $xl.Run('AttachLink_TestSetSnapshotFail', $true)
+    try {
+        $s8 = [string]$xl.Run('AttachLink_ArchiveMigrateCore', $srcA8)
+        ($s8 -split "`n") | ForEach-Object { "    $_" }
+        Check ($s8 -match '无法确认') ('V8: 汇总里注明「无法确认」（' + ($s8 -replace "`r`n", ' / ') + '）')
+        $aliveF = $false
+        try { $aliveF = ([string]$wbF2.Name -ne '') } catch { $aliveF = $false }
+        Check $aliveF 'V8: 用户打开的底稿仍开着（没有被关闭）'
+        Check ($xl.Workbooks.Count -eq $cnt8) ('V8: 工作簿数不变（实际 ' + $xl.Workbooks.Count + '，迁移前 ' + $cnt8 + '）')
+        $markF = ''
+        try { $markF = [string]$wbF2.Sheets.Item(1).Range('A3').Value2 } catch { $markF = '<读取失败>' }
+        Check ($markF -eq '未保存标记F') ('V8: 未保存标记还在（实际 ' + $markF + '）')
+        Check (-not [bool]$wbF2.Saved) 'V8: 底稿仍是未保存状态（没有被保存）'
+    } finally {
+        $null = $xl.Run('AttachLink_TestSetSnapshotFail', $false)
+        $null = $xl.Run('AttachLink_TestSetSkipAlias', $false)
+    }
+
+    '--- V9：快照静默漏掉一本（条数闸门）→ 同样跳过、不关 ---'
+    $dropIdx8 = 0
+    $k8 = 0
+    foreach ($w in @($xl.Workbooks)) {
+        $k8++
+        try { if ([string]$w.Name -ieq 'WP-F.xlsx') { $dropIdx8 = $k8; break } } catch {}
+    }
+    if ($dropIdx8 -eq 0) {
+        Check $false 'V9 前置：在工作簿列表里找不到用户打开的 WP-F'
+    } else {
+        '    漏掉第 ' + $dropIdx8 + ' 本（WP-F）'
+        # V8 的迁移已经把源附件夹搬走了，V9 重新造一份源（否则迁移会以「源文件夹不存在」提前失败）
+        New-Item -ItemType Directory -Force -Path $srcA8 | Out-Null
+        Set-Content "$srcA8\x.pdf" -Value 'X8-content-2'
+        $wbH8.Activate()
+        $wbF2.Sheets.Item(1).Range('A3').Value2 = '未保存标记F9'
+        $cnt9 = $xl.Workbooks.Count
+        $null = $xl.Run('AttachLink_TestSetSkipAlias', $true)
+        $null = $xl.Run('AttachLink_TestSetSnapshotDrop', $dropIdx8)
+        try {
+            $s9 = [string]$xl.Run('AttachLink_ArchiveMigrateCore', $srcA8)
+            ($s9 -split "`n") | ForEach-Object { "    $_" }
+            Check ($s9 -match '无法确认') 'V9: 汇总里注明「无法确认」'
+            Check ($xl.Workbooks.Count -eq $cnt9) ('V9: 工作簿数不变（实际 ' + $xl.Workbooks.Count + '，迁移前 ' + $cnt9 + '）')
+            $markF9 = ''
+            try { $markF9 = [string]$wbF2.Sheets.Item(1).Range('A3').Value2 } catch { $markF9 = '<读取失败>' }
+            Check ($markF9 -eq '未保存标记F9') ('V9: 未保存标记还在（实际 ' + $markF9 + '）')
+            $aliveF9 = $false
+            try { $aliveF9 = ([string]$wbF2.Name -ne '') } catch { $aliveF9 = $false }
+            Check $aliveF9 'V9: 用户打开的底稿仍开着（没有被关闭）'
+        } finally {
+            $null = $xl.Run('AttachLink_TestSetSnapshotDrop', 0)
+            $null = $xl.Run('AttachLink_TestSetSkipAlias', $false)
+        }
+    }
+    # 复位后回归：同一条路径（短名目标 + 长名宿主）应就地改写、不关闭
+    New-Item -ItemType Directory -Force -Path $srcA8 | Out-Null
+    Set-Content "$srcA8\x.pdf" -Value 'X8-content-3'
+    $wbH8.Activate()
+    $wbF2.Sheets.Item(1).Range('A3').Value2 = '未保存标记F0'
+    $cnt0 = $xl.Workbooks.Count
+    $s0 = [string]$xl.Run('AttachLink_ArchiveMigrateCore', $srcA8)
+    ($s0 -split "`n") | ForEach-Object { "    $_" }
+    Check ($s0 -notmatch '无法确认') 'V10: 复位后不再报「无法确认」'
+    # R2：必须确实处理了目标——不能靠「跳过 / 打开失败」空过
+    Check ($s0 -notmatch '打开失败|无法确认') ('V10: 汇总里没有「打开失败 / 无法确认」（' + ($s0 -replace "`r`n", ' / ') + '）')
+    $aliveF0 = $false
+    try { $aliveF0 = ([string]$wbF2.Name -ne '') } catch { $aliveF0 = $false }
+    Check $aliveF0 'V10: 复位后用户打开的底稿仍开着（就地改写、不关闭）'
+    Check ($xl.Workbooks.Count -eq $cnt0) 'V10: 复位后没有另开副本'
+    $markF0 = ''
+    try { $markF0 = [string]$wbF2.Sheets.Item(1).Range('A3').Value2 } catch { $markF0 = '<读取失败>' }
+    Check ($markF0 -eq '未保存标记F0') ('V10: 复位后未保存标记还在（实际 ' + $markF0 + '）')
+    # R2：链接确实被改写成了相对地址（V8/V9 期间它仍是绝对地址，这条能区分「处理了」与「跳过了」）
+    $addrF0 = ''
+    try { $addrF0 = [string]$wbF2.Sheets.Item(1).Hyperlinks.Item(1).Address } catch { $addrF0 = '<读取失败>' }
+    Check ($addrF0 -eq "$attach\x.pdf") ('V10: WP-F 的链接已改写为相对地址（' + $addrF0 + '）')
+    try { $wbF2.Close($false) } catch {}
+    try { $wbH8.Close($false) } catch {}
+}
+try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($fso8) } catch {}
+Remove-Item $base8 -Recurse -Force -ErrorAction SilentlyContinue
+
+# ---- V11：认不出别名（强制走 Workbooks.Open）→ 专门文案，不关闭、不丢修改 ----
+# 实测（Excel 16.0.20625）：同一文件以 8.3 短名打开后，再用长路径 Workbooks.Open
+# 返回 Nothing 且不置 Err——不是「交回已打开的那一本」。所以 R1 的两条分支都要有：
+#   ① 有 Err → 「打开失败 - <描述>」；② Err 为空 → 「该底稿已用另一种路径写法…打开」。
+# 这里用 AttachLink_TestSetSkipAlias 跳过别名识别，逼迁移走到 Workbooks.Open，
+# 验证 ② 的文案，并确认这本用户开着的底稿没有被关闭、未保存的修改还在。
+'--- V11：跳过别名识别 → Open 返回 Nothing（不置 Err）→ 专门文案、不关闭 ---'
+$base11 = Join-Path $env:TEMP 'opencode\alm11'
+$zht11 = "$base11\zht\14370003000"; $srcA11 = "$zht11\$attach"
+$arch11 = "$base11\archive_directory_long_name_v11"
+Remove-Item $base11 -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $srcA11, $arch11 | Out-Null
+Set-Content "$srcA11\y.pdf" -Value 'Y11-content'
+$wbHost11 = $xl.Workbooks.Add()
+$wbHost11.Sheets.Item(1).Range('A1').Value2 = 'HOST11'
+$wbHost11.SaveAs("$arch11\WP-HOST.xlsx", 51)
+$wbHost11.Close($false)
+$wbK = $xl.Workbooks.Add()
+$null = $wbK.Worksheets.Item(1).Hyperlinks.Add($wbK.Worksheets.Item(1).Cells.Item(1, 1), "$srcA11\y.pdf", '', 'L11')
+$wbK.SaveAs("$arch11\WP-K.xlsx", 51)
+$wbK.Close($false)
+$kLong = "$arch11\WP-K.xlsx"
+$fso11 = New-Object -ComObject Scripting.FileSystemObject
+$kShort = ''
+try { $kShort = [string]$fso11.GetFile($kLong).ShortPath } catch { $kShort = '' }
+if (($kShort.Length -eq 0) -or ($kShort -ieq $kLong)) {
+    SkipCritical '本卷没有 8.3 短名，V11「打开失败的原因文案」用例无法实测'
+} else {
+    $wbHost11b = $xl.Workbooks.Open("$arch11\WP-HOST.xlsx")
+    $wbK2 = $xl.Workbooks.Open($kShort)
+    $wbK2.Sheets.Item(1).Range('A3').Value2 = '未保存标记K'
+    $addrK0 = ''
+    try { $addrK0 = [string]$wbK2.Sheets.Item(1).Hyperlinks.Item(1).Address } catch { $addrK0 = '<读取失败>' }
+    $wbHost11b.Activate()
+    $cnt11 = $xl.Workbooks.Count
+    $null = $xl.Run('AttachLink_TestSetSkipAlias', $true)
+    try {
+        $s11 = [string]$xl.Run('AttachLink_ArchiveMigrateCore', $srcA11)
+        ($s11 -split "`n") | ForEach-Object { "    $_" }
+        Check ($s11 -notlike '失败*') 'V11: 迁移没有整体失败'
+        Check ($s11 -match '已用另一种路径写法') ('V11: 说明了真实原因（另一种路径写法）（' + ($s11 -replace "`r`n", ' / ') + '）')
+        Check ($s11 -notmatch '打开失败 - ') 'V11: 不再只说「打开失败 - 」而没有任何原因'
+        $addrK = ''
+        try { $addrK = [string]$wbK2.Sheets.Item(1).Hyperlinks.Item(1).Address } catch { $addrK = '<读取失败>' }
+        Check ($addrK -eq $addrK0) ('V11: 链接保持原样（没被改写，' + $addrK + '）')
+        $markK = ''
+        try { $markK = [string]$wbK2.Sheets.Item(1).Range('A3').Value2 } catch { $markK = '<读取失败>' }
+        Check ($markK -eq '未保存标记K') ('V11: 未保存标记还在（实际 ' + $markK + '）')
+        $savedK = $null
+        try { $savedK = [bool]$wbK2.Saved } catch { $savedK = $null }
+        Check ($savedK -eq $false) ('V11: 底稿没有被保存（Saved=' + $savedK + '）')
+        $aliveK = $false
+        try { $aliveK = ([string]$wbK2.Name -ne '') } catch { $aliveK = $false }
+        Check $aliveK 'V11: 用户打开的底稿仍开着（没有被关闭）'
+        $copies11 = 0
+        foreach ($w in @($xl.Workbooks)) {
+            $nm = ''
+            try { $nm = [string]$w.Name } catch { $nm = '' }
+            if ($nm -ieq 'WP-K.xlsx') { $copies11++ }
+        }
+        Check ($copies11 -eq 1) ('V11: 该底稿只有一份，无残留只读副本（实际 ' + $copies11 + '）')
+        Check ($xl.Workbooks.Count -eq $cnt11) ('V11: 工作簿数不变（实际 ' + $xl.Workbooks.Count + '，迁移前 ' + $cnt11 + '）')
+    } finally {
+        $null = $xl.Run('AttachLink_TestSetSkipAlias', $false)
+    }
+    try { $wbK2.Close($false) } catch {}
+    try { $wbHost11b.Close($false) } catch {}
+}
+try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($fso11) } catch {}
+Remove-Item $base11 -Recurse -Force -ErrorAction SilentlyContinue
+
 # ---- 清理 ----
 try { foreach ($wb in @($xl.Workbooks)) { $wb.Saved = $true }; $xl.Quit() } catch {}
 Start-Sleep 2
-if ($ok) { Remove-Item $base -Recurse -Force -ErrorAction SilentlyContinue; 'RESULT: PASS（夹具已清理）' } else { 'RESULT: FAIL（夹具保留在 ' + $base + '）' }
+'通过 ' + $script:pass + ' 项，跳过 ' + $script:skip + ' 项'
+if (-not $ok) {
+    'RESULT: FAIL（夹具保留在 ' + $base + '）'
+    exit 1
+}
+Remove-Item $base -Recurse -Force -ErrorAction SilentlyContinue
+if ($script:criticalSkip -gt 0) {
+    'RESULT: SKIP ' + $script:criticalSkip + '（关键别名用例被跳过，不能算通过）'
+    exit 2
+}
+'RESULT: PASS（夹具已清理）'
+exit 0

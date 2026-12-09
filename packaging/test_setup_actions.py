@@ -6,6 +6,7 @@ import os
 import queue as _queue
 import tempfile
 import types
+import zipfile
 from unittest import mock
 
 # AttachLink 安装器动作层（setup_actions.py）无头单测：不启动 PowerShell，用假 Runner 模拟各步退出码，核对编排与结果文案。
@@ -33,6 +34,29 @@ _real_pre_check, _real_pre_cleanup, _real_post_verify = sa.preinstall_check, sa.
 sa.preinstall_check = lambda outq, probe=None: {"found": {}, "notes": [], "recorder": ("none", "")}
 sa.preinstall_cleanup = lambda outq, info: []
 sa.postinstall_verify = lambda outq, info, machine_deployed=True: {"lines": [], "core": 0, "soft": 0, "machine_pending": False}
+
+# 2026-12-09 守卫：整套测试任何时候都不得动开发机上真实的 Re-Filing 目录与开始菜单快捷方式。
+# 当天实测：(m) 节把安装前检查三个入口换回真函数之后，文件末尾 n.4 跑真的 install_all，安装前清理把本机
+# 2.0 版留下的 Re-Filing 目录和快捷方式真删掉了（每跑一次这套单测删一次）。这里按「解析出来的真实路径」拦截：
+# 不论目录在不在，只要目标就是真实的那个位置就报错并记一笔，整套结束时判 FAIL。打到临时目录的用例照常走真函数。
+_REAL_RF_DIR = os.path.normcase(os.path.abspath(sa.refiling_legacy_dir()))
+_REAL_RF_LNK = os.path.normcase(os.path.abspath(os.path.join(sa._start_menu_programs_dir(), sa.REFILING_SHORTCUT_NAME)))
+_rf_guard_hits = []
+_real_remove_legacy_refiling = sa.remove_legacy_refiling
+
+
+def _guarded_remove_legacy_refiling(outq, target_dir=None, programs_dir=None):
+    tdir = sa.refiling_legacy_dir() if target_dir is None else target_dir
+    pdir = sa._start_menu_programs_dir() if programs_dir is None else programs_dir
+    lnk = os.path.join(pdir, sa.REFILING_SHORTCUT_NAME)
+    if (os.path.normcase(os.path.abspath(tdir)) == _REAL_RF_DIR
+            or os.path.normcase(os.path.abspath(lnk)) == _REAL_RF_LNK):
+        _rf_guard_hits.append(tdir)
+        raise AssertionError("测试试图动开发机上真实的 Re-Filing（%s）；这个用例必须打到临时目录" % tdir)
+    return _real_remove_legacy_refiling(outq, target_dir, programs_dir)
+
+
+sa.remove_legacy_refiling = _guarded_remove_legacy_refiling
 
 # 2026-12-08 S6：整套测试期间把安装器日志重定向到临时目录——run_cli / handle_update_handoff 等用例
 # 不再往真实的 %TEMP%\AttachLinkSetup.log 追加内容；文件末尾的守卫会核对真实日志前后未被改动。
@@ -456,6 +480,118 @@ finally:
     unpatch(entered, mgrs)
 check(r.kind == sa.OK and r.code == 0 and r.title == "已是最新版本",
       "check_update：版本号正常 + 清单同版本 → 仍是 OK / 0「已是最新版本」")
+
+# (GLM-R1 + GLM-R3) 清单说没有新版本、已装的加载项字节不同时，先分清「已装的是不是本安装器这条产品线」：
+# 夹具在临时目录里现造一份最小 xlam（zip 只含 xl/vbaProject.bin），不依赖真实 dist\
+def _make_xlam(path, marker=True, salt=b""):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    blob = (b"ID=\"{00000000-0000-0000-0000-000000000000}\"\r\nModule=AttachLinkCellRef\r\n" if marker
+            else b"ID=\"{00000000-0000-0000-0000-000000000000}\"\r\nModule=AttachLinkCore\r\n") + salt
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("xl/vbaProject.bin", blob)
+    return path
+
+def _run_check_with_installed(make_installed, manifest_version="1.4.4", notes_url=None):
+    """在临时 payload / 用户级加载项下跑一次 check_update（清单版本默认 1.4.4 = 没有新版本），返回 (结果, 输出)"""
+    with tempfile.TemporaryDirectory() as d:
+        ref = os.path.join(d, "payload", "dist", "AttachLink.xlam")
+        _make_xlam(ref, marker=True)
+        user = make_installed(os.path.join(d, "user", "AttachLink.xlam"))
+        empty = os.path.join(d, "machine")
+        os.makedirs(empty, exist_ok=True)
+        saved = (sa.payload_dir, sa._user_addin_path, sa._machine_dir)
+        sa.payload_dir = lambda: os.path.join(d, "payload")
+        sa._user_addin_path = lambda: user
+        sa._machine_dir = lambda: empty
+        manifest = dict(MANIFEST_OK, version=manifest_version)
+        if notes_url:
+            manifest["notes_url"] = notes_url
+        try:
+            entered, mgrs = patch_update(
+                fetch=lambda mirror=None, log=print, manifest_url=None, current_version=None:
+                (manifest, ""))
+            try:
+                with mock.patch.object(sa, "read_version", lambda: "1.4.4"):
+                    return run(lambda q: sa.check_update(q), [])
+            finally:
+                unpatch(entered, mgrs)
+        finally:
+            sa.payload_dir, sa._user_addin_path, sa._machine_dir = saved
+
+# (a) 已装的是另一条产品线（1.x 的 xlam，本安装器 1.x 线则反过来）+ 清单说没有新版本 → 换线文案
+r, q = _run_check_with_installed(lambda p: _make_xlam(p, marker=(_su.PRODUCT_LINE != "2.0"), salt=b"other"))
+_installed_line = "1.x" if _su.PRODUCT_LINE == "2.0" else "2.0"
+check(r.kind == sa.PARTIAL and r.code == 20 and r.title == "本机装的是另一条产品线",
+      "check_update：已装为另一条产品线 → PARTIAL / 20 / 换线标题")
+check(f"{_installed_line} 线的 AttachLink" in r.body and f"{_su.PRODUCT_LINE} 线" in r.body
+      and "点「一键安装」即可" in r.body
+      and "上次的更新没有安装完成" not in r.body and "上次的更新没有安装完成" not in r.hint,
+      "check_update：换线文案讲清两条线、不谎称「上次的更新没有安装完成」")
+check(f"{_su.PRODUCT_LINE} 线 v1.4.4" in r.hint, "check_update：换线时 hint 指向一键安装并给出目标版本")
+
+# (b) 已装的是本线（与 PRODUCT_LINE 一致）但字节不同 → 保持原来的文案与退出码
+r, q = _run_check_with_installed(lambda p: _make_xlam(p, marker=(_su.PRODUCT_LINE == "2.0"), salt=b"rebuilt"))
+check(r.kind == sa.PARTIAL and r.code == 20 and r.title == "本机装的不是本安装器的版本"
+      and "上次的更新没有安装完成" in r.body and "另一条产品线" not in r.body,
+      "check_update：已装为本线但字节不同 → 仍是「本机装的不是本安装器的版本」")
+
+# (c) 已装的加载项读不出（不是 zip）→ 中性文案，两种可能并列
+def _not_a_zip(p):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "wb") as fh:
+        fh.write(b"not a zip")
+    return p
+r, q = _run_check_with_installed(_not_a_zip)
+check(r.kind == sa.PARTIAL and r.code == 20 and "读不出已装的是哪条产品线" in r.body
+      and "上次的更新没有安装完成" in r.body and "别的产品线" in r.body,
+      "check_update：已装加载项读不出 → 中性文案并列两种可能")
+
+# (a2) 二轮 DS-R1（与 2.0 线同构）：已装的是另一条产品线 + 清单比本安装器新 → 仍 PARTIAL / 20、
+#      标题仍以「发现新版本」开头（界面靠它显示「一键更新」按钮），但正文必须说清「这是换线，
+#      不是原线升级」，不能只说「点「一键更新」即可自动下载并安装」。
+r, q = _run_check_with_installed(lambda p: _make_xlam(p, marker=(_su.PRODUCT_LINE != "2.0"), salt=b"other"),
+                                manifest_version="1.4.5")
+check(r.kind == sa.PARTIAL and r.code == 20 and r.title == "发现新版本 v1.4.5",
+      "check_update：另一条线 + 清单更高 → PARTIAL / 20 / 标题「发现新版本 v1.4.5」")
+check("换线" in r.body and f"{_installed_line} 线" in r.body and f"{_su.PRODUCT_LINE} 线" in r.body,
+      "check_update：另一条线 + 清单更高 → 正文说明这是换线（两条线名都在）、不是原线升级")
+check(any(x.startswith("换线提示：") for x in r.body.splitlines()),
+      "check_update：另一条线 + 清单更高 → 正文里有单独一行「换线提示：…」（界面在提示条里显示这一行）")
+check("换线" in r.hint and f"{_su.PRODUCT_LINE} 线 v1.4.5" in r.hint,
+      "check_update：另一条线 + 清单更高 → hint 也写明换线并给出目标版本")
+
+NOTES_X = "https://github.com/jasonisbrave/attachlink/releases/tag/v1.4.5"
+r, q = _run_check_with_installed(lambda p: _make_xlam(p, marker=(_su.PRODUCT_LINE != "2.0"), salt=b"other"),
+                                manifest_version="1.4.5", notes_url=NOTES_X)
+check(("\n发布说明：" + NOTES_X) in r.body and any(str(x).strip() == "发布说明：" + NOTES_X for x in q.lines),
+      "check_update：另一条线 + 清单更高 → 正文仍带「发布说明：<地址>」一行（界面据此显示链接）")
+
+# (a3) 本机装的是本安装器这条线（字节不同）+ 清单更高 → 文案与移植前完全一样，不提换线
+r, q = _run_check_with_installed(lambda p: _make_xlam(p, marker=(_su.PRODUCT_LINE == "2.0"), salt=b"rebuilt"),
+                                manifest_version="1.4.5")
+check(r.kind == sa.PARTIAL and r.code == 20 and r.title == "发现新版本 v1.4.5"
+      and r.hint == "点「一键更新」即可自动下载并安装"
+      and "换线" not in r.body and "换线" not in r.hint,
+      "check_update：同一条线 + 清单更高 → 仍是「点「一键更新」即可自动下载并安装」，不提换线")
+
+# (a4) 读不出已装的是哪条线 + 清单更高（2026-12-09 oracle C-02；旧断言是「不提换线」，已改）→
+#      标题仍是「发现新版本」（界面据此显示「一键更新」），但正文必须单独一行「换线提示：」讲清
+#      「一键更新会把本机换成本安装器这条线的版本：可能是换线，也可能是换版本」，hint 也不能只说「一键更新即可」。
+r, q = _run_check_with_installed(_not_a_zip, manifest_version="1.4.5")
+check(r.kind == sa.PARTIAL and r.code == 20 and r.title == "发现新版本 v1.4.5",
+      "check_update：读不出哪条线 + 清单更高 → PARTIAL / 20 / 标题「发现新版本 v1.4.5」")
+_a4 = [x for x in r.body.splitlines() if x.startswith("换线提示：")]
+check(len(_a4) == 1 and "读不出已装的是哪条产品线" in _a4[0] and f"{_su.PRODUCT_LINE} 线" in _a4[0],
+      "check_update：读不出哪条线 + 清单更高 → 正文单独一行「换线提示：」说明读不出哪条线、点了一键更新会换成哪条线")
+check("换线而不是原线升级" in r.body and "换回旧版本" in r.body
+      and "换线" in r.hint and r.hint != "点「一键更新」即可自动下载并安装",
+      "check_update：读不出哪条线 + 清单更高 → 两种可能都讲，hint 不再只说「一键更新即可自动下载并安装」")
+check(any("换线提示：" in str(x) for x in q.lines),
+      "check_update：读不出哪条线 + 清单更高 → 换线提示写进日志（功能区入口只看日志）")
+r, q = _run_check_with_installed(_not_a_zip, manifest_version="1.4.5", notes_url=NOTES_X)
+check(any(x.startswith("发布说明：") for x in r.body.splitlines())
+      and any(str(x).strip() == "发布说明：" + NOTES_X for x in q.lines),
+      "check_update：读不出哪条线 + 清单更高 + 带发布说明 → 「换线提示：」与「发布说明：」各占一行")
 # check_update：已是最新 → OK / 0（直连取得，文案不带缓存延迟说明）
 entered, mgrs = patch_update(fetch=lambda mirror=None, log=print, manifest_url=None, current_version=None: (dict(MANIFEST_OK, version="1.4.4"), ""))
 try:
@@ -1943,13 +2079,13 @@ class _R9Probe(_R9Reg):
 
 
 class _R9Env:
-    """把 APPDATA / LOCALAPPDATA / ProgramFiles / TEMP / TMP / USERPROFILE 指到临时目录（with 语句）；退出时整个临时目录删掉"""
-    KEYS = ("APPDATA", "LOCALAPPDATA", "ProgramFiles", "ProgramW6432Node", "TEMP", "TMP", "USERPROFILE")
+    """把 APPDATA / LOCALAPPDATA / ProgramFiles / ProgramW6432 / TEMP / TMP / USERPROFILE 指到临时目录（with 语句）；退出时整个临时目录删掉"""
+    KEYS = ("APPDATA", "LOCALAPPDATA", "ProgramFiles", "ProgramW6432", "TEMP", "TMP", "USERPROFILE")
 
     def __init__(self):
         self.tmp = tempfile.mkdtemp(prefix="al-r9-")
         self.env = {"APPDATA": os.path.join(self.tmp, "Roaming"), "LOCALAPPDATA": os.path.join(self.tmp, "Local"),
-                    "ProgramFiles": os.path.join(self.tmp, "PF"), "ProgramW6432Node": os.path.join(self.tmp, "PF"),
+                    "ProgramFiles": os.path.join(self.tmp, "PF"), "ProgramW6432": os.path.join(self.tmp, "PF"),
                     "TEMP": os.path.join(self.tmp, "Temp"), "TMP": os.path.join(self.tmp, "Temp"),
                     "USERPROFILE": os.path.join(self.tmp, "UserProfile")}
         self.saved = {k: os.environ.get(k) for k in self.KEYS}
@@ -2850,8 +2986,9 @@ with _R9Env() as _e:
           and "■ 安装检查：这次没有完成机器级部署（使用了其他管理员账户授权），C:\\Program Files\\AttachLink 和计划任务里仍是原来装的版本" in r.body,
           "一键安装 K：退出码 12 → 说明原因，并写「仍是原来装的版本」")
     r, q = go(_b.old, deploy=1)
-    check("■ 安装检查：这次没有完成机器级部署（部署失败，退出码 1），C:\\Program Files\\AttachLink 和计划任务里可能还是原来装的版本" in r.body,
-          "一键安装 L：其它退出码 → 「可能还是原来装的版本」")
+    check("■ 安装检查：这次没有完成机器级部署（部署失败，退出码 1）：部署一开始就停了旧的看门狗（计划任务与进程），"
+          "C:\\Program Files\\AttachLink 里的文件和计划任务可能还是原来装的版本，看门狗则可能已经停了" in r.body,
+          "一键安装 L：其它退出码 → 文件可能还是原来装的版本、看门狗可能已经停了")
 
     # M. 健康检查没过、但旧版内容已清干净：结论跟着健康检查走，不再叠加「安装检查」
     r, q = go(_b.old, hc=_hc_fail)
@@ -2933,8 +3070,8 @@ for _bad in ("run_elevated", "Start-Process", "runas", "rmtree", "os.remove", "o
 
 for _bad in ("os.remove", "rmtree", "unlink", "os.rmdir", "watchdog.conf"):
     check(_bad not in _code(sa.stop_testkit_recorder) + _code(sa.preinstall_cleanup), "停止测试记录 / 清理旧版残留不删文件、不碰 watchdog.conf（源码里没有：" + _bad + "）")
-check("rmtree" in _code(sa.remove_legacy_refiling) and "rmtree" not in _code(sa.preinstall_cleanup),
-      "清理旧版残留：只有清 Re-Filing 那一个函数会删目录")
+check("rmtree" in _code(_real_remove_legacy_refiling) and "rmtree" not in _code(sa.preinstall_cleanup),
+      "清理旧版残留：只有清 Re-Filing 那一个函数会删目录")   # 看真函数的源码（sa.remove_legacy_refiling 现在是文件开头的守卫包装）
 check(sa.PRE_TESTKIT_REINSTALL_PACKS is True, "清理旧版残留：重新安装时旧的测试记录先停止并打包（不丢记录）")
 
 check(list(sa.PRE_LABELS) == list(sa.PRE_ORDER) and len(sa.PRE_ORDER) == 9
@@ -2961,22 +3098,34 @@ check("（管理员授权被取消）" in sa._machine_pending_note(1223) and "�
       and "（使用了其他管理员账户授权）" in sa._machine_pending_note(12) and "仍是原来装的版本" in sa._machine_pending_note(12),
       "机器级说明：授权被取消 / 用了别的管理员账户 = 机器级仍是原来装的版本")
 _n1 = sa._machine_pending_note(1)
-check("部署失败，退出码 1" in _n1 and "可能还是原来装的版本" in _n1 and "仍是原来装的版本" not in _n1, "机器级说明：其它退出码 = 可能还是原来装的版本")
+check("部署失败，退出码 1" in _n1 and "可能还是原来装的版本" in _n1 and "看门狗则可能已经停了" in _n1
+      and "仍是原来装的版本" not in _n1, "机器级说明：其它退出码 = 文件可能还是原来装的版本、看门狗可能已经停了")
 
-# 机器级目录：安装脚本里是写死的 C:\Program Files\AttachLink；从 32 位程序里拉起安装器时 ProgramFiles 指向 (x86)，要以 ProgramW6432Node 为准
-_pf, _pf64 = os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432Node")
+# 机器级目录：安装脚本里是写死的 C:\Program Files\AttachLink；取值以 Windows 的标准变量 ProgramW6432 为准
+# （2026-12-09 oracle D2-05 更正：原先写的 ProgramW6432Node 不是系统变量，取不到值）。下面只是函数对环境变量的性质：
+# 真机上从 32 位程序里拉起本安装器时，Windows 会把 64 位子进程的 ProgramFiles 还原成 ProgramW6432 的值（当日实测五种启动方式），
+# 所以新旧取法在正常环境下结果相同，这里不构成行为修复。
+check('os.environ.get("ProgramW6432")' in _code(sa._machine_dir) and 'os.environ.get("ProgramW6432Node")' not in _code(sa._machine_dir),
+      "机器级目录：只认标准变量 ProgramW6432（取值代码里不再出现 ProgramW6432Node）")
+_pf, _pf64 = os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432")
 try:
     os.environ["ProgramFiles"] = r"C:\Program Files (x86)"
-    os.environ.pop("ProgramW6432Node", None)
-    check(sa._machine_dir() == r"C:\Program Files (x86)\AttachLink", "机器级目录：没有 ProgramW6432Node 时取 ProgramFiles")
-    os.environ["ProgramW6432Node"] = r"C:\Program Files"
-    check(sa._machine_dir() == r"C:\Program Files\AttachLink", "机器级目录：从 32 位程序里拉起时以 ProgramW6432Node 为准（与安装脚本写死的目录一致）")
+    os.environ.pop("ProgramW6432", None)
+    check(sa._machine_dir() == r"C:\Program Files (x86)\AttachLink", "机器级目录：没有 ProgramW6432 时（32 位系统）取 ProgramFiles")
+    os.environ["ProgramW6432"] = r"C:\Program Files"
+    check(sa._machine_dir() == r"C:\Program Files\AttachLink", "机器级目录：ProgramFiles 是 (x86) 而 ProgramW6432 是 C:\\Program Files 时取后者（与安装脚本写死的目录一致）")
+    os.environ.pop("ProgramFiles", None)
+    os.environ.pop("ProgramW6432", None)
+    check(sa._machine_dir() == r"C:\Program Files\AttachLink", "机器级目录：两个变量都没有时退回写死的 C:\\Program Files")
 finally:
-    os.environ["ProgramFiles"] = _pf
-    if _pf64 is None:
-        os.environ.pop("ProgramW6432Node", None)
+    if _pf is None:
+        os.environ.pop("ProgramFiles", None)
     else:
-        os.environ["ProgramW6432Node"] = _pf64
+        os.environ["ProgramFiles"] = _pf
+    if _pf64 is None:
+        os.environ.pop("ProgramW6432", None)
+    else:
+        os.environ["ProgramW6432"] = _pf64
 
 # 装完核对的结论同时进日志（带 [安装检查] 前缀）：用户回传的安装器日志 / 快照是维护者核对「安装检查是否生效」的凭据
 _verify_src, _concl_src, _all_src = _code(sa.postinstall_verify), _code(sa._log_check_concl), _code(sa.install_all)
@@ -3228,8 +3377,14 @@ def _n3(d):
 _with_sandbox_temp(_n3)
 
 # n.4 退出码 12 的正文：说清「加载项装在另一个账户下」，出口是「用当前账户重新运行」
+# 2026-12-09 修正：这个用例排在 (m) 节之后，那时安装前检查的三个入口已被换回真函数——直接跑 install_all 会真的去读
+# 本机安装状态并执行安装前清理（当天实测：把开发机上 2.0 版留下的 Re-Filing 目录和快捷方式删掉了）。它只测退出码 12
+# 的正文，三个入口用全局打桩（与文件开头一致）。
 fake, _hc = with_install_and_hc([0, 12], HC_OK_LINES, 0)
-r, q = run_patched(sa.install_all, fake)
+with _r9_patch({"preinstall_check": lambda outq, probe=None: {"found": {}, "notes": [], "recorder": ("none", "")},
+                "preinstall_cleanup": lambda outq, info: [],
+                "postinstall_verify": lambda outq, info, machine_deployed=True: {"lines": [], "core": 0, "soft": 0, "machine_pending": False}}):
+    r, q = run_patched(sa.install_all, fake)
 check("用户级加载项已装在发起安装的账户下" in r.body and "请用自己当前的账户直接双击重新运行安装器" in r.body,
       "n.4 退出码 12 → 正文写明「加载项装在了另一个账户下」，出口是「用自己当前的账户重新运行」")
 check("重新打开 Excel 即可" not in r.body, "n.4 退出码 12 → 不再说「重新打开 Excel 即可」（那是没装上的情况）")
@@ -3238,6 +3393,8 @@ check("重新打开 Excel 即可" not in r.body, "n.4 退出码 12 → 不再说
 _log_after = _log_state()
 check(_log_after == _LOG_GUARD_BEFORE, "守卫：真实安装器日志（%TEMP%\\AttachLinkSetup.log）跑整套前后未被改动")
 print(f"real log untouched: {_REAL_LOG_FILE_PATH()}")
+# 2026-12-09 守卫：整套跑完后核对没有任何用例试图动开发机上真实的 Re-Filing 目录与开始菜单快捷方式
+check(not _rf_guard_hits, "守卫：整套测试没有试图动开发机上真实的 Re-Filing 目录与快捷方式（%d 次）" % len(_rf_guard_hits))
 
 print("RESULT:", "PASS" if ok else "FAIL")
 # 退出码与结果一致（2026-12-09 复核 P3）：只看退出码的自动化 / 回归驱动不能把 RESULT: FAIL 当成通过

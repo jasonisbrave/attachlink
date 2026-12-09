@@ -42,7 +42,8 @@ New-Item -ItemType Directory -Force -Path $base | Out-Null
 $src = [IO.File]::ReadAllText($basSrc, [Text.Encoding]::UTF8)
 $rib = [IO.File]::ReadAllText($ribSrc, [Text.Encoding]::UTF8)
 function Get-ProcBody($text, $name) {
-    $m = [regex]::Match($text, '(?ms)^(Public |Private )?(Sub|Function) ' + $name + '\s*\([^\r\n]*\).*?^End (Sub|Function)')
+    # 签名允许跨行（VBA 用 " _" 续行）：括号内不限行数，只要求括号不嵌套
+    $m = [regex]::Match($text, '(?ms)^(Public |Private )?(Sub|Function) ' + $name + '\s*\([^()]*\).*?^End (Sub|Function)')
     if (-not $m.Success) { throw "源码中未找到过程 $name" }
     return $m.Value
 }
@@ -59,6 +60,35 @@ Check ($bodyCross.IndexOf('EnsureAttachDirPrompted') -gt $bodyCross.IndexOf('Typ
       '底稿引用：检查位于选区校验之后'
 Check ($bodyCross.Contains('"crossref"'))               '底稿引用：入口标识为 crossref'
 Check (-not $src.Contains('lastNotifiedAttachDir'))     '全模块：旧单变量记录 lastNotifiedAttachDir 已移除'
+# 2026-12-09 评审会：别名路径下 Open 交回的是用户已打开的那一本 —— 界面与测试钩子
+# 必须共用同一段取得 / 关闭 / 恢复 / 写入代码，否则把界面改回无条件 Close 时测试发现不了
+$bodyObtain = Get-ProcBody $src 'CrossRefObtainTarget'
+$bodyFinish = Get-ProcBody $src 'CrossRefFinishInsert'
+$bodyHook   = Get-ProcBody $src 'AttachLink_TestCrossRefFlow'
+$bodyTarget = Get-ProcBody $src 'AttachLink_OpenTargetReadOnly'
+$bodyMigrate = Get-ProcBody $src 'ArchiveMigrateCoreInner'
+Check ([regex]::Matches($bodyHook, 'CrossRefObtainTarget\b').Count -eq 1 -and `
+       [regex]::Matches($bodyHook, 'CrossRefFinishInsert\b').Count -eq 1) `
+      '底稿引用：测试钩子调用界面的同一段取得 / 写入过程'
+$iClean = $bodyCross.IndexOf('CleanupTarget:')
+$closeHits = [regex]::Matches($bodyCross, 'AttachLink_CloseTarget\b')
+Check ([regex]::Matches($bodyCross, '\.Close\b').Count -eq 0 -and `
+       $iClean -ge 0 -and $closeHits.Count -ge 1 -and `
+       ($closeHits | ForEach-Object { $_.Index } | Measure-Object -Minimum).Minimum -gt $iClean) `
+      '底稿引用：入口自己不 Close，只有取消 / 异常清理才调共用关闭过程（只关自己打开的）'
+Check ($bodyFinish.IndexOf('AttachLink_CloseTarget') -ge 0 -and `
+       $bodyFinish.IndexOf('AttachLink_CloseTarget') -lt $bodyFinish.IndexOf('hostWb.Activate')) `
+      '底稿引用：先关临时副本，再恢复宿主底稿'
+Check ($bodyFinish.Contains('FlattenSelection(hostCells)')) '底稿引用：写入用入口保存的宿主选区'
+Check ($bodyObtain.Contains('targetWb Is hostWb'))          '底稿引用：按对象身份拦截「引用当前底稿自身」（别名写法绕过字符串比对）'
+Check ([regex]::Matches($bodyTarget, 'Workbooks\.Open\b').Count -eq 1 -and `
+       $bodyTarget.IndexOf('AttachLink_SnapshotWorkbooks') -ge 0 -and `
+       $bodyTarget.IndexOf('AttachLink_SnapshotWorkbooks') -lt $bodyTarget.IndexOf('Workbooks.Open') -and `
+       $bodyTarget.IndexOf('AttachLink_WasOpenBefore') -gt $bodyTarget.IndexOf('Workbooks.Open')) `
+      '底稿引用：打开前拍快照，按对象身份判定是不是自己打开的'
+Check ($bodyMigrate.IndexOf('AttachLink_SnapshotWorkbooks') -ge 0 -and `
+       $bodyMigrate.IndexOf('AttachLink_SnapshotWorkbooks') -lt $bodyMigrate.IndexOf('AttachLink_WasOpenBefore')) `
+      '归档迁移：同样按对象身份判定（别名写法经 Open 拿到的用户底稿不关）'
 
 # ---- WPS 表格右键菜单（静态）：结构与入口原样保留，按宿主分流 ----
 '--- 1) WPS 表格右键菜单（静态）：RegisterMenu 分流 + RegisterContextMenu 结构 ---'
@@ -166,7 +196,7 @@ function Remove-TagControls {
 
 try {
     '--- 3) Excel 在位标记：恰有 1 个、不可见、无标题、无 OnAction；没有可见菜单项 ---'
-    Check ([string]$xl.Run($q + 'AttachLink_GetVersion') -eq '1.7.1') '被测副本自报版本 1.7.1（确认打的是这份副本）'
+    Check ([string]$xl.Run($q + 'AttachLink_GetVersion') -eq '1.7.2') '被测副本自报版本 1.7.2（确认打的是这份副本）'
     $st = [string]$xl.Run($q + 'AttachLink_BeaconState')
     "    BeaconState（标记数|可见|带标题）: $st"
     Check ($st -eq '1|0|0') 'AttachLink_Initialize 后：在位标记 1 个、不可见、无标题'

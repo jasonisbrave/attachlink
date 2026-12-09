@@ -1,7 +1,9 @@
 ﻿# =====================================================================
 # AttachLink 更新频道核对（发版后用；2026-12-08 起，1.x 与 2.0 两条产品线的更新清单分开之后）
 # 用法: powershell -NoProfile -ExecutionPolicy Bypass -File build\verify-channels.ps1
-#       可选: -Expect 2.0=2.0.0 -Expect 1.x=1.7.1   要求某条线的清单正是这个版本（可重复）
+#       可选: -Expect 1.x=1.7.2,2.0=2.0.0               要求某条线的清单正是这个版本（两条线都要核对就用逗号隔开）
+#             注意: -Expect 不能写两遍（PowerShell 直接拒绝绑定）；用 -File 调用时命令行上的逗号不会自动拆成数组，
+#                   所以下面统一拆一次。
 #             -Json                                     末尾多打印一行 JSON 结果
 #             -Python <python.exe>                      缺省 C:\Python314\python.exe，没有就找 PATH 里的 python
 # 做什么: 联网取两条线的清单并核对（只读，不改任何东西）。取清单用的是安装器里同一段代码
@@ -23,6 +25,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+
+# -File 调用时命令行上的逗号不会被 PowerShell 拆成数组（整串当成一个值），这里统一拆开；
+# 同名参数写两遍（-Expect a -Expect b）会被 PowerShell 直接拒绝绑定，所以多条线只能用逗号形式。
+$Expect = @($Expect | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 
 $root = Split-Path -Parent $PSScriptRoot
 $script = Join-Path $root 'packaging\verify_channels.py'

@@ -80,6 +80,7 @@ AttachLink 安装器 —— 动作层（v1.6.0）
   /install-all 任一步失败即返回该步退出码（第一步失败不会继续第二步；第二步失败时用户级已装好，
   结果为「部分完成」而非全失败）。健康检查不改变 /install-all 的退出码，只把结论合并进标题与正文。
 """
+import hashlib
 import os
 import re
 import shutil
@@ -88,6 +89,7 @@ import sys
 import time
 import urllib.parse
 import uuid
+import zipfile
 from dataclasses import dataclass
 
 import setup_update  # 同目录模块：更新的网络与文件逻辑（清单/下载/校验/解压/交接）都在那里，本模块只做编排与文案
@@ -120,6 +122,9 @@ _HINTS = {
 # 卸载分支 setup.ps1 打印残留清单的标记行（「卸载未完全成功，以下项目未能清除：」），
 # 其后以「- 」开头的行即残留项——据此从子进程输出里把清单截进结果正文。
 _RESIDUE_MARKER = "以下项目未能清除"
+# 卸载没走到最后（退出码 8 / 9 / 10）时如实说明：这些收尾只在完全成功（退出码 0）时才做（2026-12-09 council DS-R2）
+_UNINSTALL_LEFTOVER_NOTE = ("\n\n注：安装器副本（功能区「检查更新」用的那份）与测试记录器这次没有清理；"
+                            "重新运行一次卸载、完全成功后才会一并清掉。")
 
 # 测试包配套的「测试记录」工具（发给人实机验证用，只有 build\make-exe.ps1 -TestKit 构建的测试包携带）。
 # payload\testkit\TESTKIT_ON 标记存在时：一键安装结束后把记录脚本和两个 cmd 放到桌面的 AttachLink_test
@@ -625,12 +630,23 @@ def uninstall(outq) -> ActionResult:
         residue = _extract_residue_lines(tee.lines)
         detail = ("\n".join("· " + r for r in residue)) if residue else "详见日志里的残留清单。"
         return _failed(code, "卸载未完全成功（有残留）",
-                       "以下项目未能清除。请关闭所有 Excel / WPS 表格后重新运行卸载；仍失败则按清单手动处理：\n" + detail)
+                       "以下项目未能清除（用户级加载项与机器级看门狗分别核验，见清单）。"
+                       "请关闭所有 Excel / WPS 表格后重新运行卸载；仍失败则按清单手动处理：\n" + detail
+                       + _UNINSTALL_LEFTOVER_NOTE)
     if code == 9:
         return _failed(code, "卸载未完全成功（加载项列表清理未完全成功）",
-                       "加载项已卸载，但加载项列表的登记未能完全清理。")
+                       "加载项已卸载，但加载项列表（Excel「文件 → 选项 → 加载项」里的那条登记）未能完全清理；"
+                       "通常重新打开 Excel 后会自行消失，仍不行请关闭所有 Excel 后重新运行卸载。"
+                       + _UNINSTALL_LEFTOVER_NOTE)
     if code == 8:
-        return _failed(code, "卸载未完全成功", "卸载已执行，但机器级看门狗仍有残留，或管理员授权被取消。")
+        residue = _extract_residue_lines(tee.lines)
+        detail = ("\n".join("· " + r for r in residue)) if residue else "详见日志里的残留清单（含机器级）。"
+        return _failed(code, "卸载未完全成功",
+                       "机器级看门狗仍有残留，或管理员授权被取消。按事实核验到的残留如下（用户级如有残留也在其中）：\n"
+                       + detail
+                       + "\n请关闭所有 Excel / WPS 表格后重新运行卸载并允许管理员授权；"
+                         "仍失败则在管理员 PowerShell 里执行 build\\install-elevated.ps1 -Uninstall。"
+                       + _UNINSTALL_LEFTOVER_NOTE)
     return _failed(code, f"卸载失败（退出码 {code}）", "卸载未能完成。")
 
 
@@ -796,6 +812,73 @@ def _not_published_note() -> str:
             f"现在请到发布页查看和下载：{RELEASES_URL}")
 
 
+# 已装加载项与本安装器携带的那一份的关系（只比文件内容，不启动 Excel；2026-12-09 council GLM-R1）
+_INSTALLED_MATCH = "match"          # 已装的就是本包的这一份
+_INSTALLED_DIFFERENT = "different"  # 已装的是别的版本 / 别的构建
+_INSTALLED_ABSENT = "absent"        # 用户级与机器级都没有已装的加载项
+_INSTALLED_UNKNOWN = "unknown"      # 读不到（安装包不完整、文件读不了）——按旧行为处理
+
+# 两条产品线的名字（就是 setup_update.PRODUCT_LINE 在这两条线里的取值）与「另一条线」的对照
+# （2026-12-09 council GLM-R1 + GLM-R3：两条线可以直接换线，但通道分开、不通过「检查更新」互换）
+_OTHER_PRODUCT_LINE = {"2.0": "1.x", "1.x": "2.0"}
+# 2.0 线加载项的专属标准模块：xl\vbaProject.bin 里的 PROJECT 流（zip 内未压缩）是明文模块清单，
+# 2.0 线有 `Module=AttachLinkCellRef` 这一行，1.7.x 没有（类模块出现在 `Class=` 行，别拿它当标记）。
+# 局限：将来 2.0 线若重命名这个模块，这里要跟着改，否则会退化成「分不清」。
+_LINE_MODULE_MARKER = b"Module=AttachLinkCellRef"
+
+
+def installed_addin_state() -> str:
+    """本机已装的加载项与本安装器携带的是不是同一份：match / different / absent / unknown。
+
+    本机装的版本号没有可靠来源（加载项里没有可读的版本号，安装时也不落版本文件），所以只比内容：
+    用户级（%APPDATA%\\Microsoft\\AddIns）与机器级（部署目录）里存在的 AttachLink.xlam 都要与
+    payload\\dist\\AttachLink.xlam 逐字节一致才算 match。读不了时返回 unknown，调用方按旧行为处理。"""
+    ref = os.path.join(payload_dir(), "dist", "AttachLink.xlam")
+    if not os.path.isfile(ref):
+        return _INSTALLED_UNKNOWN
+
+    def _digest(path):
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    try:
+        installed = [p for p in (_user_addin_path(), os.path.join(_machine_dir(), "AttachLink.xlam"))
+                     if os.path.isfile(p)]
+        if not installed:
+            return _INSTALLED_ABSENT
+        ref_digest = _digest(ref)
+        for path in installed:
+            if _digest(path) != ref_digest:
+                return _INSTALLED_DIFFERENT
+    except OSError:
+        return _INSTALLED_UNKNOWN
+    return _INSTALLED_MATCH
+
+
+def installed_addin_line():
+    """本机已装的加载项属于哪条产品线：返回 setup_update.PRODUCT_LINE 的取值（"2.0" / "1.x"），分不清时 None。
+
+    只读文件，不启动 Excel。依据：AttachLink.xlam 是 zip，里面的 xl\\vbaProject.bin 是一段 OLE 复合文档，
+    其 PROJECT 流是明文模块清单（zip 不压缩它），2.0 线的清单里有 `Module=AttachLinkCellRef`，1.7.x 没有。
+    取用户级那份为准，没有再看机器级那份。不是 zip / 没有 vbaProject.bin / 任何异常 → None（调用方按「分不清」处理）。
+    局限：这是内容判定，2.0 线将来若重命名 AttachLinkCellRef 模块，这里要跟着改。"""
+    for path in (_user_addin_path(), os.path.join(_machine_dir(), "AttachLink.xlam")):
+        try:
+            if not os.path.isfile(path):
+                continue
+            with zipfile.ZipFile(path) as zf:
+                blob = zf.read("xl/vbaProject.bin")
+        except Exception:  # noqa: BLE001  不是 zip / 没有这个成员 / 读不了：一律算「分不清」
+            return None
+        if _LINE_MODULE_MARKER in blob:
+            return "2.0"                      # 有 2.0 线专属模块 → 2.0 线
+        return _OTHER_PRODUCT_LINE["2.0"]     # 没有 → 是另一条线（1.7.x）
+    return None
+
+
 def check_update(outq, mirror=None, manifest_url=None) -> ActionResult:
     """检查更新：拉发布清单并与当前版本比较（失败转成失败结果，不抛异常）。
     manifest_url 未显式传入时读环境变量 ATTACHLINK_UPDATE_MANIFEST_URL（仅回环地址，界面层本地演示用）。
@@ -829,16 +912,76 @@ def check_update(outq, mirror=None, manifest_url=None) -> ActionResult:
             _HINTS[21])
     latest = manifest.get("version", "?")
     outq.put(f"检查更新：最新 v{latest}（当前 v{current}）\n")
+    # 2026-12-09 council DS-R1：先分清「本机装的是不是本安装器这条产品线」，再决定怎么讲新版本。
+    # 以前先报「发现新版本…点「一键更新」即可自动下载并安装」，机器上装的是另一条线时点下去其实是
+    # 跨线换装，却没人告诉他。动作与退出码不变（PARTIAL / 20），标题仍以「发现新版本」开头——界面靠它
+    # 显示提示条里的「一键更新」按钮（setup_gui._finish_check 只对「本机装的是另一条产品线」这类标题隐藏提示条）。
+    installed_state = installed_addin_state()
+    line = installed_addin_line() if installed_state == _INSTALLED_DIFFERENT else None
+    cross_line = (line is not None and line != setup_update.PRODUCT_LINE)
     if setup_update.is_newer(latest, current):
         # 发布说明地址（清单有才带）：界面据 body 里「发布说明：」一行显示链接
         notes = manifest.get("notes_url")
         notes_line = f"\n发布说明：{notes}" if notes else ""
         if notes:
             outq.put(f"发布说明：{notes}\n")
+        if cross_line:
+            # 2026-12-09 oracle 第三步 A：换线说明单独成一行（前缀「换线提示：」，与「发布说明：」同一种约定），
+            # 界面在提示条里折行显示这一行——只放在正文里用户在安装器窗口里看不到（日志区要滚动）。
+            note = (f"本机装的是 {line} 线的 AttachLink，本安装器属于 {setup_update.PRODUCT_LINE} 线；"
+                    f"点「一键更新」会把本机从 {line} 线换到 {setup_update.PRODUCT_LINE} 线，"
+                    f"这是换线而不是原线升级。")
+            msg = (f"最新版本为 v{latest}（当前 v{current}）。\n换线提示：{note}{notes_line}")
+            outq.put("\n" + msg + "\n")
+            return ActionResult(
+                PARTIAL, 20, f"发现新版本 v{latest}", msg,
+                f"点「一键更新」会把本机从 {line} 线换到 {setup_update.PRODUCT_LINE} 线 v{latest}（换线，不是原线升级）")
+        if installed_state == _INSTALLED_DIFFERENT and line is None:
+            # 2026-12-09 oracle C-02：有新版本，但本机装的加载项与本安装器携带的不一致、又读不出是哪条产品线。
+            # 点「一键更新」会把本机换成本安装器这条线的版本——可能是换线，也可能是换版本，不能只说
+            # 「点「一键更新」即可自动下载并安装」。标题仍以「发现新版本」开头（界面据此显示「一键更新」按钮），
+            # 说明走单独一行「换线提示：」（界面把它提进提示条；功能区入口写进日志）。
+            note = (f"本机安装的 AttachLink 与本安装器（{setup_update.PRODUCT_LINE} 线 v{current}）携带的那一份不一致，"
+                    f"且读不出已装的是哪条产品线。点「一键更新」会把本机换成本安装器这条线的 v{latest}："
+                    f"如果本机装的是另一条产品线，这是换线而不是原线升级；如果本机装的版本更新，则是换回旧版本。")
+            msg = (f"最新版本为 v{latest}（当前 v{current}）。\n换线提示：{note}{notes_line}")
+            outq.put("\n" + msg + "\n")
+            return ActionResult(
+                PARTIAL, 20, f"发现新版本 v{latest}", msg,
+                f"点「一键更新」会把本机换成本安装器这条线（{setup_update.PRODUCT_LINE} 线）的 v{latest}；"
+                "可能是换线或换版本，请先确认")
         return ActionResult(
             PARTIAL, 20, f"发现新版本 v{latest}",
             f"最新版本为 v{latest}（当前 v{current}）。{notes_line}",
             "点「一键更新」即可自动下载并安装")
+    if installed_state == _INSTALLED_DIFFERENT:
+        # 2026-12-09 council GLM-R1：清单说没有新版本，但本机装的加载项不是本安装器的这一份——多半是上次的
+        # 更新交接后安装没做完（安装器副本已经换成本安装器，加载项还是旧的）。已装的版本号读不到（加载项里
+        # 没有可读版本号、安装时也不落版本文件），所以分不出「已装更低」与「已装更高」，只说「不是本安装器的
+        # 版本」并两种情形都讲清；同版本号但字节不同的构建（维护者本机重打）也会走到这里，属预期。
+        # 退出码与「发现新版本」一致（20），不会被当成降级入口。
+        # 2026-12-09 council GLM-R1 + GLM-R3：先分清「已装的是不是本安装器这条产品线」——2.0.0 的机器上跑 1.7.x
+        # 安装器（或反过来）本来就字节不同，那是换线场景，不是「上次更新没装完」，不能说成后者。
+        line = installed_addin_line()
+        if line is not None and line != setup_update.PRODUCT_LINE:
+            msg = (f"本机装的是 {line} 线的 AttachLink，本安装器属于 {setup_update.PRODUCT_LINE} 线（v{current}）。"
+                   f"两条产品线之间不通过「检查更新」互换；要换到 v{current}，点「一键安装」即可，不必先卸载。")
+            outq.put("\n" + msg + "\n")
+            return ActionResult(PARTIAL, 20, "本机装的是另一条产品线", msg,
+                                f"点「一键安装」即可换到 {setup_update.PRODUCT_LINE} 线 v{current}，不必先卸载")
+        if line is None:
+            # 分不清已装的是哪条线：两种可能并列，不断言「上次的更新没有安装完成」
+            msg = (f"本机安装的 AttachLink 与本安装器（v{current}）携带的那一份不一致，且读不出已装的是哪条产品线。"
+                   f"可能是上次的更新没有安装完成，也可能是本机装的是别的版本或别的产品线（1.x / 2.0）。"
+                   f"点「一键安装」可把本机换成本安装器的版本。")
+            outq.put("\n" + msg + "\n")
+            return ActionResult(PARTIAL, 20, "本机装的不是本安装器的版本", msg,
+                                "点「一键安装」即可把本机换成本安装器的版本；若本机装的本来就比本安装器新，则不需要更新")
+        msg = (f"本机安装的 AttachLink 不是本安装器的版本（本安装器 v{current}）：多半是上次的更新没有安装完成，"
+               f"点「一键安装」即可完成；如果本机装的本来就比本安装器新（例如在用旧的安装器），则不需要更新。")
+        outq.put("\n" + msg + "\n")
+        return ActionResult(PARTIAL, 20, "本机装的不是本安装器的版本", msg,
+                            "点「一键安装」即可把本机换成本安装器的版本；若本机装的本来就比本安装器新，则不需要更新")
     mirror_note = ""
     if worked:
         # 经加速镜像取得（直连不可达/未用）且镜像说没有新版：注明可能有缓存延迟（B4 复核只在「说没有新版」时发生）
@@ -1333,10 +1476,14 @@ def _user_addin_path() -> str:
 
 
 def _machine_dir() -> str:
-    """机器级部署目录（尊重 ProgramFiles 环境变量：从 32 位程序里拉起安装器时 ProgramFiles 指向 (x86)，
-    以 ProgramW6432Node 为准）。注意：安装脚本里这个位置是写死的 C:\\Program Files\\AttachLink——
-    系统盘不是 C: 的机器上两者可能不一致（1.7.1 已知问题，1.7.2 统一；见 FAQ）。"""
-    base = os.environ.get("ProgramW6432Node") or os.environ.get("ProgramFiles") or r"C:\Program Files"
+    """机器级部署目录。取 Windows 的标准变量 ProgramW6432（2026-12-09 oracle D2-05 更正：原先取的 ProgramW6432Node 不是
+    系统变量，取不到值）；32 位系统上没有 ProgramW6432，退回 ProgramFiles。
+    从 32 位程序（如 32 位 Office）里拉起本安装器时，Windows 会把 64 位子进程的 ProgramFiles 还原成 ProgramW6432 的值
+    （2026-12-09 在 Windows 11 上实测：直接调用、Start-Process、cmd、WScript.Shell.Run、ShellExecute 五种启动方式都如此），
+    所以新旧两种取法在正常环境下结果相同——取 ProgramW6432 只是不依赖这层还原。
+    注意：安装与卸载脚本里这个位置是写死的 C:\\Program Files\\AttachLink——系统盘不是 C: 的机器上两者可能不一致，
+    装完核对会误报（已知限制，见 FAQ）；卸载脚本核对的是写死的 C: 位置。"""
+    base = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles") or r"C:\Program Files"
     return os.path.join(base, "AttachLink")
 
 
@@ -1953,7 +2100,7 @@ def _machine_pending_note(code) -> str:
     「[安装检查] 」、正文里加「■ 安装检查：」）。按失败原因区分措辞，如实反映机器级现在的状态：
     · 管理员授权被取消 / 用了别的管理员账户：机器级什么都还没动，仍是原来装的版本；
     · 计划任务没能登记成预期的样子：部署目录里的文件已经换成本包的版本，只是任务不对、看门狗没有在运行；
-    · 其它失败：不确定改到哪一步，只说「可能还是原来装的版本」。"""
+    · 其它失败：部署一开始就停了旧看门狗（任务与进程），文件可能还是原来装的版本、看门狗则可能已经停了。"""
     reason = _machine_not_deployed_reason(code)
     again = "重新运行「一键安装」并允许管理员授权后，才会换成本包的版本。"
     if code == TASK_REGISTER_FAILED:
@@ -1962,8 +2109,9 @@ def _machine_pending_note(code) -> str:
     if code in (UAC_CANCELLED, 12):
         return ("这次没有完成机器级部署（" + reason + "），C:\\Program Files\\AttachLink 和计划任务里"
                 "仍是原来装的版本；" + again)
-    return ("这次没有完成机器级部署（" + reason + "），C:\\Program Files\\AttachLink 和计划任务里"
-            "可能还是原来装的版本；" + again)
+    return ("这次没有完成机器级部署（" + reason + "）：部署一开始就停了旧的看门狗（计划任务与进程），"
+            "C:\\Program Files\\AttachLink 里的文件和计划任务可能还是原来装的版本，看门狗则可能已经停了；"
+            + again)
 
 
 def _log_check_concl(outq, concl: str) -> str:

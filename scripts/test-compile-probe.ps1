@@ -89,6 +89,17 @@ $entryTable = [ordered]@{
     'AttachLink_InsertFolder'         = @{ mode = 'phase1' }
     'AttachLink_DeleteAttachment'     = @{ mode = 'phase1' }
     'AttachLink_InsertCrossRef'       = @{ mode = 'phase1' }
+    # 2026-12-09 评审会：底稿引用取得 / 关闭目标底稿（回归见 scripts\test-crossref-open.ps1）
+    'AttachLink_TargetOpenState'      = @{ mode = 'phase2'; args = @('SRCXLSX') }   # O-07：纯判定（本套件只跑 phase2，expect 模式这里不支持）
+    'AttachLink_OpenSameNameWorkbook' = @{ mode = 'phase2'; args = @('SRCXLSX') }   # R3：同名且已打开的那一本（没有就返回 Nothing）
+    'AttachLink_OpenTargetReadOnly'   = @{ mode = 'noexec' }   # ByRef 输出只能由 Excel 传入
+    'AttachLink_CloseTarget'          = @{ mode = 'phase2'; args = @('WB', 'BOOL:False') }   # openedByUs=False：空操作
+    'AttachLink_TestOpenTarget'       = @{ mode = 'phase2'; args = @('SRCXLSX', 'BOOL:True') }   # 只读打开夹具后立刻关闭
+    'AttachLink_SnapshotWorkbooks'    = @{ mode = 'phase2' }   # 只读枚举已打开工作簿（返回 Collection，宿主忽略返回值）
+    'AttachLink_WasOpenBefore'        = @{ mode = 'noexec' }   # 第二形参是 Collection，只能由 VBA 传入
+    'CrossRefObtainTarget'            = @{ mode = 'noexec' }   # 四个 ByRef 输出，只能由界面流程 / 测试钩子传入
+    'CrossRefFinishInsert'            = @{ mode = 'noexec' }   # 同上（ByRef summary），会关副本、激活宿主并写入
+    'AttachLink_TestCrossRefFlow'     = @{ mode = 'phase2'; args = @('SRCXLSX', 'STR:Sheet1', 'RANGE2') }   # 真实流程钩子：取目标 → 关副本 → 回到宿主 → 写入 J2
     'AttachLink_ArchiveMigrate'       = @{ mode = 'phase1' }
     'AttachLink_UpdateVersion'        = @{ mode = 'phase1' }
     'AttachLink_SelfTest'             = @{ mode = 'phase1' }
@@ -113,6 +124,12 @@ $entryTable = [ordered]@{
     'AttachLink_ResetProgressCount'   = @{ mode = 'phase2' }
     'AttachLink_NotifyNormalizeFailure' = @{ mode = 'phase2' }   # 无参形态；带 WB 形态见 phase2b
     'AttachLink_TestRepointFail'      = @{ mode = 'phase2'; args = @('NUM:0') }   # 测试钩子归零（生产语义）
+    'AttachLink_TestSetSnapshotFail'  = @{ mode = 'phase2'; args = @('BOOL:False') }   # 快照强制失败；复位传 False
+    'AttachLink_TestSetSnapshotDrop'  = @{ mode = 'phase2'; args = @('NUM:0') }   # 快照漏掉第 n 本；复位传 0
+    'AttachLink_TestSetSkipAlias'     = @{ mode = 'phase2'; args = @('BOOL:False') }   # 跳过别名查找；复位传 False
+    'AttachLink_TestSetElevatedAnswer' = @{ mode = 'phase2'; args = @('NUM:0') }   # 提权提示代答（0=真弹框）；同时清零写入计数
+    'AttachLink_TestElevatedClipWrites' = @{ mode = 'phase2' }   # 代答为「是」时的写入计数（不真的写剪贴板）
+    'AttachLink_TestElevatedNotice'   = @{ mode = 'noexec' }   # 真跑提权提示会弹框；代答置位后由 test-ribbon 驱动
     'AttachLink_TestCancelInFolder'   = @{ mode = 'phase2'; args = @('NUM:0') }   # O-06 嵌套取消钩子归零
     'AttachLink_TestReentryProbe'     = @{ mode = 'phase2' }   # O-06 重入演练置位（生产不调用）
     'AttachLink_TestReentrySeen'      = @{ mode = 'phase2' }   # O-06 重入拦截结果读取
@@ -200,6 +217,7 @@ function Resolve-Args($spec, $wb, $ws) {
             '^ATTFILE$' { $out += "$attDir\probe-outside-target.pdf" }
             '^STR:(.*)$' { $out += $Matches[1] }
             '^NUM:(\d+)$' { $out += [long]$Matches[1] }
+            '^BOOL:(True|False)$' { $out += ($Matches[1] -eq 'True') }
             default     { $out += $a }
         }
     }

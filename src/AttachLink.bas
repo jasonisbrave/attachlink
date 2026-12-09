@@ -67,6 +67,11 @@ Public Const HOTKEY_INDEX As String = ""        ' 空 = 不设快捷键（功能
 Public Const INDEX_SHEET_NAME As String = "附件清单"
 
 ' 版本号（单一事实源：安装器/看门狗日志/支持排障都以此为准；语义化递增）
+' 1.7.2：修复「底稿引用」会关掉用户正开着的工作簿——目标底稿已在 Excel 里打开时，原先无条件以只读方式
+'       打开、用完再关，关掉的是用户的那一本，未保存的修改随之丢失；现在先按完整路径找已打开的工作簿，
+'       找到直接用、之后不关；找不到才只读打开并在用完后关闭；同名但路径不同的工作簿已打开时提示先关闭。
+'       安装器同批修复：「检查更新」会比对已安装的副本与本安装器（上次更新没装完时提示重新安装）；
+'       卸载未完全成功时说明哪些清理没有做
 ' 1.7.1：右键菜单整体迁移到顶部功能区（Excel）——新增 AttachLinkRibbon.bas 与标记 src\ribbon\customUI.xml：
 '       选项卡 AttachLink（KeyTip K）分四组：链接（附件链接 / 文件夹引用 / 底稿引用 / 重命名）、
 '       附件管理（清单体检 / 断链修复 / 版本更新）、归档清理（归档迁移 / 附件删除 / 清除链接）、
@@ -124,7 +129,7 @@ Public Const INDEX_SHEET_NAME As String = "附件清单"
 ' 1.2.1：风险处置（Issue #1）——看门狗父进程白名单（配置化默认开放）+ 装载版本日志
 ' 1.2.0：文件夹引用（复制入附件夹+夹内基线）/ 重命名链接显示名 / 插入对话框记忆上次源目录 / 右键菜单二级化
 ' ■ 发布流程约定：版本发布（GitHub Release + git push）必须先经用户确认
-Public Const ATTACHLINK_VERSION As String = "1.7.1"
+Public Const ATTACHLINK_VERSION As String = "1.7.2"
 '=====================================================================
 
 Private Const MENU_TAG As String = "AttachLinkCtx"
@@ -253,6 +258,21 @@ Private testThrowAtInsert As Long
 ' 测试钩子（仅测试使用）：>0 时 ArchiveFileEx 首次复制完成后向源文件追加字节
 ' （源大小变化），验证 V11b 复制后校验以目标实际哈希登记。生产恒 0。
 Private testGrowAfterCopy As Long
+' 测试钩子（仅测试使用）：True 时工作簿快照一律「拍不到」（返回 Nothing），
+' 演练「无法确认已打开的工作簿 → 不打开任何文件、不关任何工作簿」的保守退出。生产恒 False。
+Private testSnapshotFail As Boolean
+' 测试钩子（仅测试使用）：>0 时快照跳过第 N 本（模拟枚举静默漏一本），
+' 验证「快照条数与 Workbooks.Count 不符即作废」的闸门。生产恒 0。
+Private testSnapshotDrop As Long
+' 测试钩子（仅测试使用）：True 时跳过别名写法（正斜杠 / 8.3 短名）的识别，
+' 只留精确路径比对——让别名路径真的走到 Workbooks.Open，演练打开后的对象身份兜底。生产恒 False。
+Private testSkipAlias As Boolean
+' 测试钩子（仅测试使用）：提权发布页提示的「先问是否放进剪贴板」一步的代答值。
+' 0 = 真弹框；vbYes / vbNo = 不弹框、直接按此值回答。生产恒 0。
+Private testElevatedAnswer As Long
+' 测试钩子（仅测试使用）：代答为 vbYes 时「写入剪贴板」的计数（不真的写，避免动用户剪贴板）。
+' 由 AttachLink_TestSetElevatedAnswer 清零。生产恒 0。
+Private testElevatedClipWrites As Long
 
 ' 归档判定类别（ArchiveFileEx 的 category 输出）
 Private Const CAT_NEW As Long = 1       ' 目标不存在，已复制并登记
@@ -325,8 +345,8 @@ Public Sub AttachLink_Initialize()
 End Sub
 
 ' 右键菜单自愈（仅 WPS 表格）：菜单被其他加载项（如鼎信诺）重置/清除时，下次右键前自动补回。
-' v1.7.1：Excel 下已经没有可见的右键菜单，直接返回；Excel 下的在位标记如果被别的加载项清掉，
-' 看门狗会按「死菜单 / 未在位」重新装载并初始化，用不着在这里补
+' v1.7.1：Excel 下已经没有可见的右键菜单，直接返回；Excel 下的在位标记如果被别的加载项清掉，功能区与
+' 快捷键照常可用，用不着在这里补（看门狗对处理过的窗口不再复查，要等新窗口出现才会按「未装载」重新初始化）
 Public Sub AttachLink_EnsureMenu()
     On Error Resume Next
     If Not IsWpsHost() Then Exit Sub
@@ -2804,13 +2824,367 @@ Private Function PathInDeleted(ByVal p As String, ByVal col As Collection) As Bo
     Next it
 End Function
 
+'============================ 1e 前置：底稿引用的「取得 / 关闭目标底稿」（2026-12-09 评审会）============================
+' 缺陷（真机实测）：以前无条件 Workbooks.Open(目标, ReadOnly:=True)，随后无条件
+' Close SaveChanges:=False。目标底稿若已经由用户打开（带未保存修改），Open 返回的是
+' 已打开的那一本（工作簿数不变、ReadOnly=False、能读到未保存的值），Close 会把用户的
+' 修改连同工作簿一起丢掉。现在先判定状态，再决定用哪一本、关不关：
+'   same     —— 同一本（完整路径相同、忽略大小写）已打开：直接返回，不 Open、不改任何应用状态；
+'   conflict —— 同名（文件名相同、忽略大小写）但完整路径不同的工作簿已打开：不 Open，提示先关闭；
+'   none     —— 没打开：按原来的四重防护以只读方式打开，记 openedByUs=True，用完由 CloseTarget 关。
+' 路径写法不同（映射盘 / UNC / 大小写）时 Excel 会把已打开的那本返回来，所以 conflict
+' 绝不能去 Open——一 Open 就会把用户那一本当成副本关掉。
+' 原则：只关自己打开的，用户自己开着的那本不动。
+' 另有一道兜底（不依赖路径比对）：只读打开后工作簿数没有增加，说明 Excel 交回的是原先
+' 就开着的那一本（短文件名、链接等路径比对漏网的情形），同样不算本功能打开的、不关。
+
+' 打开工作簿之前拍一份「对象身份」快照：按当前顺序把每个工作簿对象收进 Collection。
+' 用途：判断某个工作簿是不是本次操作新打开的。按路径找不到不等于没打开——映射盘 /
+' subst / UNC / 8.3 短文件名 / 符号链接等别名写法下，Excel 的 Workbooks.Open 会直接
+' 返回已经打开的那一本（工作簿数不变、还是同一个对象），路径字符串却对不上；
+' Workbooks.Count 也会被别的加载项同时开关工作簿干扰。只有对象身份（VBA 的 Is）
+' 才是严格证明。
+' 失败即作废：枚举或收集出错、或收完的条数与当前工作簿数不符（枚举静默漏了一本），
+' 一律返回 Nothing——不完整的快照会把用户的工作簿误判成「自己打开的」随后被关掉。
+' 调用方拿到 Nothing 必须放弃本次打开（不打开、不关闭任何工作簿）。
+Public Function AttachLink_SnapshotWorkbooks() As Collection
+    Dim out As Collection, w As Object, i As Long
+    On Error GoTo Fail
+    Set out = New Collection
+    If testSnapshotFail Then Err.Raise 5, , "snapshot fail (test)"
+    i = 0
+    For Each w In Application.Workbooks
+        i = i + 1
+        ' 测试钩子：模拟「枚举静默跳过一本」（不报错，但条数对不上）
+        If testSnapshotDrop <= 0 Or i <> testSnapshotDrop Then out.Add w
+    Next w
+    ' 条数闸门：少了说明枚举不可信；多了说明枚举期间有别的加载项开关了工作簿，
+    ' 两种情况都无法用「在不在快照里」证明归属
+    If out.Count <> Application.Workbooks.Count Then GoTo Fail
+    Set AttachLink_SnapshotWorkbooks = out
+    Exit Function
+Fail:
+    Set AttachLink_SnapshotWorkbooks = Nothing
+End Function
+
+' wb 是否在 before 快照里（同一个对象）。True = 操作之前就已经打开 = 用户的，绝不能关。
+' 出错、入参异常、快照为空/不完整时一律返回 True（保守：宁可当成用户的、不去关）。
+' 只有「逐个比对完整走完、全程无错、且确实没有一个对象是 wb」才返回 False。
+Public Function AttachLink_WasOpenBefore(ByVal wb As Object, ByVal before As Collection) As Boolean
+    Dim it As Variant, scanned As Long
+    AttachLink_WasOpenBefore = True
+    On Error GoTo Conservative
+    If wb Is Nothing Then Exit Function
+    If before Is Nothing Then Exit Function
+    scanned = 0
+    For Each it In before
+        If it Is wb Then Exit Function          ' 命中：操作前就开着 → 用户的
+        scanned = scanned + 1
+    Next it
+    If scanned = before.Count Then AttachLink_WasOpenBefore = False
+    Exit Function
+Conservative:
+    AttachLink_WasOpenBefore = True
+End Function
+
+' 目标底稿的打开状态（纯判定、无副作用；供测试经 Application.Run 直调）：
+'   "same" / "conflict" / "none"
+' testSkipAlias=True（仅测试）时连同名冲突也跳过，强制走到 Workbooks.Open——
+' 用于演练「Open 交回用户已打开的那一本 → 按对象身份兜底」这条路径。
+Public Function AttachLink_TargetOpenState(ByVal targetPath As String) As String
+    On Error Resume Next
+    AttachLink_TargetOpenState = "none"
+    If Len(targetPath) = 0 Then Exit Function
+    If Not OpenWorkbookForPath(targetPath) Is Nothing Then
+        AttachLink_TargetOpenState = "same"
+        Exit Function
+    End If
+    If testSkipAlias Then Exit Function
+    Dim targetName As String, w As Object
+    targetName = CrossRefBaseName(targetPath)
+    For Each w In Application.Workbooks
+        If StrComp(w.Name, targetName, vbTextCompare) = 0 Then
+            AttachLink_TargetOpenState = "conflict"
+            Exit Function
+        End If
+    Next w
+End Function
+
+' 路径的最后一段（文件名）。只按 "\" 切：本功能处理的都是本地 / 共享盘路径
+Private Function CrossRefBaseName(ByVal p As String) As String
+    Dim k As Long
+    k = InStrRev(p, "\")
+    If k > 0 Then
+        CrossRefBaseName = Mid$(p, k + 1)
+    Else
+        CrossRefBaseName = p
+    End If
+End Function
+
+' 目标路径对应的「已打开」工作簿：先按完整路径精确比对，再按别名写法识别。
+' 找不到返回 Nothing（调用方才会去 Open）。
+Private Function OpenWorkbookForPath(ByVal targetPath As String) As Object
+    Dim w As Object
+    Set w = WorkbookByPath(targetPath)
+    If Not w Is Nothing Then
+        Set OpenWorkbookForPath = w
+        Exit Function
+    End If
+    Set OpenWorkbookForPath = AliasOpenWorkbook(targetPath)
+End Function
+
+' 别名写法的「同一本」识别：同一个文件的不同写法（正斜杠、8.3 短文件名、大小写）
+' 在路径字符串上互不相等，却指向同一个文件。只认两种能确定的情形：
+'   1) 文本归一（"/"→"\"、去尾部 "\"、不分大小写）后与已打开工作簿的 FullName 相同；
+'   2) 双方都取得到 8.3 短名且短名相同（短名由文件系统保证指向同一文件）。
+' 认不出（映射盘 / UNC / 符号链接等）就返回 Nothing，交给调用方按同名冲突拒绝——
+' 绝不去 Open：一 Open 就可能把用户那一本交回来当成副本关掉。
+' testSkipAlias=True（仅测试）时跳过本步，用于演练「打开之后按对象身份兜底」。
+Private Function AliasOpenWorkbook(ByVal targetPath As String) As Object
+    Dim w As Object, t As String, wn As String, tShort As String, ws As String
+    Set AliasOpenWorkbook = Nothing
+    On Error GoTo Fail
+    If Len(targetPath) = 0 Then Exit Function
+    If testSkipAlias Then Exit Function
+    t = NormalizePathText(targetPath)
+    If Len(t) = 0 Then Exit Function
+    For Each w In Application.Workbooks
+        wn = ""
+        On Error Resume Next
+        wn = NormalizePathText(w.FullName)
+        Err.Clear
+        On Error GoTo Fail
+        If Len(wn) > 0 And StrComp(wn, t, vbTextCompare) = 0 Then
+            Set AliasOpenWorkbook = w
+            Exit Function
+        End If
+    Next w
+    tShort = NormalizePathText(ShortPathOf(targetPath))
+    If Len(tShort) = 0 Then Exit Function
+    For Each w In Application.Workbooks
+        ws = ""
+        On Error Resume Next
+        ws = NormalizePathText(ShortPathOf(w.FullName))
+        Err.Clear
+        On Error GoTo Fail
+        If Len(ws) > 0 Then
+            If StrComp(ws, tShort, vbTextCompare) = 0 Then
+                Set AliasOpenWorkbook = w
+                Exit Function
+            End If
+        End If
+    Next w
+    Exit Function
+Fail:
+    Set AliasOpenWorkbook = Nothing
+End Function
+
+' 已打开的、与 targetPath 同名的工作簿（没有就返回 Nothing）。
+' 供界面流程在打开之前区分两种同名情形：
+'   1) 同名的那本 Is hostWb —— 就是当前底稿自己（用户选了它的别名路径 / 另一份同名文件
+'      在别的目录）。Excel 不允许同一实例同时打开两个同名工作簿，只能拒绝并给出路；
+'   2) 同名的那本是另一份文件 —— 沿用「请先关闭它」的说法，并把它的完整路径告诉用户。
+' 同一本（精确路径或可确认的别名写法）不算同名冲突，返回 Nothing。
+Public Function AttachLink_OpenSameNameWorkbook(ByVal targetPath As String) As Object
+    Dim w As Object, targetName As String
+    Set AttachLink_OpenSameNameWorkbook = Nothing
+    On Error Resume Next
+    If Len(targetPath) = 0 Then Exit Function
+    If Not OpenWorkbookForPath(targetPath) Is Nothing Then Exit Function
+    targetName = CrossRefBaseName(targetPath)
+    For Each w In Application.Workbooks
+        If StrComp(w.Name, targetName, vbTextCompare) = 0 Then
+            Set AttachLink_OpenSameNameWorkbook = w
+            Exit Function
+        End If
+    Next w
+End Function
+
+' 路径文本归一：去首尾空白、正斜杠改反斜杠、去尾部 "\"（保留根目录的单个 "\"）
+Private Function NormalizePathText(ByVal p As String) As String
+    Dim s As String
+    s = Trim$(p)
+    If InStr(s, "/") > 0 Then s = Replace(s, "/", "\")
+    Do While Len(s) > 1 And Right$(s, 1) = "\"
+        s = Left$(s, Len(s) - 1)
+    Loop
+    NormalizePathText = s
+End Function
+
+' 8.3 短路径；没有短名（或取不到）返回 ""
+Private Function ShortPathOf(ByVal p As String) As String
+    Dim fso As Object, f As Object, s As String
+    ShortPathOf = ""
+    On Error GoTo Fail
+    If Len(p) = 0 Then Exit Function
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    Set f = fso.GetFile(p)
+    s = f.ShortPath
+    If StrComp(s, p, vbTextCompare) = 0 Then Exit Function
+    ShortPathOf = s
+    Exit Function
+Fail:
+    ShortPathOf = ""
+End Function
+
+' 两个路径是否确实指向同一个磁盘文件（认不出的别名写法兜底）：用 FSO 比对字节数与最后
+' 修改时间，两者都相同才算同一份。取不到文件信息（文件被移走 / FSO 出错）一律返回 False
+' —— 宁可按「另一份同名文件」提示改名，也不要因此放行去 Open 一个不确定的目标。
+Private Function SameFileIdentity(ByVal pathA As String, ByVal pathB As String) As Boolean
+    Dim fso As Object, fa As Object, fb As Object
+    SameFileIdentity = False
+    On Error GoTo Fail
+    If Len(pathA) = 0 Or Len(pathB) = 0 Then Exit Function
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    Set fa = fso.GetFile(pathA)
+    Set fb = fso.GetFile(pathB)
+    If fa.Size <> fb.Size Then Exit Function
+    If fa.DateLastModified <> fb.DateLastModified Then Exit Function
+    SameFileIdentity = True
+    Exit Function
+Fail:
+    SameFileIdentity = False
+End Function
+
+' 取得目标底稿（界面用）：
+'   same     —— targetWb = 已打开的那一本（精确路径或可确认的别名写法），openedByUs = False；
+'   conflict —— targetWb = Nothing，note = 提示先关闭同名工作簿；
+'   none     —— 只读打开（成功 openedByUs = True；失败 targetWb = Nothing）。
+' note 在 conflict 与「无法确认已打开的工作簿」时非空；其它失败由调用方用原有文案。
+Public Sub AttachLink_OpenTargetReadOnly(ByVal targetPath As String, ByRef targetWb As Object, _
+                                         ByRef openedByUs As Boolean, ByRef note As String)
+    On Error GoTo Fail
+    Set targetWb = Nothing
+    openedByUs = False
+    note = ""
+    Dim state As String
+    state = AttachLink_TargetOpenState(targetPath)
+    If state = "same" Then
+        Set targetWb = OpenWorkbookForPath(targetPath)
+        Exit Sub
+    End If
+    If state = "conflict" Then
+        note = "同名工作簿「" & CrossRefBaseName(targetPath) & "」已在 Excel 里打开，但路径与所选文件不同。请先关闭它，再插入底稿引用。"
+        Dim sameNameWb As Object
+        Set sameNameWb = AttachLink_OpenSameNameWorkbook(targetPath)
+        If Not sameNameWb Is Nothing Then
+            On Error Resume Next
+            note = note & "已打开的是：" & sameNameWb.FullName & "。"
+            Err.Clear
+            On Error GoTo Fail
+        End If
+        note = note & "若只是映射盘 / UNC 等别名，请改用该工作簿打开时显示的路径重新选择；若是另一份同名文件，请先关闭它再试。"
+        Exit Sub
+    End If
+
+    ' 没打开：只读打开（四重防护防卡死/防宏，与改版前一致）
+    ' oracle 二轮：EnableEvents=False 不等于禁宏——宏经 AutomationSecurity 才真正
+    ' 关闭（msoAutomationSecurityForceDisable=3）；出错路径必须 stateCaptured 门控，
+    ' 防止「捕获前出错」把未初始化的 prev* 默认 False 写回全局（关闭事件/提示/刷屏）
+    Dim prevEvents As Boolean, prevAlerts As Boolean, prevScreen As Boolean
+    Dim stateCaptured As Boolean
+    Dim prevAutoSec As Variant, autoSecSet As Boolean
+    Dim before As Collection
+    stateCaptured = False
+    autoSecSet = False
+    ' 打开前拍对象身份快照（在动任何应用状态之前）：Open 返回的那本是不是本来就在，
+    ' 只有对象身份说了算（别名写法下路径比对与 Workbooks.Count 都会骗人）
+    Set before = AttachLink_SnapshotWorkbooks()
+    If before Is Nothing Then
+        ' 快照不可信：宁可这次不打开，也不能冒「把用户的工作簿当成自己的副本关掉」的险
+        note = "无法确认当前已打开的工作簿，为避免误关您的工作簿，这次没有打开目标。请稍后重试。"
+        Exit Sub
+    End If
+    prevEvents = Application.EnableEvents
+    prevAlerts = Application.DisplayAlerts
+    prevScreen = Application.ScreenUpdating
+    stateCaptured = True
+    On Error Resume Next
+    Application.EnableEvents = False              ' 防事件连锁
+    Application.DisplayAlerts = False             ' 防弹窗
+    Application.ScreenUpdating = False
+    Err.Clear
+    prevAutoSec = Application.AutomationSecurity  ' 宿主不支持则不设（保持默认）
+    If Err.Number = 0 Then
+        Application.AutomationSecurity = 3        ' 真正禁宏：ForceDisable
+        autoSecSet = (Err.Number = 0)
+    End If
+    Err.Clear                                     ' oracle 三轮：读取失败的旧错误不得泄入下方 Open 判定
+    Set targetWb = Application.Workbooks.Open(targetPath, UpdateLinks:=0, ReadOnly:=True)
+    If Err.Number <> 0 Or targetWb Is Nothing Then
+        Err.Clear
+        ' 半开状态兜底（Open 返回对象但带错）：只关确实由本次 Open 新添的那本
+        If (Not targetWb Is Nothing) And (Not AttachLink_WasOpenBefore(targetWb, before)) Then targetWb.Close SaveChanges:=False
+        Set targetWb = Nothing
+        RestoreTargetAppState prevEvents, prevAlerts, prevScreen, prevAutoSec, autoSecSet
+        stateCaptured = False
+        Exit Sub
+    End If
+    RestoreTargetAppState prevEvents, prevAlerts, prevScreen, prevAutoSec, autoSecSet
+    stateCaptured = False
+    ' 兜底（不依赖路径比对）：Open 交回的对象本来就在快照里，说明是原先就开着的那一本
+    ' （映射盘 / subst / 短文件名等别名写法）——不算本功能打开的，调用方不会去关它。
+    openedByUs = Not AttachLink_WasOpenBefore(targetWb, before)
+    Exit Sub
+Fail:
+    ' 打开过程中出现未处理的错误：只关本功能确实新打开的那本（不在快照里）、
+    ' 还原状态，如实返回「取不到」
+    On Error Resume Next
+    If (Not targetWb Is Nothing) And (Not AttachLink_WasOpenBefore(targetWb, before)) Then
+        targetWb.Close SaveChanges:=False
+    End If
+    Set targetWb = Nothing
+    openedByUs = False
+    If stateCaptured Then
+        Application.EnableEvents = prevEvents
+        Application.DisplayAlerts = prevAlerts
+        Application.ScreenUpdating = prevScreen
+        If autoSecSet Then Application.AutomationSecurity = prevAutoSec
+    End If
+End Sub
+
+' 打开完成即还原宿主设置（WPS 不支持 AutomationSecurity 时 autoSecSet=False，不还原）
+Private Sub RestoreTargetAppState(ByVal prevEvents As Boolean, ByVal prevAlerts As Boolean, _
+                                  ByVal prevScreen As Boolean, ByVal prevAutoSec As Variant, ByVal autoSecSet As Boolean)
+    On Error Resume Next
+    Application.EnableEvents = prevEvents
+    Application.DisplayAlerts = prevAlerts
+    Application.ScreenUpdating = prevScreen
+    If autoSecSet Then Application.AutomationSecurity = prevAutoSec
+End Sub
+
+' 关闭目标底稿：只关本功能打开的只读副本（openedByUs=True 且对象非空）
+Public Sub AttachLink_CloseTarget(ByVal targetWb As Object, ByVal openedByUs As Boolean)
+    On Error Resume Next
+    If Not openedByUs Then Exit Sub
+    If targetWb Is Nothing Then Exit Sub
+    targetWb.Close SaveChanges:=False
+End Sub
+
+' 测试钩子（隐藏实例经 Application.Run 调用；生产不调用）：
+' 返回一行可断言的文本：state=…; opened=0/1; nothing=0/1; note=…; count=工作簿数[; count_after_close=…]
+Public Function AttachLink_TestOpenTarget(ByVal targetPath As String, ByVal doClose As Boolean) As String
+    Dim wb As Object, openedByUs As Boolean, note As String
+    Dim state As String, r As String
+    state = AttachLink_TargetOpenState(targetPath)
+    AttachLink_OpenTargetReadOnly targetPath, wb, openedByUs, note
+    r = "state=" & state & "; opened=" & Abs(CInt(openedByUs)) & "; nothing=" & Abs(CInt(wb Is Nothing)) & _
+        "; note=" & note & "; count=" & Application.Workbooks.Count
+    If doClose Then
+        AttachLink_CloseTarget wb, openedByUs
+        r = r & "; count_after_close=" & Application.Workbooks.Count
+    End If
+    AttachLink_TestOpenTarget = r
+End Function
+
 '============================ 1e. 底稿引用 =============================
 ' 在单元格中插入指向同项目其他底稿**指定工作表**的超链接。
 ' 目标底稿复制入附件夹（自包含原则），链接指向附件夹内副本。
-' 用 Workbooks.Open(ReadOnly) 读取工作表列表供选择（防选错工作表名导致
-' 点击链接时 Excel 卡死）。打开目标时加三重防护：
+' 读取工作表列表供选择（防选错工作表名导致点击链接时 Excel 卡死）：
+' 目标底稿已由用户打开就直接用（不 Open、不 Close）；没打开才以只读副本打开、
+' 读完立即关闭。打开只读副本时加三重防护：
 '   EnableEvents=False（防目标宏运行）+ UpdateLinks=0（防外部链接刷新）
-'   + DisplayAlerts=False（防弹窗），读完立即关闭并还原。
+'   + DisplayAlerts=False（防弹窗）；AutomationSecurity=3 真正禁宏。
 Public Sub AttachLink_InsertCrossRef()
     On Error GoTo Fail
     Dim wb As Object
@@ -2830,6 +3204,18 @@ Public Sub AttachLink_InsertCrossRef()
         MsgBox "请先选中要放置底稿引用的单元格。", vbInformation, "AttachLink"
         Exit Sub
     End If
+
+    ' 记住宿主与宿主选区：取目标底稿时 Open 会把目标底稿激活（别名写法下激活的是用户
+    ' 已经打开的那一本），后续写入与选区都必须回到这里，不能用此刻的全局 Selection /
+    ' ActiveWorkbook。选区不属于本底稿时保持原行为（hostCells 留空 → 沿用 Selection）
+    Dim hostWb As Object, hostCells As Object
+    Set hostWb = wb
+    On Error Resume Next
+    If TypeName(Selection) = "Range" Then
+        If Selection.Worksheet.Parent Is wb Then Set hostCells = Selection
+    End If
+    Err.Clear
+    On Error GoTo Fail
 
     Dim fso As Object
     Set fso = CreateObject("Scripting.FileSystemObject")
@@ -2863,51 +3249,25 @@ Public Sub AttachLink_InsertCrossRef()
         Exit Sub
     End If
 
-    ' 第二步：安全打开目标底稿读取工作表列表（四重防护防卡死/防宏）
-    ' oracle 二轮：EnableEvents=False 不等于禁宏——宏经 AutomationSecurity 才真正
-    ' 关闭（msoAutomationSecurityForceDisable=3）；Fail 路径必须 stateCaptured 门控，
-    ' 防止「捕获前出错」把未初始化的 prev* 默认 False 写回全局（关闭事件/提示/刷屏）
+    ' 第二步：取得目标底稿 + 工作表清单（2026-12-09 评审会：不再无条件 Open/Close——
+    ' 目标底稿若已由用户打开且带未保存修改，Open 会返回那一本、Close 会丢掉修改。
+    ' 状态判定与只读打开见 AttachLink_OpenTargetReadOnly；用户自己开着的不动）
     Dim targetWb As Object, sheetList As String, i As Long
-    Dim prevEvents As Boolean, prevAlerts As Boolean, prevScreen As Boolean
-    Dim stateCaptured As Boolean, failDesc As String
-    Dim prevAutoSec As Variant, autoSecSet As Boolean
-    stateCaptured = False
-    autoSecSet = False
-    prevEvents = Application.EnableEvents
-    prevAlerts = Application.DisplayAlerts
-    prevScreen = Application.ScreenUpdating
-    stateCaptured = True
-    On Error Resume Next
-    Application.EnableEvents = False              ' 防事件连锁
-    Application.DisplayAlerts = False             ' 防弹窗
-    Application.ScreenUpdating = False
-    Err.Clear
-    prevAutoSec = Application.AutomationSecurity  ' 宿主不支持则不设（保持默认）
-    If Err.Number = 0 Then
-        Application.AutomationSecurity = 3        ' 真正禁宏：ForceDisable
-        autoSecSet = (Err.Number = 0)
-    End If
-    Err.Clear                                     ' oracle 三轮：读取失败的旧错误不得泄入下方 Open 判定
-    Set targetWb = Application.Workbooks.Open(targetPath, UpdateLinks:=0, ReadOnly:=True)
-    If Err.Number <> 0 Or targetWb Is Nothing Then
-        Err.Clear
-        If Not targetWb Is Nothing Then targetWb.Close SaveChanges:=False   ' 半开状态兜底（Open 返回对象但带错）
-        Application.EnableEvents = prevEvents
-        Application.DisplayAlerts = prevAlerts
-        Application.ScreenUpdating = prevScreen
-        If autoSecSet Then Application.AutomationSecurity = prevAutoSec
-        stateCaptured = False
-        MsgBox "无法读取目标底稿（文件可能被锁定或格式不支持）。", vbExclamation, "AttachLink"
-        On Error GoTo Fail
+    Dim openedByUs As Boolean, note As String
+    Dim failDesc As String
+    CrossRefObtainTarget hostWb, hostCells, targetPath, targetWb, openedByUs, sheetList, note
+    If targetWb Is Nothing Then
+        If Len(note) > 0 Then
+            MsgBox note, vbExclamation, "AttachLink"
+        Else
+            MsgBox "无法读取目标底稿（文件可能被锁定或格式不支持）。", vbExclamation, "AttachLink"
+        End If
         Exit Sub
     End If
     On Error GoTo Fail
 
     Dim sheetCount As Long
     sheetCount = targetWb.Worksheets.Count
-    For i = 1 To sheetCount
-        sheetList = sheetList & "  " & i & ". " & targetWb.Worksheets(i).Name & vbCrLf
-    Next i
 
     Dim pick As String, targetSheet As String
     If sheetCount = 1 Then
@@ -2942,55 +3302,198 @@ Public Sub AttachLink_InsertCrossRef()
         End If
     End If
 
-    ' 关闭目标底稿，还原应用状态
-    targetWb.Close SaveChanges:=False
-    Set targetWb = Nothing
-    Application.EnableEvents = prevEvents
-    Application.DisplayAlerts = prevAlerts
-    Application.ScreenUpdating = prevScreen
-    If autoSecSet Then Application.AutomationSecurity = prevAutoSec
-    stateCaptured = False
-
-    ' 第三步：归档目标底稿并插入链接（附件夹已在入口前置检查创建/核对；
-    ' Core 与「插入附件链接」同一身份规则：
+    ' 第三步：关闭临时副本 → 恢复原底稿 → 归档并插入链接
+    ' （附件夹已在入口前置检查创建/核对；Core 与「插入附件链接」同一身份规则：
     ' 同名同内容复用、同名异内容自动另存、插入即登记基线；自包含原则不变）
-    Dim cellList As Collection
-    Set cellList = FlattenSelection(Selection)
-    If cellList.Count = 0 Then
-        MsgBox "选区内没有可放置链接的单元格。", vbInformation, "AttachLink"
-        Exit Sub
-    End If
     Dim summary As String
-    summary = AttachLink_InsertCrossRefCore(targetPath, targetSheet, cellList(1))
-    If Left$(summary, 3) = "失败：" Then
+    CrossRefFinishInsert hostWb, hostCells, targetWb, openedByUs, targetPath, targetSheet, summary
+    Set targetWb = Nothing
+    If summary = "失败：选区内没有可放置链接的单元格。" Then
+        MsgBox "选区内没有可放置链接的单元格。", vbInformation, "AttachLink"
+    ElseIf Left$(summary, 3) = "失败：" Then
         MsgBox summary, vbCritical, "AttachLink 底稿引用"
     Else
         MsgBox summary, vbInformation, "AttachLink 底稿引用"
     End If
     Exit Sub
 CleanupTarget:
+    ' 取消 / 选表失败：只关本功能打开的临时副本，然后把用户放回他自己的底稿
     On Error Resume Next
-    If Not targetWb Is Nothing Then targetWb.Close SaveChanges:=False
-    If stateCaptured Then
-        Application.EnableEvents = prevEvents
-        Application.DisplayAlerts = prevAlerts
-        Application.ScreenUpdating = prevScreen
-    End If
-    If autoSecSet Then Application.AutomationSecurity = prevAutoSec
+    AttachLink_CloseTarget targetWb, openedByUs
+    Set targetWb = Nothing
+    RestoreHostWb hostWb
     On Error GoTo Fail
     Exit Sub
 Fail:
     On Error Resume Next
     failDesc = Err.Description                    ' 清理动作可能清掉 Err，先存
-    If Not targetWb Is Nothing Then targetWb.Close SaveChanges:=False
-    If stateCaptured Then
-        Application.EnableEvents = prevEvents
-        Application.DisplayAlerts = prevAlerts
-        Application.ScreenUpdating = prevScreen
-    End If
-    If autoSecSet Then Application.AutomationSecurity = prevAutoSec
+    AttachLink_CloseTarget targetWb, openedByUs
+    Set targetWb = Nothing
+    RestoreHostWb hostWb
     MsgBox "插入底稿引用时出错：" & failDesc, vbCritical, "AttachLink"
 End Sub
+
+' 取得目标底稿 + 生成工作表清单（界面与测试钩子共用：钩子走的就是界面走的这一段）。
+'   1) 同名预判：先查「同名且已打开」的那一本——就是宿主自己时，再比文件大小 + 修改时间，
+'      是同一份文件（映射盘 / UNC 等认不出的写法）按「不能引用当前底稿自身」处理，否则提示改名 / 另存；
+'      是另一份同名文件则点名它的完整路径，提示先关闭；
+'   2) AttachLink_OpenTargetReadOnly 取得目标：已打开直接用；没打开只读打开临时副本
+'      （它自身的同名冲突分支保留，别的调用方还在用）；
+'   3) 身份判定：交回的对象就是宿主自己时拦下（别名写法会绕过 targetPath 与 FullName 的
+'      字符串比对，只有对象身份 Is 拦得住），提示「不能引用当前底稿自身。」；
+'   4) 生成「  1. 表名」清单文本供界面选表。
+' 出口：targetWb = Nothing 时 note 非空（可直接展示的提示语）；否则 targetWb / openedByUs /
+'       sheetList 有效，note 为空。
+Public Sub CrossRefObtainTarget(ByVal hostWb As Object, ByVal hostCells As Object, ByVal targetPath As String, _
+                                ByRef targetWb As Object, ByRef openedByUs As Boolean, _
+                                ByRef sheetList As String, ByRef note As String)
+    Dim i As Long, sheetCount As Long
+    Dim sameNameWb As Object
+    Set targetWb = Nothing
+    openedByUs = False
+    sheetList = ""
+    note = ""
+    On Error GoTo Fail
+    ' R3：先查「同名且已打开」的那一本。Excel 不允许同一实例同时打开两个同名工作簿，
+    ' 所以宿主自己与目标同名（例如用户选了宿主另一目录下的同名文件、或用别名路径选了
+    ' 宿主本身）时不能照常 Open——只能拒绝并给出路；另一份同名文件则点名它的完整路径
+    Set sameNameWb = AttachLink_OpenSameNameWorkbook(targetPath)
+    If Not sameNameWb Is Nothing Then
+        If sameNameWb Is hostWb Then
+            ' 同名且就是宿主自己：再比一次文件身份。用户很可能选的就是当前底稿（映射盘 / UNC 等
+            ' 认不出的写法），让他「改名」是错的；确实是同一个文件就按「不能引用自身」处理
+            Dim hostFull As String
+            On Error Resume Next
+            hostFull = hostWb.FullName
+            Err.Clear
+            On Error GoTo Fail
+            If SameFileIdentity(targetPath, hostFull) Then
+                note = "所选文件就是当前底稿自己（路径写法不同）。不能引用当前底稿自身。"
+            Else
+                note = "目标文件与当前底稿同名，Excel 不能同时打开两个同名工作簿。" & _
+                       "请把目标文件改名后再选，或先把当前底稿另存为其它名字。"
+            End If
+        Else
+            note = "同名工作簿「" & CrossRefBaseName(targetPath) & "」已在 Excel 里打开，但路径与所选文件不同。" & _
+                   "请先关闭它，再插入底稿引用。"
+            On Error Resume Next
+            note = note & "已打开的是：" & sameNameWb.FullName & "。"
+            Err.Clear
+            On Error GoTo Fail
+            note = note & "若只是映射盘 / UNC 等别名，请改用该工作簿打开时显示的路径重新选择；" & _
+                   "若是另一份同名文件，请先关闭它再试。"
+        End If
+        RestoreHostWb hostWb
+        Exit Sub
+    End If
+    AttachLink_OpenTargetReadOnly targetPath, targetWb, openedByUs, note
+    If targetWb Is Nothing Then
+        ' 失败也要把用户放回他自己的底稿：取得目标期间 Open 可能把别的书抢成活动窗口
+        RestoreHostWb hostWb
+        Exit Sub
+    End If
+    ' 别名写法（8.3 短名 / subst / 映射盘）：Open 交回的是宿主自己 —— 绝不能当目标底稿
+    If targetWb Is hostWb Then
+        AttachLink_CloseTarget targetWb, openedByUs      ' openedByUs=False，空操作；保持同一套清理
+        Set targetWb = Nothing
+        openedByUs = False
+        note = "不能引用当前底稿自身。"
+        RestoreHostWb hostWb
+        Exit Sub
+    End If
+    sheetCount = targetWb.Worksheets.Count
+    For i = 1 To sheetCount
+        sheetList = sheetList & "  " & i & ". " & targetWb.Worksheets(i).Name & vbCrLf
+    Next i
+    Exit Sub
+Fail:
+    On Error Resume Next
+    AttachLink_CloseTarget targetWb, openedByUs
+    Set targetWb = Nothing
+    openedByUs = False
+    note = ""
+    RestoreHostWb hostWb
+End Sub
+
+' 把活动工作簿切回宿主（失败只降级为继续：hostCells 仍指向宿主里的单元格，
+' 写入不依赖活动窗口）。界面与测试钩子共用。
+Private Sub RestoreHostWb(ByVal hostWb As Object)
+    On Error Resume Next
+    If hostWb Is Nothing Then Exit Sub
+    If Not (ActiveWorkbook Is hostWb) Then hostWb.Activate
+    Err.Clear
+End Sub
+
+' 关闭临时副本 → 恢复宿主底稿 → 归档目标底稿并写入链接（界面与测试钩子共用）。
+' 顺序不可颠倒：先关副本再激活宿主，避免激活动作被副本抢回去；激活失败只降级为继续
+' （hostCells 仍指向宿主里的单元格，写入不受活动窗口影响）。summary 带「失败：」前缀=未插入。
+Public Sub CrossRefFinishInsert(ByVal hostWb As Object, ByVal hostCells As Object, ByVal targetWb As Object, _
+                                ByVal openedByUs As Boolean, ByVal targetPath As String, _
+                                ByVal targetSheet As String, ByRef summary As String)
+    On Error GoTo Fail
+    summary = ""
+    ' 只关本功能打开的只读副本；用户自己开着的那本不动
+    AttachLink_CloseTarget targetWb, openedByUs
+    If Not hostWb Is Nothing Then
+        On Error Resume Next
+        If Not (ActiveWorkbook Is hostWb) Then hostWb.Activate
+        Err.Clear
+        On Error GoTo Fail
+    End If
+    Dim cellList As Collection
+    If hostCells Is Nothing Then
+        Set cellList = FlattenSelection(Selection)
+    Else
+        Set cellList = FlattenSelection(hostCells)
+    End If
+    If cellList.Count = 0 Then
+        summary = "失败：选区内没有可放置链接的单元格。"
+        Exit Sub
+    End If
+    summary = AttachLink_InsertCrossRefCore(targetPath, targetSheet, cellList(1))
+    Exit Sub
+Fail:
+    summary = "失败：插入底稿引用未完成 - " & Err.Description
+End Sub
+
+' 测试钩子（隐藏实例经 Application.Run 调用；生产不调用）：
+' 依次走界面用的同一段 CrossRefObtainTarget / CrossRefFinishInsert（只是跳过文件与选表
+' 对话框，工作表名由测试直接给）。返回汇总文本（「失败：」前缀=未插入）。
+' 宿主以 hostCells 所在工作簿为准：测试不必先把宿主激活。
+Public Function AttachLink_TestCrossRefFlow(ByVal targetPath As String, ByVal targetSheetName As String, _
+                                            ByVal hostCells As Object) As String
+    Dim hostWb As Object, targetWb As Object, sheetList As String
+    Dim openedByUs As Boolean, note As String, summary As String
+    On Error GoTo Fail
+    If hostCells Is Nothing Then
+        AttachLink_TestCrossRefFlow = "失败：未提供目标单元格。"
+        Exit Function
+    End If
+    On Error Resume Next
+    Set hostWb = hostCells.Worksheet.Parent
+    Err.Clear
+    On Error GoTo Fail
+    If hostWb Is Nothing Then
+        AttachLink_TestCrossRefFlow = "失败：没有活动工作簿。"
+        Exit Function
+    End If
+    CrossRefObtainTarget hostWb, hostCells, targetPath, targetWb, openedByUs, sheetList, note
+    If targetWb Is Nothing Then
+        If Len(note) > 0 Then
+            AttachLink_TestCrossRefFlow = "失败：" & note
+        Else
+            AttachLink_TestCrossRefFlow = "失败：无法读取目标底稿（文件可能被锁定或格式不支持）。"
+        End If
+        Exit Function
+    End If
+    CrossRefFinishInsert hostWb, hostCells, targetWb, openedByUs, targetPath, targetSheetName, summary
+    AttachLink_TestCrossRefFlow = summary
+    Exit Function
+Fail:
+    On Error Resume Next
+    AttachLink_CloseTarget targetWb, openedByUs
+    AttachLink_TestCrossRefFlow = "失败：AttachLink_TestCrossRefFlow - " & Err.Description
+End Function
 
 ' 底稿引用核心（无对话框，供自动化直调）：把目标底稿归档入附件夹并插入带
 ' SubAddress 的链接。归档与「插入附件链接」共用同一身份判定（ArchiveFileEx）：
@@ -3019,8 +3522,15 @@ End Function
 Private Function InsertCrossRefCoreInner(ByVal targetPath As String, ByVal targetSheet As String, _
                                          ByVal targetCell As Object) As String
     On Error GoTo Fail
+    ' 宿主底稿：优先取目标单元格所属工作簿（targetCell.Worksheet.Parent）——调用时
+    ' 活动工作簿可能已被目标底稿抢走（别名写法下 Open 会把用户那本激活），
+    ' ActiveWorkbook 不再可信；取不到才退回 ActiveWorkbook。
     Dim wb As Object
-    Set wb = ActiveWorkbook
+    On Error Resume Next
+    If Not targetCell Is Nothing Then Set wb = targetCell.Worksheet.Parent
+    Err.Clear
+    On Error GoTo Fail
+    If wb Is Nothing Then Set wb = ActiveWorkbook
     If wb Is Nothing Then
         InsertCrossRefCoreInner = "失败：没有活动工作簿。"
         Exit Function
@@ -3267,6 +3777,10 @@ Private Function ArchiveMigrateCoreInner(ByVal srcDir As String) As String
     ' 2) 批量改写归档目录第一层的 Excel 底稿
     Dim scanned As Long, touched As Long, rewritten As Long
     Dim f As Object, wb As Object, n As Long, opened As Boolean
+    Dim beforeOpen As Collection
+    ' T-05：点名「被就地改写并保存」的底稿——用户得知道哪些文件已经被写盘
+    Dim inPlace As Collection
+    Set inPlace = New Collection
     For Each f In fso.GetFolder(archiveRoot).Files
         Select Case LCase$(fso.GetExtensionName(f.Name))
             Case "xls", "xlsx", "xlsm", "xlsb"
@@ -3277,25 +3791,51 @@ Private Function ArchiveMigrateCoreInner(ByVal srcDir As String) As String
         scanned = scanned + 1
         Set wb = Nothing
         opened = False
+        Set beforeOpen = Nothing
         On Error Resume Next
-        ' 已打开的（含活动工作簿）就地处理；按完整路径匹配，避免与
-        ' 其他目录中的同名工作簿（如账套原件）混淆
-        Set wb = WorkbookByPath(f.Path)
+        ' 已打开的（含活动工作簿）就地处理。先按「完整路径 + 可确认的别名写法」
+        ' （正斜杠 / 大小写 / 8.3 短名）找已打开的那一本——找得到就直接就地改写，
+        ' 不另开副本、不关闭，用户未保存的修改不受影响
+        Set wb = OpenWorkbookForPath(f.Path)
         If wb Is Nothing Then
-            Set wb = Application.Workbooks.Open(f.Path)
-            If wb Is Nothing Then
-                errs.Add f.Name & "：打开失败 - " & Err.Description
-                Err.Clear
+            ' 路径没命中不等于没打开：认不出的别名写法（映射盘 / UNC）下，Excel 可能
+            ' 交回用户已经打开的那一本，也可能交回 Nothing（实测 Excel 16.0.20625：
+            ' subst 盘符写法打开后再用真实路径 Open，返回 Nothing 且不置 Err）。
+            ' 两种都要按对象身份判定归属——opened 取快照比对的结果，是保守兜底：
+            ' 真「交回已打开的那一本」时不会把它当成自己的副本关掉
+            Set beforeOpen = AttachLink_SnapshotWorkbooks()
+            If beforeOpen Is Nothing Then
+                ' 快照不可信就不打开：否则可能把用户开着的那本当成副本关掉（丢未保存修改）
+                errs.Add f.Name & "：无法确认当前已打开的工作簿，为避免误关，已跳过。"
                 GoTo NextFile
             End If
-            opened = True
+            Err.Clear
+            Set wb = Application.Workbooks.Open(f.Path)
+            If wb Is Nothing Then
+                ' R1：Err 为空时不能只说「打开失败 - 」——真实原因是这本已用另一种
+                ' 路径写法打开、Excel 交回 Nothing 而不置 Err，用户据此可以自行处置
+                If Err.Number = 0 Then
+                    errs.Add f.Name & "：该底稿已用另一种路径写法（映射盘 / 短文件名）打开，" & _
+                             "本次未改写它的链接。请关闭它、按归档目录里的实际路径重新打开后" & _
+                             "重跑迁移，或先手工断链修复。"
+                Else
+                    errs.Add f.Name & "：打开失败 - " & Err.Description
+                    Err.Clear
+                End If
+                GoTo NextFile
+            End If
+            opened = Not AttachLink_WasOpenBefore(wb, beforeOpen)
         End If
         On Error GoTo FileFail
         n = RewriteAbsoluteAttachLinks(wb, fso)
         If n > 0 Then
+            ' 用户自己开着的那本：有改写才保存（就地改写、不关闭）
             wb.Save
             touched = touched + 1
             rewritten = rewritten + n
+            ' T-05：点名被写盘的底稿——Save 会把用户其它未保存修改一并写下去，
+            ' 用户需要知道是哪几个文件
+            If Not opened Then inPlace.Add f.Name
         End If
         If opened Then wb.Close SaveChanges:=False
         GoTo NextFile
@@ -3315,6 +3855,20 @@ NextFile:
     s = "归档迁移完成：" & vbCrLf & _
         "· 附件已移动到 " & dstDir & "（成功 " & movedCnt & " 个文件）" & vbCrLf & _
         "· 扫描底稿 " & scanned & " 个，改写链接 " & rewritten & " 处（涉及 " & touched & " 个底稿）"
+    ' T-05：点名被就地写盘的底稿——Save 会把用户其它未保存修改一并保存，
+    ' 用户需要知道哪些文件已经被写盘
+    If inPlace.Count > 0 Then
+        s = s & vbCrLf & "· 已在 Excel 里打开、已就地改写并保存："
+        For i = 1 To inPlace.Count
+            If i > 10 Then
+                s = s & "……（其余省略，共 " & inPlace.Count & " 个）"
+                Exit For
+            End If
+            If i > 1 Then s = s & "、"
+            s = s & inPlace(i)
+        Next i
+        s = s & "（这些文件的其它未保存修改也一并写入了磁盘）"
+    End If
     If errs.Count > 0 Then
         s = s & vbCrLf & "· 失败/跳过 " & errs.Count & " 项："
         For i = 1 To errs.Count
@@ -3697,8 +4251,9 @@ Public Function AttachLink_CheckUpdateCore(ByVal installerPath As String, ByVal 
         started = RunDetached(AttachLink_UpdateCommand(installerPath), 1)
     ElseIf AttachLink_IsExcelElevated() Then
         ' 2026-12-08 council D：Excel 以管理员（提权）身份运行且没有安装器副本时，不直接开浏览器——
-        ' 浏览器也会以管理员权限打开、没有任何提示。改为对话框给出发布页地址（并把地址放进剪贴板），
-        ' 提示用户到普通桌面打开；普通（非提权）Excel 行为不变
+        ' 浏览器也会以管理员权限打开、没有任何提示。改为对话框给出发布页地址，并先问是否把地址放进
+        ' 剪贴板（2026-12-09 GLM-R3：先问再写，点「是」才替换剪贴板内容），提示用户到普通桌面打开；
+        ' 普通（非提权）Excel 行为不变
         AttachLink_ElevatedWebNotice
         AttachLink_CheckUpdateCore = "发布页：" & UPDATE_RELEASES_URL
         UpdateStatusShow "Excel 正以管理员身份运行，没有直接打开发布页；发布页地址见弹出的提示"
@@ -3729,19 +4284,34 @@ Fail:
     End If
 End Function
 
-' Excel 提权运行且没有安装器副本：不开浏览器（也会以管理员权限打开），改为对话框给出发布页地址
-' 并放进剪贴板（2026-12-08 council D）。两个动作都各自容错：剪贴板写不进去就只弹地址，弹窗失败也不抛
+' Excel 提权运行且没有安装器副本：不开浏览器（也会以管理员权限打开）。先问是否把发布页地址
+' 放进剪贴板——用户剪贴板里可能刚复制了东西，替换必须先经同意（2026-12-09 评审会 GLM-R3）。
+' 点「否」到此为止、不碰剪贴板；点「是」才写，并只报写入结果。提问与真实写入在同一个过程里，
+' 测试接缝只短路「弹框 / 真实写剪贴板」这两处 I/O。两个动作都各自容错，弹窗失败也不抛。
 Private Sub AttachLink_ElevatedWebNotice()
+    Dim ans As Long
     On Error Resume Next
-    ' 剪贴板可能被别的程序占着（用户刚在单元格里复制过）：写不进去时如实说，别一律写「已放进剪贴板」
-    If AttachLink_CopyToClipboard(UPDATE_RELEASES_URL) Then
-        MsgBox "当前 Excel 以管理员身份运行，浏览器也会以管理员权限打开，这里没有直接打开发布页。" & vbCrLf & vbCrLf & _
-               "发布页地址（已放进剪贴板）：" & vbCrLf & UPDATE_RELEASES_URL & vbCrLf & vbCrLf & _
-               "建议在普通桌面打开浏览器访问发布页，查看和下载新版本。", vbInformation, "AttachLink"
+    If testElevatedAnswer = 0 Then
+        ans = MsgBox("当前 Excel 以管理员身份运行，浏览器也会以管理员权限打开，这里没有直接打开发布页。" & vbCrLf & vbCrLf & _
+                     "发布页地址：" & vbCrLf & UPDATE_RELEASES_URL & vbCrLf & vbCrLf & _
+                     "要把这个地址放进剪贴板吗？继续后会用上面的地址替换剪贴板里现有的内容。", _
+                     vbYesNo + vbQuestion, "AttachLink")
     Else
-        MsgBox "当前 Excel 以管理员身份运行，浏览器也会以管理员权限打开，这里没有直接打开发布页。" & vbCrLf & vbCrLf & _
-               "发布页地址（剪贴板正被别的程序占用，没能放进去，请手动复制）：" & vbCrLf & UPDATE_RELEASES_URL & vbCrLf & vbCrLf & _
-               "建议在普通桌面打开浏览器访问发布页，查看和下载新版本。", vbInformation, "AttachLink"
+        ans = testElevatedAnswer
+    End If
+    If ans <> vbYes Then Exit Sub
+    If testElevatedAnswer = 0 Then
+        ' 剪贴板可能被别的程序占着：写不进去时如实说，别一律写「已放进剪贴板」
+        If AttachLink_CopyToClipboard(UPDATE_RELEASES_URL) Then
+            MsgBox "发布页地址已放进剪贴板。" & vbCrLf & vbCrLf & _
+                   "建议在普通桌面打开浏览器，粘贴地址访问发布页，查看和下载新版本。", vbInformation, "AttachLink"
+        Else
+            MsgBox "剪贴板正被别的程序占用，没能放进去，请手动复制上面的地址。" & vbCrLf & vbCrLf & _
+                   "建议在普通桌面打开浏览器，粘贴地址访问发布页，查看和下载新版本。", vbInformation, "AttachLink"
+        End If
+    Else
+        ' 代答模式：只记一笔，不真的写剪贴板、不弹结果框
+        testElevatedClipWrites = testElevatedClipWrites + 1
     End If
 End Sub
 
@@ -4038,6 +4608,43 @@ End Sub
 ' 追加字节（源大小变化），验证 V11b 复制后校验以目标实际哈希登记。生产恒 0。
 Public Sub AttachLink_TestGrowAfterCopy(ByVal n As Long)
     testGrowAfterCopy = n
+End Sub
+
+' 测试钩子（仅测试脚本使用；测试 finally 里必须复位）：
+'   强制「工作簿快照不可信」——SnapshotWorkbooks 返回 Nothing，用于验证
+'   「无法确认已打开的工作簿就不打开任何文件、不关任何工作簿」这条分支。
+Public Sub AttachLink_TestSetSnapshotFail(ByVal onOff As Boolean)
+    testSnapshotFail = onOff
+End Sub
+
+' 测试钩子：快照枚举时静默跳过第 idx 本（0 = 关闭）。用于验证条数闸门：
+' 漏掉一本但没报错时快照也必须作废，否则漏掉的那本会被误判成自己打开的。
+Public Sub AttachLink_TestSetSnapshotDrop(ByVal idx As Long)
+    testSnapshotDrop = idx
+End Sub
+
+' 测试钩子：跳过「按别名找已打开工作簿」这一步（只跳别名，不跳精确路径查找）。
+' 让别名路径真的走到 Workbooks.Open，覆盖「Open 交回已打开的那一本 → 按对象身份兜底」。
+Public Sub AttachLink_TestSetSkipAlias(ByVal onOff As Boolean)
+    testSkipAlias = onOff
+End Sub
+
+' 测试钩子（仅测试脚本使用；测试 finally 里必须复位为 0）：提权发布页提示的代替回答。
+' 0 = 真弹框；vbYes / vbNo = 不弹框直接按此值回答。每次设置都把「写剪贴板」计数清零。
+Public Sub AttachLink_TestSetElevatedAnswer(ByVal answer As Long)
+    testElevatedAnswer = answer
+    testElevatedClipWrites = 0
+End Sub
+
+' 测试钩子（仅测试脚本使用）：代答为 vbYes 时「写入剪贴板」的累计次数（不真的写）。
+Public Function AttachLink_TestElevatedClipWrites() As Long
+    AttachLink_TestElevatedClipWrites = testElevatedClipWrites
+End Function
+
+' 测试钩子（仅测试脚本使用）：直接走一次提权发布页提示（真实路径要求 Excel 已提权，隐藏实例
+' 一般不是提权进程，故留此入口；走的就是界面调用的同一个过程）。
+Public Sub AttachLink_TestElevatedNotice()
+    AttachLink_ElevatedWebNotice
 End Sub
 
 ' 测试钩子（仅测试脚本使用）：V10 网页路径闸的可测入口——对给定路径文本返回
