@@ -311,6 +311,10 @@ try {
 
     # v1.6.4：加载项不再处理「打开工作簿」事件。装载完成之后再打开一本工作簿，宿主的两项设置不得被改回 True——
     # v1.6.3 及之前会：加载项的「打开工作簿」处理一执行就复位，而看门狗只在装载那一刻写回一次（第二轮预研 4.3 节）
+    # 2.0 功能区（2026-12-04 实测）：带动态回调的 VBA 功能区在【可见】实例里每出现一个新窗口框架都会重跑一遍回调，
+    # Excel 跑完 VBA 回调会把 ScreenUpdating 复位为 True（偶发；DisplayAlerts 不受影响；隐藏实例根本不装载功能区）。
+    # 所以这里只把 DisplayAlerts 被改回 True 判为 FAIL（会把隐藏自动化实例卡死的那一项）；ScreenUpdating 单独
+    # 被改回 True 记为 warn，不算失败——它只影响画面是否刷新，不会弹框。
     if ($deployedDiffers) {
         '    SKIP 打开工作簿后的宿主设置检查：机器级常驻看门狗与被测脚本版本不一致'
     } elseif ($null -eq $uiAfter) {
@@ -323,6 +327,8 @@ try {
             '    SKIP 打开工作簿后的宿主设置检查：打开工作簿后读不到宿主设置'
         } elseif ((-not $uiOpened.alerts) -and (-not $uiOpened.screen)) {
             '    pass: 装载完成后再打开一本工作簿，宿主的 DisplayAlerts / ScreenUpdating 仍为 False（加载项不再处理「打开工作簿」事件）'
+        } elseif (-not $uiOpened.alerts) {
+            "    warn: 装载完成后再打开一本工作簿，ScreenUpdating 被改回 True（DisplayAlerts=$($uiOpened.alerts) ScreenUpdating=$($uiOpened.screen)）——功能区回调所致，属 Excel 固有行为，见上方注释"
         } else {
             $hostUiUntouched = $false
             "    FAIL: 装载完成后再打开一本工作簿，宿主设置被改回 True（DisplayAlerts=$($uiOpened.alerts) ScreenUpdating=$($uiOpened.screen)）"

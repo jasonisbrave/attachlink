@@ -55,12 +55,74 @@ $taskName   = 'AttachLink Watchdog'
 $user       = "$env:USERDOMAIN\$env:USERNAME"
 $officeVersions = @('16.0', '15.0', '14.0')
 
+function Test-WatchdogCommandLine([string]$ProcName, [string]$CommandLine) {
+    # 一个进程是不是看门狗（纯函数，便于单测）。2026-12-08 以前只看「命令行里同时出现 AttachLink 和 watchdog」，
+    # 结果把恰好带着这两个词的任何 powershell.exe / wscript.exe 都算了进去（2026-12-07 22:43 误杀了编排者自己的
+    # shell，提权包装进程随之中断）。现在：
+    #   · .NET 看门狗和启动器按进程名认（AttachLink.Watchdog.exe / AttachLink.WatchdogLauncher.exe）；
+    #   · 脚本宿主（powershell.exe / wscript.exe）必须在命令行里带着看门狗脚本或启动器的路径：
+    #     <部署目录>\watchdog.ps1（启动器的 PowerShell 回退和旧 VBS 启动器都是这样调用它的）、
+    #     <部署目录>\watchdog_launcher.vbs（v1.6.3 之前的旧启动器）、scripts\watchdog.ps1（仓库里直接运行）。
+    # 2026-12-08 oracle T1：powershell.exe 分支进一步收紧——脚本路径必须紧跟在 -File（含 -f/-fi/-fil 缩写，
+    # 大小写不敏感）之后；否则 `powershell -Command "Get-Content '…\watchdog.ps1'"` 这种只是读脚本的同名
+    # 进程也会被误杀。wscript.exe 分支保持原判定不变（VBS 只会以参数形式带着启动器路径）。
+    if ([string]::IsNullOrEmpty($ProcName)) { return $false }
+    $name = [IO.Path]::GetFileName($ProcName).ToLowerInvariant()
+    if ($name -eq 'attachlink.watchdoglauncher.exe' -or $name -eq 'attachlink.watchdog.exe') { return $true }
+    if ($name -ne 'powershell.exe' -and $name -ne 'wscript.exe') { return $false }
+    if ([string]::IsNullOrEmpty($CommandLine)) { return $false }
+    if ($name -eq 'powershell.exe') {
+        return [bool]($CommandLine -imatch '-(?:f|fi|fil|file)\s+"?[^"\r\n]*?\\(?:AttachLink\\watchdog\.ps1|scripts\\watchdog\.ps1)(?:"|\s|$)')
+    }
+    return [bool]($CommandLine -imatch '\\(AttachLink\\watchdog(_launcher\.vbs|\.ps1)|scripts\\watchdog\.ps1)(["\s]|$)')
+}
+
+function Get-ProtectedProcessIds([int]$RootPid, $Procs) {
+    # 自己、自己的祖先和自己的后代进程，一律不动（纯函数：给一份进程快照即可单测）。
+    # 返回 HashSet[int]；快照里没有 RootPid 时只含它自己。
+    $byId = @{}
+    $byParent = @{}
+    foreach ($p in @($Procs)) {
+        if ($null -eq $p) { continue }
+        $id = [int]$p.ProcessId
+        $byId[$id] = $p
+        $pp = [int]$p.ParentProcessId
+        if (-not $byParent.ContainsKey($pp)) { $byParent[$pp] = New-Object System.Collections.ArrayList }
+        [void]$byParent[$pp].Add($id)
+    }
+    $set = New-Object 'System.Collections.Generic.HashSet[int]'
+    [void]$set.Add($RootPid)
+    $cur = $RootPid
+    $guard = 0
+    while ($byId.ContainsKey($cur) -and $guard -lt 64) {
+        $par = [int]$byId[$cur].ParentProcessId
+        if ($par -le 0 -or -not $byId.ContainsKey($par) -or $set.Contains($par)) { break }
+        [void]$set.Add($par)
+        $cur = $par
+        $guard++
+    }
+    $queue = New-Object System.Collections.Queue
+    $queue.Enqueue($RootPid)
+    while ($queue.Count -gt 0) {
+        $id = [int]$queue.Dequeue()
+        if ($byParent.ContainsKey($id)) {
+            foreach ($child in $byParent[$id]) {
+                if ($set.Add([int]$child)) { $queue.Enqueue([int]$child) }
+            }
+        }
+    }
+    return ,$set
+}
+
 function Get-WatchdogProcessObjects {
-    # 按命令行精确匹配看门狗进程（避免误伤其他 powershell/wscript）：看门狗的 PowerShell、启动器 exe、
-    # .NET 看门狗 exe（命令行形如 AttachLink.Watchdog.exe -XlamPath …，-like '*AttachLink*watchdog*' 对它成立）、
-    # 以及旧版部署可能留下的 wscript 启动器
-    return @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='wscript.exe' OR Name='AttachLink.WatchdogLauncher.exe' OR Name='AttachLink.Watchdog.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like '*AttachLink*watchdog*' })
+    # 真正的看门狗进程（规则见 Test-WatchdogCommandLine），并且绝不包含自己、自己的祖先和后代进程。
+    # 2026-12-08：整份进程快照只取一次，规则判断和「受保护进程」计算都交给上面两个纯函数。
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    if ($all.Count -eq 0) { return @() }
+    $protected = Get-ProtectedProcessIds -RootPid $PID -Procs $all
+    return @($all | Where-Object {
+        (Test-WatchdogCommandLine $_.Name $_.CommandLine) -and (-not $protected.Contains([int]$_.ProcessId))
+    })
 }
 
 function Stop-WatchdogProcesses {
@@ -108,6 +170,38 @@ function Test-SameUserSid([string]$InteractiveSid, [string]$ElevatedSid) {
     # 微软账户 / 域账户的名字格式不可靠）。任一侧未知 → 返回 $true（不拦，由调用方提示）。
     if (-not $InteractiveSid -or -not $ElevatedSid) { return $true }
     return ($InteractiveSid -ieq $ElevatedSid)
+}
+
+function Repair-WatchdogParentFilter([string]$ConfPath) {
+    # 2026-12-08 自愈：旧缺陷（elevated-capture.ps1 把参数整串按一个位置参数传）曾把「-Uninstall」
+    # 这类记号写进 watchdog.conf 的 ParentAllowlist=。进程名不可能以 - 开头，看到以 - 开头的词
+    # 即可断定是那批缺陷留下的残迹。升级 / 一键安装默认保留既有配置，不清理的话看门狗会按这条
+    # 白名单永不附着任何 Excel。这里只去掉以 - 开头的词：清完为空 → 删整个 conf（恢复默认不过滤）；
+    # 还有正常进程名 → 只重写 ParentAllowlist= 行，其余行原样保留。返回做了什么的说明文字，没动就返回空。
+    if (-not (Test-Path -LiteralPath $ConfPath)) { return '' }
+    try {
+        $lines = @(Get-Content -LiteralPath $ConfPath -ErrorAction Stop)
+        $idx = -1
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^\s*ParentAllowlist\s*=(.*)$') { $idx = $i; break }
+        }
+        if ($idx -lt 0) { return '' }
+        $val = $Matches[1].Trim()
+        if (-not $val) { return '' }
+        $tokens = @($val -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $bad = @($tokens | Where-Object { $_.StartsWith('-') })
+        if ($bad.Count -eq 0) { return '' }
+        $good = @($tokens | Where-Object { -not $_.StartsWith('-') })
+        if ($good.Count -eq 0) {
+            Remove-Item -LiteralPath $ConfPath -Force -ErrorAction Stop
+            return ('看门狗父进程白名单里只有无效项（' + ($bad -join ',') + '；不是进程名，是旧版参数传递缺陷的残迹），watchdog.conf 已删除，恢复默认不过滤。')
+        }
+        $lines[$idx] = 'ParentAllowlist=' + ($good -join ',')
+        Set-Content -LiteralPath $ConfPath -Value $lines -Encoding ASCII
+        return ('看门狗父进程白名单清理：去掉了无效项 ' + ($bad -join ',') + '（不是进程名，是旧版参数传递缺陷的残迹），保留 ' + ($good -join ',') + '。')
+    } catch {
+        return ''
+    }
 }
 
 function Get-MachineUninstallResidue([string]$Task, [string]$Dir,
@@ -271,6 +365,10 @@ if ($MyInvocation.InvocationName -ne '.') {
         } elseif ($ClearWatchdogParentFilter) {
             Remove-Item $confPath -Force -ErrorAction SilentlyContinue
             Write-Host '已删除看门狗父进程白名单配置（watchdog.conf），恢复默认不过滤。'
+        } else {
+            # 既没给 -WatchdogParentFilter 也没给 -Clear：清掉旧缺陷留下的「- 开头假进程名」残迹（见函数注释）
+            $healedMsg = Repair-WatchdogParentFilter $confPath
+            if ($healedMsg) { Write-Host $healedMsg }
         }
 
         # ---- 2) HKLM 受信任位置（仅该目录本身；AllowSubFolders=0 最小信任范围）----
@@ -303,7 +401,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         $reg = Register-WatchdogTask -TaskName $taskName -Action $action -Triggers @($triggerLogon, $triggerRepeat) -Principal $principal -Settings $settings -ExpectedExe $launcherPath
         if (-not $reg.Ok) {
             Write-Host ''
-            Write-Host '✗ 计划任务没能登记成预期的样子——鼎信诺环境部署失败（现在没有看门狗在运行，鼎信诺里不会出现右键菜单）。'
+            Write-Host '✗ 计划任务没能登记成预期的样子——鼎信诺环境部署失败（现在没有看门狗在运行，鼎信诺里不会出现功能区「AttachLink」选项卡）。'
             Write-Host ('  核对结果：' + $reg.Detail)
             if ($reg.Errors.Count) { Write-Host ('  系统返回：' + (($reg.Errors | Select-Object -Unique) -join '；')) }
             Write-Host '  多半是安全软件（如 360）拦截了对计划任务的修改或创建。处置：把本安装器和 C:\Program Files\AttachLink'
@@ -357,7 +455,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         Write-Host ("  看门狗引擎 : $wdEngine")
         if ($wdNetNote) { Write-Host ("  .NET 看门狗核对 : $wdNetNote") }
         Write-Host '验证：%TEMP%\AttachLinkWatchdog.log 应出现「看门狗启动」且无异常。'
-        Write-Host '完全退出并重新打开鼎信诺后生效：打开底稿约 2~4 秒内右键菜单出现。'
+        Write-Host '完全退出并重新打开鼎信诺后生效：打开底稿约 2~4 秒后功能区「AttachLink」选项卡出现（排在标签行最后）。'
     }
     else {
         # ---- 卸载：停任务 → 删任务 → 杀进程 → 清注册表（全版本）→ 删目录 → 按事实核验 ----

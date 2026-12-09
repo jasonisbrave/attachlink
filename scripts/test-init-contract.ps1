@@ -1,19 +1,23 @@
 ﻿# =====================================================================
-# AttachLink 初始化契约回归（v1.6.4）
+# AttachLink 初始化契约回归（v1.9.3）
 # ---------------------------------------------------------------------
 # 对象：src\AttachLink.ThisWorkbook.vba、src\AttachLink.bas 与 dist\AttachLink.xlam
 #      （dist 必须是这份源码构建出来的：版本号从源码读出，再与产物对账）
 # 契约（开发交接 3.3 第 15 条）：
 #   1. 加载项没有 Workbook_Open，也不处理「打开工作簿」事件；应用事件只有右键与保存前两条
-#   2. Workbooks.Open 打开加载项不隐式初始化：菜单不在位，宿主的 DisplayAlerts / ScreenUpdating 不被复位
-#   3. 显式 AttachLink_Initialize 之后：菜单在位、SelfTest 为真、版本可读、应用事件已绑定
+#      （2026-12-04 实测：「切换工作簿」「窗口激活」「新建工作簿」「保存之后」这类事件的处理一执行——
+#        哪怕处理体是空的——Excel 同样会把宿主两项设置复位为 True，所以 2.0 功能区也不监听它们，见 A9）
+#   2. Workbooks.Open 打开加载项不隐式初始化：在位标记不在位，宿主的 DisplayAlerts / ScreenUpdating 不被复位
+#   3. 显式 AttachLink_Initialize 之后：在位标记在位（2.0 起右键菜单已取消，Cell 命令栏上只留一个用户看不见的
+#      看门狗在位标记，见 RegisterBeacon）、SelfTest 为真、版本可读、应用事件已绑定
 #   4. 以上与装载时的事件开关无关；此后新建、打开别的工作簿，宿主两项设置不再被改回 True
-#   5. 关闭全部工作簿再开一本：菜单仍在；被外部删除后，右键自愈用的 EnsureMenu 能把它补回
+#   5. 关闭全部工作簿再开一本：标记仍在；被外部删除后，重新调用 AttachLink_Initialize 能把它补回
+#      （看门狗每轮就是这么做的；右键不再补挂菜单）
 # 段落：
 #   A. 静态断言（读源码，不启动 Excel）
 #   B. 隐藏实例，装载时事件开启
 #   C. 隐藏实例，装载与初始化时事件关闭，之后打开事件
-# 真实的右键接线与快捷键无法经对象模型触发，由可见实例上的验证覆盖（维护者操作）。
+# 功能区的真实点击与快捷键无法经对象模型触发，由可见实例上的验证覆盖（维护者操作）。
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-init-contract.ps1
 # 期望末行 RESULT: PASS；退出码 0 = 通过，1 = 有失败
 # 红线：只结束自己拉起的实例；只删除带 AttachLinkCtx 标签的控件（产品自建的控件是临时的，不进命令栏缓存）。
@@ -39,7 +43,7 @@ function Release-Com($obj) {
 Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class AttachLinkInitPid { [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid); }'
 
 function Test-Menu($app) {
-    # 右键菜单 Tag 是否在位。集合与条目逐个释放，不留给 GC
+    # 看门狗在位标记（Cell 命令栏上带 AttachLinkCtx 标签的控件）是否在位。集合与条目逐个释放，不留给 GC
     $found = $false
     $bars = $null; $bar = $null; $ctrls = $null
     try {
@@ -55,8 +59,30 @@ function Test-Menu($app) {
     } finally { Release-Com $ctrls; Release-Com $bar; Release-Com $bars }
     return $found
 }
+function Test-BeaconHidden($app) {
+    # 在位标记必须用户看不见：所有带标签的控件都不可见、没有 OnAction，才返回 $true
+    $ok = $false
+    $bars = $null; $bar = $null; $ctrls = $null
+    try {
+        $bars = $app.CommandBars
+        $bar = $bars.Item('Cell')
+        $ctrls = $bar.Controls
+        $n = [int]$ctrls.Count
+        $ok = $true
+        for ($i = 1; $i -le $n; $i++) {
+            $ctrl = $null
+            try {
+                $ctrl = $ctrls.Item($i)
+                if ([string]$ctrl.Tag -eq 'AttachLinkCtx') {
+                    if ([bool]$ctrl.Visible -or ([string]$ctrl.OnAction -ne '')) { $ok = $false }
+                }
+            } finally { Release-Com $ctrl }
+        }
+    } finally { Release-Com $ctrls; Release-Com $bar; Release-Com $bars }
+    return $ok
+}
 function Remove-MenuTagControls($app) {
-    # 删除右键菜单上所有带 AttachLinkCtx 标签的控件；集合与条目逐个释放
+    # 删除 Cell 命令栏上所有带 AttachLinkCtx 标签的控件；集合与条目逐个释放
     $bars = $null; $bar = $null; $ctrls = $null
     try {
         $bars = $app.CommandBars
@@ -143,15 +169,16 @@ function Invoke-Contract([bool]$EventsAtLoad, [string]$Tag) {
         [void][AttachLinkInitPid]::GetWindowThreadProcessId([IntPtr]$xl.Hwnd, [ref]$procId)
         $guard = Start-Guard $procId 150
         $menuAtStart = Test-Menu $xl
-        if ($menuAtStart) { Write-Host "    注意：$Tag 实例一创建菜单就在位（命令栏缓存残留），「打开不隐式初始化」这一条没有判别力" }
+        if ($menuAtStart) { Write-Host "    注意：$Tag 实例一创建在位标记就在位（命令栏缓存残留），「打开不隐式初始化」这一条没有判别力" }
 
         $null = $xl.Workbooks.Open($xlam)
         Test-HostUiOff (Read-HostUiState $xl) "$Tag 打开加载项后宿主两项设置仍为 False（装载那一刻不再复位）"
-        if (-not $menuAtStart) { Check (-not (Test-Menu $xl)) "$Tag 打开加载项不隐式初始化：菜单不在位" }
+        if (-not $menuAtStart) { Check (-not (Test-Menu $xl)) "$Tag 打开加载项不隐式初始化：在位标记不在位" }
 
         $null = $xl.Run('AttachLink_Initialize')
         $xl.EnableEvents = $true
-        Check (Test-Menu $xl) "$Tag 显式初始化后菜单在位"
+        Check (Test-Menu $xl) "$Tag 显式初始化后在位标记在位"
+        Check (Test-BeaconHidden $xl) "$Tag 在位标记用户看不见（不可见、没有 OnAction）"
         Check ($xl.Run('AttachLink_SelfTest') -eq $true) "$Tag SelfTest 为真"
         $ver = [string]$xl.Run('AttachLink_GetVersion')
         Check ($ver -eq $script:expectVer) ('{0} 版本 = {1}（实际 {2}）' -f $Tag, $script:expectVer, $ver)
@@ -208,11 +235,11 @@ function Invoke-Contract([bool]$EventsAtLoad, [string]$Tag) {
         $wb = $wbs.Add()
         $ws = $wb.Worksheets.Item(1)
         $wb.SaveAs((Join-Path $proj 'again.xlsx'), 51)
-        Check (Test-Menu $xl) "$Tag 关闭全部工作簿再开一本：菜单仍在位"
+        Check (Test-Menu $xl) "$Tag 关闭全部工作簿再开一本：在位标记仍在位"
         Remove-MenuTagControls $xl
-        Check (-not (Test-Menu $xl)) "$Tag 外部删除菜单控件后菜单不在位"
-        $null = $xl.Run('AttachLink_EnsureMenu')
-        Check (Test-Menu $xl) "$Tag EnsureMenu（右键自愈用的过程）把菜单补回"
+        Check (-not (Test-Menu $xl)) "$Tag 外部删除在位标记后它不在位"
+        $null = $xl.Run('AttachLink_Initialize')
+        Check ((Test-Menu $xl) -and (Test-BeaconHidden $xl)) "$Tag 重新调用 AttachLink_Initialize 把在位标记补回（看门狗每轮就是这么做的）"
         Test-HostUiOff (Read-HostUiState $xl) "$Tag 全部步骤之后宿主两项设置仍为 False"
     } catch {
         Check $false ("$Tag 执行异常: " + $_.Exception.Message.Split("`n")[0])
@@ -240,16 +267,19 @@ if ((Test-Path -LiteralPath $srcTw) -and (Test-Path -LiteralPath $srcBas) -and (
 $handlers = @([regex]::Matches($tw, '(?m)^\s*Private Sub (app_\w+)\(') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
 Check (@([regex]::Matches($tw, '(?m)^\s*(Public |Private )?Sub Workbook_Open\s*\(')).Count -eq 0) 'A1 ThisWorkbook 没有 Workbook_Open'
 Check (@($handlers | Where-Object { $_ -eq 'app_WorkbookOpen' }).Count -eq 0) 'A2 不处理「打开工作簿」事件（没有 app_WorkbookOpen）'
-Check (($handlers -join ',') -eq 'app_SheetBeforeRightClick,app_WorkbookBeforeSave') ('A3 应用事件只有右键与保存前两条（实际：' + ($handlers -join ',') + '）')
+Check (($handlers -join ',') -eq 'app_SheetBeforeRightClick,app_WorkbookBeforeSave') ('A3 应用事件只有右键、保存前两条（实际：' + ($handlers -join ',') + '）')
+$resetting = @($handlers | Where-Object { $_ -match '^app_(WorkbookActivate|WindowActivate|WorkbookDeactivate|WorkbookOpen|NewWorkbook|WorkbookAfterSave)$' })
+Check ($resetting.Count -eq 0) ('A9 不处理会复位宿主设置的「切换 / 激活 / 新建 / 保存之后」事件（实际多出：' + ($resetting -join ',') + '）')
 $bindBody = Get-ProcBody $tw 'AttachLink_BindEvents'
 Check ($null -ne $bindBody -and $bindBody.Contains('Set app = Application') -and -not $bindBody.Contains('On Error')) 'A4 AttachLink_BindEvents：过程体是 Set app = Application，不吞错误'
 Check (@([regex]::Matches($tw, '(?m)^\s*Public Sub AttachLink_BindEvents\s*\(')).Count -eq 1) 'A4 AttachLink_BindEvents 是 Public（标准模块要调用它）'
 $initBody = Get-ProcBody $bas 'AttachLink_Initialize'
-Check ($null -ne $initBody -and $initBody.Contains('ThisWorkbook.AttachLink_BindEvents') -and $initBody.IndexOf('ThisWorkbook.AttachLink_BindEvents') -lt $initBody.IndexOf('RegisterMenu True')) 'A5 AttachLink_Initialize 先挂应用事件（带 ThisWorkbook 对象名）、再注册菜单'
+Check ($null -ne $initBody -and $initBody.Contains('ThisWorkbook.AttachLink_BindEvents') -and $initBody.IndexOf('ThisWorkbook.AttachLink_BindEvents') -lt $initBody.IndexOf('RegisterBeacon True')) 'A5 AttachLink_Initialize 先挂应用事件（带 ThisWorkbook 对象名）、再放看门狗在位标记'
+Check ($bas -notmatch '(?m)^\s*(Public |Private )?Sub (RegisterMenu|AttachLink_EnsureMenu)\b') 'A10 右键菜单已取消：源码不再声明 RegisterMenu / AttachLink_EnsureMenu'
 $autoBody = Get-ProcBody $bas 'Auto_Open'
 Check ($null -ne $autoBody -and $autoBody.Contains('AttachLink_Initialize')) 'A6 Auto_Open 仍调用 AttachLink_Initialize（交互式启动的入口）'
 $rcBody = Get-ProcBody $tw 'app_SheetBeforeRightClick'
-Check ($null -ne $rcBody -and $rcBody.Contains('AttachLink_EnsureMenu') -and $rcBody.Contains('AttachLink_NotifyNormalizeFailure')) 'A7 右键处理：补回菜单 + 归一化失败提醒（原「打开时提醒」改到这里）'
+Check ($null -ne $rcBody -and (-not $rcBody.Contains('AttachLink_EnsureMenu')) -and $rcBody.Contains('AttachLink_NotifyNormalizeFailure')) 'A7 右键处理：只做归一化失败提醒，不再补挂菜单（2.0 右键菜单已取消）'
 $verMatch = [regex]::Match($bas, 'ATTACHLINK_VERSION As String = "([0-9.]+)"')
 $script:expectVer = $verMatch.Groups[1].Value
 Check ($script:expectVer -ne '') 'A8 源码里的版本常量可读'

@@ -392,6 +392,21 @@ try {
     # 只读核验：注入的注册表值原样未动
     Check ((Get-ItemProperty -LiteralPath "$officeRoot\16.0\Excel\Options").OPEN1 -eq '"AttachLink.xlam"') 'G1 只读：OPEN 值运行后原样'
 
+    # --- 场景 1a-1（2026-12-08）：watchdog.conf 白名单里有以 - 开头的词（旧版提权传参缺陷写进去的
+    #     「-Uninstall」残迹）→ machine.conf warn，说明不是进程名、看门狗不会附着任何 Excel、一键安装可自动修复
+    [IO.File]::WriteAllText("$machineDir\watchdog.conf", "ParentAllowlist=-Uninstall`r`n", [Text.UTF8Encoding]::new($false))
+    $out1b = @(& powershell -NoProfile -ExecutionPolicy Bypass -File $hcPath `
+        -LogPath $gLog -PayloadDir $payloadDir -OfficeRootKey $officeRoot `
+        -TaskName 'AttachLinkHealthTest-NoSuchTask' -MachineDir $machineDir)
+    $p1b = Parse-HcOutput $out1b
+    $confItem1b = @($p1b.Items | Where-Object { $_.Id -eq 'machine.conf' } | Select-Object -First 1)
+    Check ($confItem1b.Count -eq 1 -and $confItem1b[0].Status -eq 'warn') 'G1-1a-1 machine.conf：白名单含 -Uninstall → warn'
+    Check ($confItem1b[0].Message.Contains('-Uninstall') -and $confItem1b[0].Message.Contains('不是进程名') -and $confItem1b[0].Message.Contains('不会附着任何 Excel') -and $confItem1b[0].Message.Contains('一键安装')) ('G1-1a-1 machine.conf：warn 文案三点齐全（不是进程名 / 不附着 / 一键安装可修）；实际 ' + $confItem1b[0].Message)
+    $confHint1b = if ($p1b.Hints.ContainsKey('machine.conf')) { $p1b.Hints['machine.conf'] } else { '' }
+    Check ($confHint1b.Contains('一键安装')) 'G1-1a-1 machine.conf：HCHINT 提示重新一键安装'
+    # 恢复正常白名单，后续场景不受影响
+    [IO.File]::WriteAllText("$machineDir\watchdog.conf", "ParentAllowlist=sjp7.exe`r`n", [Text.UTF8Encoding]::new($false))
+
     # --- 场景 1a-2（2026-11-30 现场）：安装器日志里只有健康检查自己上一轮的那句「…没有 [结果] 行…」，
     #     不能被当成「最近结论」逐次嵌套；只认行首 [结果] ---
     $origSetupLog = [IO.File]::ReadAllText("$g\AttachLinkSetup.log")

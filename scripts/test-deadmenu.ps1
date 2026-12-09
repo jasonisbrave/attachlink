@@ -18,6 +18,18 @@
 # v1.6.2 起常驻看门狗不再附着隐藏实例：装载改由本脚本自己启动的被测看门狗完成（带 -AttachHiddenInstances 回到
 # 旧规则，独立日志）；下文所说「看门狗日志」自闸检查之后均指这份独立日志，常驻看门狗的主日志只用于运行前的闸。
 #
+# 2.0（2026-12-04）：单元格右键菜单已取消，Cell 命令栏上只剩看门狗用的「在位标记」（带 AttachLinkCtx 标签、无标题、
+#   不可见、没有 OnAction，见 src\AttachLink.bas 的 RegisterBeacon）。因此「一级菜单恰好是 5 个正式项」改为
+#   「带标签的控件恰 1 个、是在位标记」；收尾清理改按「是不是在位标记」识别占位控件（Test-IsBeacon）。本脚本针对
+#   本机已安装的副本运行：装上 2.0 之前，这一步仍会失败（已安装的副本还是五项菜单）。
+#   注：2026-12-04 已在本机对着已安装的 2.0 构建（AttachLink.xlam SHA-256 前 16 位 32B4D2610443D055）复跑：
+#       .NET 版（-WatchdogExe dist\AttachLink.Watchdog.exe）与 PowerShell 版被测看门狗各 9 项通过、RESULT: PASS。
+#   存活口径（2026-12-04）：「运行前没有 Excel」改为「运行前没有【存活】的 Excel」——WorkingSet64 > 1MB 才算存活，与
+#   scripts\setup.ps1、build\install.ps1 的口径一致。理由：本机常驻 5 个「墓碑」进程（已退出但被别的进程句柄持有的
+#   EXCEL.EXE 残影：工作集只有几十 KB、没有命令行、结束不掉也不该结束），按「存在 EXCEL.EXE」判定会让本脚本永远拒绝执行；
+#   墓碑不可能持有命令栏、也不是用户的实例，不计入。被忽略的墓碑会在前置检查里按进程号列出来，便于人工核对；收尾处
+#   「运行结束后仍有 EXCEL.EXE 在运行」的提示用同一口径。
+#
 # ■ 本脚本是「任何测试 / 探针都不得创建非临时的 AttachLinkCtx 控件」这条红线（开发交接 3.3 第 9 条与
 #   3.5 节）的【唯一受控例外】——它测的就是非临时残留；换成临时控件，第 ④ 步的断言就没有判别力
 #   （临时控件本来就不会进缓存，2026-11-26 实测）。受控措施：
@@ -33,7 +45,7 @@
 #       换 .NET 版被测看门狗：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-deadmenu.ps1 -WatchdogExe dist\AttachLink.Watchdog.exe
 # 期望末行：RESULT: PASS
 # 前置：机器级常驻看门狗与被测脚本同版（哈希一致，否则 SKIP——版本不一致时它会对同一实例做自己的动作，
-#       结果无法归因）；看门狗日志在刷新；运行前没有 EXCEL.EXE。
+#       结果无法归因）；看门狗日志在刷新；运行前没有【存活】的 Excel（存活口径见下面「2.0」注）。
 # 可选参数：-AssumeSameVersion  跳过同版检查（仅在常驻看门狗已暂停、单独验证工作区版本时使用）；
 #           -WaitSeconds <秒>  等看门狗处理的上限（默认 30）；
 #           -WatchdogExe <路径>  用该可执行文件当被测看门狗（相对路径按仓库根解析；给 dist\AttachLink.Watchdog.exe
@@ -121,10 +133,42 @@ function Remove-TaggedControls($app) {
     } finally { Release-Com $ctrl; Release-Com $h.ctrls; Release-Com $h.bar; Release-Com $h.bars }
     return $removed
 }
-function Remove-PlaceholderControls($app, [string[]]$keepCaptions) {
-    # 收尾清理：从外部删除「带 AttachLinkCtx 标签、但标题不是正式菜单项」的一级控件——即测试放入的占位控件
-    #（无论它的标题是否设置成功；正式菜单项的标题见 $keepCaptions）。删除后再数一遍，返回 @{ removed = n; left = m }。
-    # 读不到时抛异常（调用方按「无法确认」处理）。
+function Test-IsBeacon($ctrl) {
+    # 是不是 2.0 的「在位标记」：带标签、不可见、没有标题、没有 OnAction。任何一项读不到都按「不是」处理
+    #（宁可多删一个，也不能把测试放进来的占位控件当成在位标记留下——它会被写进命令栏缓存）
+    try {
+        if ([string]$ctrl.Tag -ne 'AttachLinkCtx') { return $false }
+        if ([bool]$ctrl.Visible) { return $false }
+        if ([string]$ctrl.Caption -ne '') { return $false }
+        if ([string]$ctrl.OnAction -ne '') { return $false }
+        return $true
+    } catch { return $false }
+}
+function Test-TaggedAllBeacon($app) {
+    # Cell 命令栏上所有带 AttachLinkCtx 标签的一级控件都是在位标记（用户看不见）。读不到时抛异常
+    $okAll = $true
+    $h = Get-CellControls $app
+    $ctrl = $null
+    try {
+        $n = [int]$h.ctrls.Count
+        for ($i = 1; $i -le $n; $i++) {
+            $ctrl = $null
+            try {
+                $ctrl = $h.ctrls.Item($i)
+                $tag = $ctrl.Tag
+                if ($null -eq $tag) { throw ('控件 Tag 读不到（宿主繁忙），下标 ' + $i) }
+                if ($tag -eq 'AttachLinkCtx' -and -not (Test-IsBeacon $ctrl)) { $okAll = $false }
+            } finally { Release-Com $ctrl }
+        }
+    } finally { Release-Com $ctrl; Release-Com $h.ctrls; Release-Com $h.bar; Release-Com $h.bars }
+    return $okAll
+}
+function Remove-PlaceholderControls($app) {
+    # 收尾清理：从外部删除「带 AttachLinkCtx 标签、但不是在位标记」的一级控件——即测试放入的占位控件
+    #（无论它的标题、可见性是否设置成功；2.0 的在位标记没有标题、不可见、没有 OnAction，见 Test-IsBeacon）。
+    # 删除后再数一遍，返回 @{ removed = n; left = m }。读不到时抛异常（调用方按「无法确认」处理）。
+    # 2.0 之前这里按「标题是不是正式菜单项」区分；现在占位控件和在位标记都没有标题，改按可见性区分：
+    # 新放入的控件默认可见，在位标记不可见。
     $removed = 0; $left = 0
     $h = Get-CellControls $app
     $ctrl = $null
@@ -136,7 +180,7 @@ function Remove-PlaceholderControls($app, [string[]]$keepCaptions) {
                 $ctrl = $h.ctrls.Item($i)
                 $tag = $ctrl.Tag
                 if ($null -eq $tag) { throw ('控件 Tag 读不到（宿主繁忙），下标 ' + $i) }
-                if ($tag -eq 'AttachLinkCtx' -and ($keepCaptions -notcontains ([string]$ctrl.Caption))) { [void]$ctrl.Delete(); $removed++ }
+                if ($tag -eq 'AttachLinkCtx' -and -not (Test-IsBeacon $ctrl)) { [void]$ctrl.Delete(); $removed++ }
             } finally { Release-Com $ctrl }
         }
         $n2 = [int]$h.ctrls.Count
@@ -146,7 +190,7 @@ function Remove-PlaceholderControls($app, [string[]]$keepCaptions) {
                 $ctrl = $h.ctrls.Item($i)
                 $tag2 = $ctrl.Tag
                 if ($null -eq $tag2) { throw ('控件 Tag 读不到（宿主繁忙），下标 ' + $i) }
-                if ($tag2 -eq 'AttachLinkCtx' -and ($keepCaptions -notcontains ([string]$ctrl.Caption))) { $left++ }
+                if ($tag2 -eq 'AttachLinkCtx' -and -not (Test-IsBeacon $ctrl)) { $left++ }
             } finally { Release-Com $ctrl }
         }
     } finally { Release-Com $ctrl; Release-Com $h.ctrls; Release-Com $h.bar; Release-Com $h.bars }
@@ -272,12 +316,20 @@ if (-not (Test-Path $wdLog)) { Say ('SKIP: 看门狗日志不存在（' + $wdLog
 if (((Get-Date) - (Get-Item $wdLog).LastWriteTime).TotalSeconds -gt 90) {
     Say 'SKIP: 看门狗日志超过 90 秒未刷新，看门狗可能没有在运行'; Say 'RESULT: SKIP'; exit 0
 }
-$runningExcel = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue)
+# 存活口径与 scripts\setup.ps1、build\install.ps1 一致：WorkingSet64 > 1MB 才算存活；已退出但被句柄持有的墓碑残影
+# （工作集趋零）不算——理由见文件头「存活口径」。墓碑按进程号列出备查，不计入。
+$excelAll = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue)
+$tombstones = @($excelAll | Where-Object { -not ($_.WorkingSet64 -gt 1MB) })
+if ($tombstones.Count -gt 0) {
+    Say ('    （前置）忽略墓碑残影 {0} 个（工作集不超过 1MB，不计入存活）: pid={1}' -f $tombstones.Count, (($tombstones | ForEach-Object { $_.Id }) -join ', '))
+}
+$runningExcel = @($excelAll | Where-Object { $_.WorkingSet64 -gt 1MB })
 if ($runningExcel.Count -gt 0) {
-    Say 'FAIL 前置：运行前已有 EXCEL.EXE 在运行，为避免误伤用户的实例不执行：'
+    Say 'FAIL 前置：运行前已有存活的 EXCEL.EXE 在运行，为避免误伤用户的实例不执行：'
     $runningExcel | ForEach-Object { Say ('    pid=' + $_.Id + '  ' + $_.MainWindowTitle) }
     $script:ok = $false
 }
+Say ('被测的可信副本（-XlamPath）: ' + $trustedXlam)   # 机器级 C:\Program Files\AttachLink\AttachLink.xlam 优先，不存在才用用户级 %APPDATA%\Microsoft\AddIns\AttachLink.xlam
 
 # ---- 启动被测看门狗（v1.6.2 起常驻看门狗不再附着隐藏实例，装载由它完成）----
 # 带 -AttachHiddenInstances（回归开关，隐藏实例照旧附着——本测试的实例就是隐藏的，且靠它有一个周期的宽限
@@ -302,7 +354,9 @@ while (-not (Test-Path $wdLog) -and (Get-Date) -lt $logWaitUntil) { Start-Sleep 
 if (-not (Test-Path $wdLog)) { Check $false ('被测看门狗的独立日志 10 秒内未出现（' + $wdLog + '），后续等待必然失败') }
 
 $placeholder = 'AttachLink 死菜单占位（仅测试）'
-$expectedTop = @('插入附件链接（可多选）', '插入文件夹引用', '插入底稿引用', '归档（Re-Filing）', '附件管理')
+# 2.0 起单元格右键菜单已取消：装载并初始化之后，Cell 命令栏上带 AttachLinkCtx 标签的控件只有看门狗用的
+# 「在位标记」一个——没有标题、不可见、没有 OnAction。所以「一级菜单恰为 5 项」改为「带标签的控件恰 1 个、无标题」
+$expectedTop = @('')
 
 function Invoke-Attempt([int]$n) {
     # 结论写入 $script:verdict：PASS / RACE（看门狗抢在占位控件之前完成装载，时序未命中）/ FAIL。本函数不向管道输出任何对象
@@ -368,10 +422,11 @@ function Invoke-Attempt([int]$n) {
         $loadedPath = Get-SessionLoadedPath $inst.wbs
         Check ($loadedPath -and ($loadedPath -ieq $trustedXlam)) ('第 {0} 次：在位副本就是配置路径（{1}）' -f $n, $loadedPath)
         $caps = @(Get-TaggedTop $inst.app)
-        Say ('    一级菜单: ' + ($caps -join ' | '))
-        $same = ($caps.Count -eq $expectedTop.Count)
-        if ($same) { for ($i = 0; $i -lt $expectedTop.Count; $i++) { if ($caps[$i] -ne $expectedTop[$i]) { $same = $false } } }
-        Check $same ('第 {0} 次：占位控件已被正式菜单替换（一级 5 项、顺序正确、无占位标题、无重复）' -f $n)
+        $capShow = @($caps | ForEach-Object { if ($_ -eq '') { '<在位标记：无标题>' } else { $_ } })
+        Say ('    带标签的一级控件: ' + ($capShow -join ' | '))
+        $same = ($caps.Count -eq 1 -and $caps[0] -eq $expectedTop[0])
+        if ($same) { Check (Test-TaggedAllBeacon $inst.app) ('第 {0} 次：在位标记用户看不见（不可见、没有 OnAction）' -f $n) }
+        Check $same ('第 {0} 次：占位控件已被在位标记替换（带标签的控件恰 1 个、无标题、无占位标题、无重复）' -f $n)
         if ($same) { $script:verdict = 'PASS' }
     } finally {
         if ($null -ne $inst) {
@@ -387,7 +442,7 @@ function Invoke-Attempt([int]$n) {
                     # 正常路径上占位控件已被看门狗从外部删除；时序未命中 / 看门狗没有处理时它还在——
                     # 必须先从外部删掉再正常退出，不得把它写进命令栏缓存
                     try {
-                        $cleaned = Remove-PlaceholderControls $inst.app $expectedTop
+                        $cleaned = Remove-PlaceholderControls $inst.app
                         if ($cleaned.removed -gt 0) { Say ('    （收尾）从外部删除了仍在校的占位控件 {0} 个' -f $cleaned.removed) }
                         if ($cleaned.left -gt 0) {
                             $mustKill = $true
@@ -458,6 +513,6 @@ if ($testWd -and -not $testWd.HasExited) {
 }
 if ($ok) { Remove-Item $testWdLog -Force -ErrorAction SilentlyContinue }   # PASS 才删日志；FAIL 时留在 %TEMP% 供排查
 
-$leftExcel = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue)
-if ($leftExcel.Count -gt 0) { Say ('留意：运行结束后仍有 EXCEL.EXE 在运行: ' + (($leftExcel | ForEach-Object { $_.Id }) -join ', ') + '（未处理。本脚本只按自己记录的进程号结束自己拉起的实例，不会结束其它 Excel；请确认这些是否为本测试遗留）') }
+$leftExcel = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | Where-Object { $_.WorkingSet64 -gt 1MB })   # 存活口径同前置检查：墓碑残影不算
+if ($leftExcel.Count -gt 0) { Say ('留意：运行结束后仍有存活的 EXCEL.EXE 在运行: ' + (($leftExcel | ForEach-Object { $_.Id }) -join ', ') + '（未处理。本脚本只按自己记录的进程号结束自己拉起的实例，不会结束其它 Excel；请确认这些是否为本测试遗留）') }
 if ($ok) { Say 'RESULT: PASS'; exit 0 } else { Say 'RESULT: FAIL'; exit 1 }

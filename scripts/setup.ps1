@@ -19,9 +19,23 @@ $distXlam = Join-Path $root 'dist\AttachLink.xlam'
 $preXlam  = Join-Path $env:APPDATA 'Microsoft\AddIns\AttachLink.xlam'
 
 function Get-BlockingExcelProcesses {
-    # 存活的 Excel（WorkingSet64 > 1MB，过滤已退出但被句柄持有的墓碑残影）
-    return @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue |
-        Where-Object { $_.WorkingSet64 -gt 1MB })
+    # 存活的 Excel / WPS 文档窗口进程：还有线程的才算。已退出的 Excel 残影没有线程，而它的
+    # WorkingSet64 可能还是退出前的陈旧值，不能当判据（2026-12-08 卸载退出确认踩过，见 build\install.ps1
+    # 的 Get-ProcessThreadCount）。
+    # WPS 一并算（2026-12-08 评审会 A）：WPS 里启用过 AttachLink（或手动打开过）时，WPS 表格会
+    # 加载库目录副本并占用文件，只关 Excel 不够；WPS 启动本身不加载它（2026-12-08 实测）。
+    # 整合模式的 WPS 跑在 wps.exe 里（et.exe 是独立模式的表格，wpp.exe 是独立模式的演示）。
+    # 只把「有主窗口」的 WPS 进程算数（2026-12-08 用户实测）：装了 WPS 的电脑登录后，
+    # wpscloudsvr 会常驻拉起两个后台 wps.exe 加载项宿主（命令行 Run -Entry=…，
+    # MainWindowHandle = 0，没有文档窗口、也不加载 AttachLink）；按进程名一律算会让
+    # 静默安装（/install-all、/update 交接）每次都以退出码 2 失败。判据只有一条：
+    # MainWindowHandle 是否为 0。Excel 保持按名字判定（自动化 / 隐藏实例同样会占用文件）。
+    # -ProcessSource 可注入桩进程列表（scripts\test-precheck.ps1），默认取本机进程表。
+    param([scriptblock]$ProcessSource = { Get-Process -Name EXCEL, et, wps, wpp -ErrorAction SilentlyContinue })
+    $list = @(& $ProcessSource | Where-Object { $_.Threads.Count -gt 0 })
+    $excel = @($list | Where-Object { $_.Name -eq 'EXCEL' })
+    $wpsDoc = @($list | Where-Object { $_.Name -ne 'EXCEL' -and $_.MainWindowHandle -ne 0 })
+    return @($excel + $wpsDoc)
 }
 function Test-AddInFileLocked([string]$Path) {
     # 加载项文件被占用判定：以「拒绝一切共享」的方式尝试打开——共享冲突或其它 IO 异常都算占用；
@@ -53,19 +67,20 @@ if ($Uninstall) {
 Write-Host '==================================================='
 
 if (-not $Uninstall) {
-    # ---- 1. Excel 运行检查 ----
+    # ---- 1. Excel / WPS 运行检查 ----
     while ($true) {
-        $xl = Get-Process -Name EXCEL -ErrorAction SilentlyContinue |
-            Where-Object { $_.WorkingSet64 -gt 1MB }   # 过滤墓碑进程（已退出但被句柄持有的残影，内存趋零）——2026-11-21 实测误报修复
+        $xl = @(Get-BlockingExcelProcesses)
         if (-not $xl) { break }
         if ($NonInteractive) {
-            Write-Host '>> 错误：检测到 Excel 正在运行。请先关闭所有 Excel（含鼎信诺）后重试。'
+            Write-Host '>> 错误：检测到 Excel 或 WPS 正在运行（WPS 表格、文字、演示都算）。请先关闭所有 Excel（含鼎信诺）与 WPS 后重试。'
             exit 2
         }
         Write-Host ''
-        Write-Host '>> 检测到 Excel 正在运行，安装前需要先关闭 Excel（否则文件会被占用）。'
-        Write-Host '   （提示：如有其他软件在后台调用 Excel 无法关闭，可输入 S 跳过检查）'
-        $ans = (Read-Host '   关闭所有 Excel 后直接回车继续；输入 S 跳过检查；输入 Q 退出').Trim().ToUpper()
+        Write-Host '>> 检测到 Excel / WPS 正在运行，安装前需要先关闭。'
+        Write-Host '   · Excel：开着就会占用要替换的文件，必须关闭（含鼎信诺）。'
+        Write-Host '   · WPS：WPS 里如果启用过 AttachLink，会占用要替换的文件；请关闭 WPS 后重试。'
+        Write-Host '   （提示：如有其他软件在后台调用 Excel 无法关闭，或确认 WPS 没有启用 AttachLink，可输入 S 跳过检查）'
+        $ans = (Read-Host '   关闭所有 Excel 与 WPS（表格、文字、演示）后直接回车继续；输入 S 跳过检查；输入 Q 退出').Trim().ToUpper()
         if ($ans -eq 'Q') { Write-Host '已取消安装。'; exit 1 }
         if ($ans -eq 'S') { break }
     }
@@ -100,7 +115,7 @@ if (-not $Uninstall) {
     Write-Host '==================================================='
     Write-Host '  安装完成！'
     Write-Host '  1. 完全退出并重新打开 Excel'
-    Write-Host '  2. 在任意单元格上点右键，应能看到「插入附件链接（可多选）」'
+    Write-Host '  2. 顶部功能区应出现「AttachLink」选项卡（在标签行最后）；点「附件链接」可插入'
     Write-Host '  -------------------------------------------------'
     Write-Host '  【用安装器的同事】点「一键安装」会自动完成下一步（部署鼎信诺环境）。'
     Write-Host '  【用脚本安装、且需要在本机以管理员运行的鼎信诺里编制底稿的同事】还需一步：'
@@ -121,17 +136,17 @@ else {
         if ($liveXlPre.Count -eq 0 -and -not $fileLocked) { break }
         $reason = @()
         if ($liveXlPre.Count -gt 0) {
-            $reason += ('检测到 Excel 正在运行（pid ' + (($liveXlPre | ForEach-Object { $_.Id }) -join '、') + '）')
+            $reason += ('检测到 Excel 或 WPS 正在运行（WPS 表格、文字、演示都算；pid ' + (($liveXlPre | ForEach-Object { $_.Id }) -join '、') + '）')
         }
         if ($fileLocked) { $reason += "加载项文件被占用：$preXlam" }
         if ($NonInteractive) {
             Write-Host ('>> 错误：' + ($reason -join '；') + '。')
-            Write-Host '>> 卸载未执行：请先关闭所有 Excel（含鼎信诺、WPS 表格）以及其它打开了该加载项的程序，然后重新运行卸载。'
+            Write-Host '>> 卸载未执行：请先关闭所有 Excel（含鼎信诺）与 WPS（表格、文字、演示）以及其它打开了该加载项的程序，然后重新运行卸载。'
             exit 2
         }
         Write-Host ''
         Write-Host ('>> 无法卸载：' + ($reason -join '；'))
-        Write-Host '   请关闭所有 Excel（含鼎信诺、WPS 表格）以及其它打开了该加载项的程序。'
+        Write-Host '   请关闭所有 Excel（含鼎信诺）与 WPS（表格、文字、演示）以及其它打开了该加载项的程序。'
         $ans = (Read-Host '   关闭后直接回车重新检查；输入 Q 退出').Trim().ToUpper()
         if ($ans -eq 'Q') { Write-Host '已取消卸载。'; exit 1 }
     }
@@ -220,8 +235,8 @@ else {
         }
     }
 
-    # 正在运行的 Excel 会话内，菜单会保留到该会话关闭（#21 单实例驻留同族）
-    $liveXl = Get-Process -Name EXCEL -ErrorAction SilentlyContinue | Where-Object { $_.WorkingSet64 -gt 1MB }
+    # 正在运行的 Excel / WPS 表格会话内，菜单会保留到该会话关闭（#21 单实例驻留同族）
+    $liveXl = @(Get-BlockingExcelProcesses)
     Write-Host ''
     # 按事实合成最终退出码（优先级 8 > 10 > 9 > 0）；「卸载完成」只在核验干净时说
     $finalCode = Get-UninstallExitCode $machineFailed $userResidue $userLevelOpenFail
@@ -238,14 +253,15 @@ else {
         Write-Host '结果：机器级已卸载，但用户级加载项列表（OPEN / Add-in Manager）登记未能完全清理（见上方警告）。'
         exit 9
     }
-    # 两级都卸干净：收尾清理看门狗日志（存在才删）
-    $wdLog = Join-Path $env:TEMP 'AttachLinkWatchdog.log'
-    if (Test-Path -LiteralPath $wdLog) { Remove-Item -LiteralPath $wdLog -Force -ErrorAction SilentlyContinue }
+    # 两级都卸干净：收尾清理看门狗日志与轮转旧日志（存在才删；2026-12-08 council C）
+    foreach ($wdLog in @((Join-Path $env:TEMP 'AttachLinkWatchdog.log'), (Join-Path $env:TEMP 'AttachLinkWatchdog.prev.log'))) {
+        if (Test-Path -LiteralPath $wdLog) { Remove-Item -LiteralPath $wdLog -Force -ErrorAction SilentlyContinue }
+    }
     if ($liveXl) {
-        Write-Host '注意：检测到 Excel 正在运行——已打开会话中的右键菜单会保留到其关闭，'
+        Write-Host '注意：检测到 Excel / WPS 表格正在运行——已打开会话中的旧入口（右键菜单 / 功能区选项卡）会保留到其关闭，'
         Write-Host '      完全退出所有 Excel 后重新打开即不再出现。'
     } else {
-        Write-Host '卸载完成。重新打开 Excel 后右键菜单不再出现。'
+        Write-Host '卸载完成。重新打开 Excel 后功能区「AttachLink」选项卡不再出现。'
     }
     exit 0
 }

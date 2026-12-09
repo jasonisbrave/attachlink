@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Re-Filing v0.7.1 · 状态词典</title>
+<style>
+  :root{
+    --bg:#F5F6F8; --card:#FFFFFF; --line:#E3E6EA; --line2:#EEF1F4;
+    --txt:#1F2329; --dim:#646A73; --dim2:#8F959E;
+    --blue:#2B6CF6; --blue-bg:#EAF1FF;
+    --green:#1A8F4C; --green-bg:#E9F7EF;
+    --orange:#B96A00; --orange-bg:#FFF4E3;
+    --gray:#6B7280; --gray-bg:#F1F3F5;
+    --red:#C0392B; --red-bg:#FDECEA;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; padding:36px 24px 64px; background:var(--bg); color:var(--txt);
+    font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1200px;margin:0 auto}
+  header{margin-bottom:22px}
+  h1{font-size:24px;line-height:1.35;margin:0 0 8px;font-weight:600;letter-spacing:.2px}
+  .meta{color:var(--dim2);font-size:12.5px;display:flex;gap:14px;flex-wrap:wrap}
+  .meta span::before{content:"";display:inline-block;width:4px;height:4px;border-radius:50%;background:#C9CDD4;margin-right:7px;vertical-align:2px}
+  .meta span:first-child::before{display:none}
+
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:20px 22px;margin-bottom:20px}
+  h2{font-size:16px;margin:0 0 4px;font-weight:600}
+  .sub{color:var(--dim);font-size:12.5px;margin:0 0 14px}
+  h3{font-size:14px;margin:0 0 10px;font-weight:600;color:var(--txt)}
+  h3 .n{display:inline-block;background:var(--blue-bg);color:var(--blue);font-size:11.5px;
+        border-radius:4px;padding:1px 7px;margin-right:8px;font-weight:600;vertical-align:1px}
+
+  .legend{display:flex;gap:18px;flex-wrap:wrap;font-size:12.5px;color:var(--dim);margin-bottom:4px}
+  .legend b{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+
+  .tbl{width:100%;border-collapse:separate;border-spacing:0;font-size:13px}
+  .tbl th{
+    text-align:left;font-weight:600;color:var(--dim);font-size:12px;letter-spacing:.3px;
+    background:#FAFBFC;border-bottom:1px solid var(--line);
+    padding:9px 12px;white-space:nowrap;position:sticky;top:0;z-index:1;
+  }
+  .tbl td{padding:10px 12px;border-bottom:1px solid var(--line2);vertical-align:top}
+  .tbl tr:last-child td{border-bottom:none}
+  .tbl tbody tr:hover td{background:#FCFDFF}
+  .tbl col.c1{width:15%}
+  .tbl col.c2{width:15%}
+  .tbl col.c3{width:12%}
+  .tbl col.c4{width:6%}
+  .tbl col.c5{width:15%}
+  .tbl col.c6{width:12%}
+  .tbl col.c7{width:25%}
+
+  .mono{font-family:"Cascadia Mono",Consolas,"Courier New",monospace;font-size:12.5px}
+  .v{color:var(--txt)}
+  .dim{color:var(--dim2)}
+  .arrow{color:#C9CDD4;margin:0 6px;font-size:12px}
+
+  .tag{display:inline-block;font-size:11.5px;line-height:18px;padding:0 7px;border-radius:4px;
+       border:1px solid transparent;white-space:normal;max-width:100%;text-align:left}
+  .t-ok{background:#EDF2EF;color:#3E5149;border-color:#D3DDD8}
+  .t-blue{background:#E8EDF7;color:#224488;border-color:#CBD6E9}
+  .t-brown{background:#F7F0E4;color:#854F0B;border-color:#E4D4BB}
+  .t-orange{background:#FBEDE6;color:#C2410C;border-color:#EFD3C5}
+  .t-gray{background:#F4F4F4;color:#8A8A8A;border-color:#E2E2E2}
+  .t-red{background:#FBEAEA;color:#CC2222;border-color:#F0CFCF}
+
+  .yes{color:var(--blue);font-weight:600}
+  .no{color:var(--dim2);font-weight:600}
+
+  .flow{display:flex;gap:10px;flex-wrap:wrap;margin:6px 0 14px}
+  .step{flex:1 1 220px;background:#FAFBFC;border:1px solid var(--line);border-radius:8px;padding:12px 14px}
+  .step .k{font-size:12px;color:var(--dim2);margin-bottom:4px}
+  .step .t{font-size:13.5px;font-weight:600;margin-bottom:4px}
+  .step .d{font-size:12.5px;color:var(--dim)}
+
+  ul{margin:6px 0 0;padding-left:18px}
+  li{margin:5px 0;color:var(--dim)}
+  li b{color:var(--txt);font-weight:600}
+
+  footer{margin-top:8px;color:var(--dim2);font-size:12px;text-align:center}
+  @media print{
+    body{background:#fff;padding:0}
+    .card{border:none;padding:0;margin-bottom:18px}
+    .tbl th{position:static}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>状态词典</h1>
+    <div class="meta">
+      <span>Re-Filing v0.7.1</span>
+      <span>扫描状态 · 归集结果 · 处置</span>
+      <span>2026-12-07</span>
+      <span>文件夹独立路线 · 本地测试版</span>
+      <span>随开发同步更新</span>
+    </div>
+  </header>
+
+  <div class="card">
+    <h2>怎么读这张表</h2>
+    <p class="sub">首列写真实情况：表一比对初始链接指向的源文件，表二比对上一次登记的台账。后面是程序据此给出的判定、能否勾选，以及勾了并执行归集之后停在什么地方。</p>
+    <div class="legend">
+      <span><b style="background:#3E5149"></b>可归集</span>
+      <span><b style="background:#CC2222"></b>断链（含疑似移动 / 候选近似名）</span>
+      <span><b style="background:#854F0B"></b>可归集 · 局域网</span>
+      <span><b style="background:#C2410C"></b>待处理 · 文件夹 / 待同步 / 疑似旧版 / 源指向附件夹</span>
+      <span><b style="background:#8A8A8A"></b>已归档，不再处理</span>
+    </div>
+    <ul style="margin-top:12px">
+      <li><b>第2～3列、第5～6列</b>照抄扫描后主界面的「执行情况」与「状态」两列，第5～6列照抄归集后同一张表，全是实际显示的文字。<b>勾不上的行</b>归集时一律不动，所以第5～6列和第2～3列一字不差——不是漏写，是真的没变。</li>
+      <li>清单窗只有一列「状态」，与主界面状态列<b>一字不差</b>；清单窗没有「执行情况」这一列，<b>「双击修复」只出现在主界面</b>——清单窗只管勾选，勾不上或断链的行回主界面双击处理。</li>
+      <li>「之后怎么办」里的<b>双击一律指在主界面表格上双击该行</b>，任意一列都可以：断链 / 疑似行打开修复窗，已归档的行打开详情窗（里面有「强制重指」）。<br><span class="dim">例外：用「链接归集清单」按钮打开的清单窗里，只有「链接所在位置」列有双击 / 右键动作（勾选框和链接文字都紧挨着这一列，特意隔开以免误触）。该列双击或右键都等于「跳转到超链接所在位置」：打开底稿并定位到那张工作表、那个单元格；文件夹链接则打开源文件夹。断链 / 疑似行双击进修复窗、右键不提供入口；详情窗（内容比对、强制重指）的唯一入口是主界面双击该行，清单窗不再提供。</span></li>
+      <li>表中「候选文件名」「原文件名」「新文件名」「新附件名」都是<b>占位说法</b>，程序里显示的是那条链接实际对应的文件名字。</li>
+      <li>「真实情况」一列按三个维度写，顺序固定为<b>位置 · 文件名 · 内容</b>：<b>位置</b>指文件所在文件夹，<b>文件名</b>指含扩展名的完整名字，<b>内容</b>指文件内容。位置加文件名正好是一条完整路径，所以连着写、内容放最后；<b>表一</b>拿链接里写的源文件当基准，<b>表二</b>拿上一次登记在台账里的记录当基准。三个维度互不影响，位置管搬家、文件名管改名、内容管改动，任意组合都能直接读成一句话。<b>表一只写位置和文件名两项</b>——首次登记还没有内容标记，内容无从比对，这一维不写；归集过一次、台账里留下标记后，表二才写全三维。位置既可能没动也可能是新位置、判不出来时写<b>位置不定</b>；连同名都没有、只在同一文件夹里找到名字接近且后缀相同的，写<b>原位 · 同后缀近似名</b>：位置没动，只是名字对不上。</li>
+      <li><b>已归档行（台账里有内容标记）判定外部源文件去向的顺序</b>：① 登记的位置上文件还在 → 比内容标记，判定一致 / 已更新 / 疑似旧版；② 位置不在了，先看<b>同一个文件夹里</b>有没有内容标记对得上的另一个文件名，有就判「已改名」，可勾选同步 → ③ 同目录没有，才去别处找线索（底稿文件夹、桌面 / 文档 / 云盘根同内容、别处同名），<b>任何一处命中都只判「疑似移动」</b>，不改登记源、不改底稿链接 → ④ 一条线索都没有才是「外部已删」。<b>跨文件夹同内容不是「已移动」的证据：内容相同只能说明内容相同，那里也可能一直留着一份忘了删的副本。</b></li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2><span class="n">表一</span>首次登记与普通链接</h2>
+    <p class="sub">这一类还没有归档过，程序只能凭眼前的磁盘情况判断，所以只看位置和文件名，内容要等归集过一次、留下标记之后才比得了。</p>
+    <table class="tbl">
+      <colgroup>
+        <col class="c1"><col class="c2"><col class="c3"><col class="c4"><col class="c5"><col class="c6"><col class="c7">
+      </colgroup>
+      <thead>
+        <tr>
+          <th>真实情况<span style="display:block;font-weight:400;font-size:11px;color:var(--dim2);letter-spacing:0">比对初始链接指向源文件</span></th>
+          <th>扫描后 · 执行情况</th>
+          <th>扫描后 · 状态</th>
+          <th>可勾</th>
+          <th>归集后 · 执行情况</th>
+          <th>归集后 · 状态</th>
+          <th>之后怎么办</th>
+        </tr>
+      </thead>
+      <tbody>
+<tr>
+          <td>同位置 · 同文件名</td>
+          <td class="mono">可归集 · 勾选后复制</td>
+          <td class="mono"><span class="tag t-ok">可归集</span></td>
+          <td class="yes">能</td>
+          <td class="mono">已归档 · 外部源文件一致</td>
+          <td class="mono"><span class="tag t-gray">已归档</span></td>
+          <td>勾选框变灰，在主界面双击该行可看详情；外部有变才重新开放勾选</td>
+        </tr>
+<tr>
+          <td>网络共享可访问（<span class="mono">\\主机\共享</span>）</td>
+          <td class="mono">可归集 · 勾选后复制</td>
+          <td class="mono"><span class="tag t-brown">可归集</span></td>
+          <td class="yes">能</td>
+          <td class="mono">已归档 · 外部源文件一致</td>
+          <td class="mono"><span class="tag t-gray">已归档</span></td>
+          <td>勾选框变灰，在主界面双击该行可看详情；外部有变才重新开放勾选</td>
+        </tr>
+<tr>
+          <td>文件夹 · 首次登记，链接指向一个外部文件夹（目录，不在附件里）</td>
+          <td class="mono">可归集 · 勾选后整包复制</td>
+          <td class="mono"><span class="tag t-orange">可归集</span></td>
+          <td class="yes">能</td>
+          <td class="mono">已归档 · 无法跟踪，替换需重指</td>
+          <td class="mono"><span class="tag t-gray">已归档</span></td>
+          <td>整包复制目录（含子目录）进附件；勾选框变灰，<b>在主界面双击该行</b> → 详情 → 强制重指，选新目录整包替换</td>
+        </tr>
+<tr>
+          <td>不同位置 · 同文件名</td>
+          <td class="mono">断链 · 疑似移动，主界面双击核对</td>
+          <td class="mono"><span class="tag t-red">断链 · 疑似移动，主界面双击核对</span></td>
+          <td class="no">不能</td>
+          <td class="mono dim">断链 · 疑似移动，主界面双击核对</td>
+          <td class="mono dim"><span class="tag t-red">断链 · 疑似移动，主界面双击核对</span></td>
+          <td><b>在主界面双击该行</b> → 修复窗，候选标「疑似移动」，核对后再应用修复；候选不对就用下方「方式二」手动指定文件</td>
+        </tr>
+<tr>
+          <td>原位 · 同后缀近似名</td>
+          <td class="mono">断链 · 候选近似名，主界面双击核对</td>
+          <td class="mono"><span class="tag t-red">断链 · 候选近似名，主界面双击核对</span></td>
+          <td class="no">不能</td>
+          <td class="mono dim">断链 · 候选近似名，主界面双击核对</td>
+          <td class="mono dim"><span class="tag t-red">断链 · 候选近似名，主界面双击核对</span></td>
+          <td><b>在主界面双击该行</b> → 修复窗，候选标「近似名 · 待校验」，核对后再应用修复；候选不对就用下方「方式二」手动指定文件</td>
+        </tr>
+<tr>
+          <td>源位置无文件，同目录无同名或同后缀近似名</td>
+          <td class="mono">断链，主界面双击修复</td>
+          <td class="mono"><span class="tag t-red">断链</span></td>
+          <td class="no">不能</td>
+          <td class="mono dim">断链，主界面双击修复</td>
+          <td class="mono dim"><span class="tag t-red">断链</span></td>
+          <td><b>在主界面双击该行</b> → 修复窗（没有候选）；用下方「方式二」手动指定文件</td>
+        </tr>
+<tr>
+          <td>网络共享打不开（对方关机、断网）</td>
+          <td class="mono">断链 · 局域网不可访问，主界面双击修复</td>
+          <td class="mono"><span class="tag t-brown">断链 · 局域网不可访问，主界面双击修复</span></td>
+          <td class="no">不能</td>
+          <td class="mono dim">断链 · 局域网不可访问，主界面双击修复</td>
+          <td class="mono dim"><span class="tag t-brown">断链 · 局域网不可访问，主界面双击修复</span></td>
+          <td>修好共享后重新扫描</td>
+        </tr>
+<tr>
+          <td>文件夹 · 首次登记，链接指向的文件夹已经不在了</td>
+          <td class="mono">断链，主界面双击重指</td>
+          <td class="mono"><span class="tag t-red">断链</span></td>
+          <td class="no">不能</td>
+          <td class="mono dim">断链，主界面双击重指</td>
+          <td class="mono dim"><span class="tag t-red">断链，主界面双击重指</span></td>
+          <td><b>在主界面双击该行</b> → 直接弹出选目录的窗口，指定一个新的源文件夹；文件夹线路不按内容找回，源目录没了只有重指一条路</td>
+        </tr>
+<tr>
+          <td>链接直接指向附件里的副本文件</td>
+          <td class="mono">未归集 · 主界面双击重指</td>
+          <td class="mono"><span class="tag t-orange">异常 · 源文件指向附件夹</span></td>
+          <td class="no">不能</td>
+          <td class="mono dim">未归集 · 主界面双击重指</td>
+          <td class="mono dim"><span class="tag t-orange">异常 · 源文件指向附件夹</span></td>
+          <td>算待处理、<b>不算已归集</b>：副本在附件里，但真源在哪个文件夹、是哪份文件，程序都没登记，重扫也无从比对。勾选框变灰、不参与归集；<b>在主界面双击该行</b> → 详情 → 强制重指，选附件夹以外的真源，程序把它复制进附件、链接改指副本，这行随即回到正常的已归档行（重新扫描后显示「已归档 · 外部源文件一致」），异常表述消失<span class="dim">（程序禁止把源重指到本底稿的附件夹，所以这种行只可能出现在首次登记）</span></td>
+        </tr>
+<tr>
+          <td>链接指向本项目另一份底稿，或带 <span class="mono">#</span> 自引用</td>
+          <td class="mono">范围外 · 跳过</td>
+          <td class="mono"><span class="tag t-gray">跳过</span></td>
+          <td class="no">不能</td>
+          <td class="mono dim">范围外 · 跳过</td>
+          <td class="mono dim"><span class="tag t-gray">跳过</span></td>
+          <td>设计上不处理</td>
+        </tr>
+<tr>
+          <td>这份 xlsx 放在所选文件夹的子目录里</td>
+          <td class="mono">范围外 · 子目录底稿，不归集</td>
+          <td class="mono"><span class="tag t-gray">子目录</span></td>
+          <td class="no">不能</td>
+          <td class="mono dim">范围外 · 子目录底稿，不归集</td>
+          <td class="mono dim"><span class="tag t-gray">子目录</span></td>
+          <td>移到顶层后重新扫描</td>
+        </tr>
+<tr>
+          <td>不是有效 Office 文件、解析失败</td>
+          <td class="mono">格式异常 · 已跳过</td>
+          <td class="mono"><span class="tag t-gray">格式异常</span></td>
+          <td class="no">不能</td>
+          <td class="mono dim">格式异常 · 已跳过</td>
+          <td class="mono dim"><span class="tag t-gray">格式异常</span></td>
+          <td>检查文件是否损坏或加密</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2><span class="n">表二</span>再次扫描（台账里已有内容标记）</h2>
+    <p class="sub">这一类台账里已经有<b>同名文件的内容标记</b>（本项目归集过它才留下），程序能比对内容，不再靠猜。分两种：<b>链接已经指向附件副本</b>的，盯的是位置、内容、文件名这三样有没有变，或者文件被删；<b>链接还指着外部源、且已经断了</b>的，同目录换了名字的判「已改名」可直接勾选，跨目录找到同内容文件的只标「疑似移动」、回主界面核对。<b>文件夹是例外</b>：只认「已归档 / 未归档」，不比对内容，也不查改名、移动、删除。</p>
+    <table class="tbl">
+      <colgroup>
+        <col class="c1"><col class="c2"><col class="c3"><col class="c4"><col class="c5"><col class="c6"><col class="c7">
+      </colgroup>
+      <thead>
+        <tr>
+          <th>真实情况<span style="display:block;font-weight:400;font-size:11px;color:var(--dim2);letter-spacing:0">比对上一次登记台账</span></th>
+          <th>扫描后 · 执行情况</th>
+          <th>扫描后 · 状态</th>
+          <th>可勾</th>
+          <th>归集后 · 执行情况</th>
+          <th>归集后 · 状态</th>
+          <th>之后怎么办</th>
+        </tr>
+      </thead>
+      <tbody>
+<tr>
+          <td>同位置 · 同文件名 · 不同内容</td>
+          <td class="mono">外部内容已更新 · 待同步</td>
+          <td class="mono"><span class="tag t-orange">待同步</span></td>
+          <td class="yes">能</td>
+          <td class="mono">外部内容已更新 · 已同步到附件</td>
+          <td class="mono"><span class="tag t-gray">已同步</span></td>
+          <td>勾选归集 → 用外部新版覆盖附件副本，写留痕。<br><span class="dim">分支：如果这次改动是把旧版放回来（外部文件时间早于台账登记时间），扫描不会当新版直接覆盖，而是落到下面一行「外部源文件疑似旧版 · 待确认」——归集前逐条弹窗问：保留已归档的较新版本 / 用外部源文件覆盖 / 取消归集；选「保留」则该行本次不归集，重启后仍提示。</span></td>
+        </tr>
+<tr>
+          <td>同位置 · 同文件名 · 不同内容，且修改时间早于台账登记时间（像被换回了旧版）</td>
+          <td class="mono">外部源文件疑似旧版 · 待确认</td>
+          <td class="mono"><span class="tag t-orange">疑似旧版</span></td>
+          <td class="yes">能，但归集前逐条弹窗问</td>
+          <td class="mono">覆盖 → 已同步到附件</td>
+          <td class="mono"><span class="tag t-gray">已同步</span><br><span class="dim">选保留 → 附件副本不动，该行仍显示「外部源文件疑似旧版 · 待确认」</span></td>
+          <td>由你判断哪份是新的；归集前逐条弹窗：选「保留已归档的较新版本」本次不动、重启仍提示，直到你把源的文件更替成正确版本；选「用外部源文件覆盖」按外部版本同步；选「取消归集」这条什么都不改。「覆盖」换的是整份附件副本，指向同一副本的其他链接也会一起变成外部版本</td>
+        </tr>
+<tr>
+          <td>链接已归档 · 同一文件夹内改名 · 同后缀 · 同内容</td>
+          <td class="mono">外部源文件已改名 → 新文件名 · 待同步</td>
+          <td class="mono"><span class="tag t-orange">已改名</span></td>
+          <td class="yes">能</td>
+          <td class="mono">外部源文件已改名 · 已同步到附件</td>
+          <td class="mono"><span class="tag t-orange">已改名</span></td>
+          <td>只更新台账里的源路径，附件副本不动（内容同一份，不用复制）</td>
+        </tr>
+<tr>
+          <td>链接已归档 · 换了文件夹 · 同内容</td>
+          <td class="mono">外部源不在原位置 · 同内容文件疑似移动，双击核对</td>
+          <td class="mono"><span class="tag t-orange">疑似移动</span></td>
+          <td class="no">不能</td>
+          <td class="mono dim">—</td>
+          <td class="mono dim">—</td>
+          <td>只作线索：不改台账登记的源、不改底稿链接、不动附件副本。在主界面双击该行 → 修复窗核对，候选标「疑似移动」，确认后才重指</td>
+        </tr>
+        <tr>
+        <td>同位置 · 同文件名（原文件夹变成文件）</td>
+        <td class="mono">文件夹已改成文件 · 去链接清单里点「归集 / 同步」</td>
+        <td class="mono"><span class="tag t-orange">待同步</span></td>
+        <td class="yes">能</td>
+        <td class="mono">文件夹已改成文件 · 已同步到附件</td>
+        <td class="mono"><span class="tag t-gray">已归档</span></td>
+        <td>原副本文件夹删掉，换成一个带内容标记的单文件副本；这一行从此按文件处理，不再走文件夹重指；要换源就在主界面双击该行 → 详情 → 强制重指，这次选文件</td>
+      </tr>
+<tr>
+          <td>已归档，勾选时顺手选了个新附件名</td>
+          <td class="dim">—</td>
+          <td class="dim"><span class="dim">—</span></td>
+          <td class="yes">能</td>
+          <td class="mono">已归档 · 已改名 → 新附件名</td>
+          <td class="mono"><span class="tag t-gray">已归档</span></td>
+          <td>附件副本改名、链接跟着改指</td>
+        </tr>
+<tr>
+          <td>文件夹 · 再次扫描，链接已经归档在附件里（源目录整包在「附件」内）</td>
+          <td class="mono">已归档 · 无法跟踪，替换需重指</td>
+          <td class="mono"><span class="tag t-orange">已归档</span></td>
+          <td class="no">不能</td>
+          <td class="mono dim">已归档 · 无法跟踪，替换需重指</td>
+          <td class="mono dim"><span class="tag t-orange">已归档</span></td>
+          <td><b>在主界面双击该行</b> → 详情 → 强制重指，选新目录整包替换，旧目录在新副本落盘后删除，版本加一；同源的几处一起改</td>
+        </tr>
+<tr>
+          <td>同位置 · 同文件名 · 同内容</td>
+          <td class="mono">已归档 · 外部源文件一致</td>
+          <td class="mono"><span class="tag t-gray">已归档</span></td>
+          <td class="no">不能</td>
+          <td class="mono dim">已归档 · 外部源文件一致</td>
+          <td class="mono dim"><span class="tag t-gray">已归档</span></td>
+          <td>勾选框变灰，在主界面双击该行可看详情；外部有变才重新开放勾选</td>
+        </tr>
+<tr>
+          <td>源位置无文件，同目录没有同内容或同名文件（同后缀近似名不作数）</td>
+          <td class="mono">外部源文件已删除 · 附件副本保留</td>
+          <td class="mono"><span class="tag t-gray">外部已删</span></td>
+          <td class="no">不能</td>
+          <td class="mono dim">外部源文件已删除 · 附件副本保留</td>
+          <td class="mono dim"><span class="tag t-gray">外部已删</span></td>
+          <td><b>在主界面双击该行</b> → 详情 → 强制重指，指定一个新的源文件</td>
+        </tr>
+        <tr>
+          <td>链接已归档 · 不同位置 · 同文件名 · 不同内容</td>
+          <td class="mono">外部源不在原位置 · 别处同名但内容不同</td>
+          <td class="mono"><span class="tag t-orange">别处同名异内容</span></td>
+          <td class="no">不能</td>
+          <td class="mono dim">外部源不在原位置 · 别处同名但内容不同</td>
+          <td class="mono dim"><span class="tag t-orange">别处同名异内容</span></td>
+          <td>勾选框变灰，在主界面双击该行可看详情；要换源就在主界面双击该行 → 详情 → 强制重指，指定一个新的源文件</td>
+        </tr>
+<tr>
+          <td>链接仍指外部 · 不同位置 · 同文件名 · 不同内容</td>
+          <td class="mono">断链，主界面双击修复</td>
+          <td class="mono"><span class="tag t-red">断链</span></td>
+          <td class="no">不能</td>
+          <td class="mono dim">断链，主界面双击修复</td>
+          <td class="mono dim"><span class="tag t-red">断链</span></td>
+          <td><b>在主界面双击该行</b> → 修复窗，候选标「同名·内容不同」，核对后再应用修复，由你判断是不是同一份；候选不对就用下方「方式二」手动指定文件</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2><span class="n">流程</span>点一次「归集 / 同步」时，程序的处理顺序</h2>
+    <p class="sub">三类动作固定按这个次序执行，提示窗分条累加。</p>
+    <div class="flow">
+      <div class="step">
+        <div class="k">第一步</div>
+        <div class="t">同步外部更新</div>
+        <div class="d">已归档待同步的行：覆盖副本、写留痕、更新台账</div>
+      </div>
+      <div class="step">
+        <div class="k">第二步</div>
+        <div class="t">附件改名</div>
+        <div class="d">已归档且选了新名的行：副本改名、链接改指</div>
+      </div>
+      <div class="step">
+        <div class="k">第三步</div>
+        <div class="t">新归集</div>
+        <div class="d">复制新文件 / 整包复制目录进「附件」，再改链接</div>
+      </div>
+    </div>
+    <ul>
+      <li>提示窗按顺序报数，例如「同步外部更新 2 项 · 附件改名 1 项 · 新归集 5 项」；含文件夹时多一句「文件夹链接已归档，后续更新请使用强制重指」。</li>
+      <li>执行完勾选全部清空，右上统计把这几行从「待处理」挪到「已归集」，<b>但不重新扫描磁盘</b>。</li>
+      <li>归集刚写的「已归档 · 外部源文件一致」是动作结果，不是比对结论；想核实就再扫一次，由台账比对给出真实结论。</li>
+      <li>同名不同源的两个文件，第二个会落在 <span class="mono">原文件名_1</span>（如 <span class="mono">备注_1.txt</span>），执行情况仍写「一致」，要看第7列「附件夹文件名」才看得出。</li>
+    </ul>
+  </div>
+
+  <footer>Re-Filing v0.7.1 · 本地测试版，未发布</footer>
+</div>
+</body>
+</html>

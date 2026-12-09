@@ -10,6 +10,8 @@
 
     产物放在本文件夹下的 test-records 子文件夹；本文件夹不可写时改放桌面的 AttachLink_test。
     记录格式与维护者的观察程序相同（monitor-yyyyMMdd-HHmmss.log），可直接用 scripts\research\stall-report.ps1 分析。
+    2.0：功能区点击不度量。AttachLink 的功能已改从 Excel 顶部功能区进入（单元格右键菜单取消）；功能区按钮点击没有可靠的
+         通用信号，记录工具不去猜。摘要只汇总真实记录到的 AttachLink 对话框（出现时间、标题、正文）和 Re-Filing 的进程 / 窗口 / 对话框。
 
     模式：Start（启动后台记录；已在运行则不重复启动）、Run（后台循环，不用手工调用）、
           Stop（停止并打包；带 -NoPack 时只停不打包，卸载时用）、Status（查询）。
@@ -23,7 +25,9 @@ param(
 $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 $script:kitName = 'AttachLinkTestRecorder.ps1'
-$script:excelMenu = @('Net UI Tool Window', '#32768')      # Excel 右键菜单的窗口类
+# 2.0：单元格右键菜单已取消，功能从顶部功能区进入；功能区按钮点击没有可靠的通用信号，不度量（不轮询窗口标题）。
+# 摘要里按下面的标题前缀认出 AttachLink 的对话框（提示框标题以 AttachLink 开头；文件对话框是「选择要…」「第一步：选择要引用的底稿文件」）。
+$script:attachLinkDialogTitles = @('AttachLink*', '选择要插入的附件*', '选择要引用的文件夹*', '选择要引用的工作簿*', '第一步：选择要引用的底稿文件*')
 $script:redactCls = @('EXCEL7', 'XLMAIN', 'KPromeMainWindow', 'OpusApp')   # 这些窗口的标题是底稿名，只记长度
 
 # ---------- 存放位置：脚本所在文件夹优先，不可写时退到桌面 ----------
@@ -106,6 +110,42 @@ if ($Mode -eq 'Run') {
         elseif ($t.Length -gt 60) { $t = $t.Substring(0, 60) }
         return ('pid={0} hwnd={1} cls={2} title={3}' -f [int]$w.Pid, $w.H, $w.Cls, $t)
     }
+    # Re-Filing 进程的命令行摘要（脱敏：只留 exe 文件名；有文件夹参数时只留最后一级目录名）
+    function Get-RfCmd([int]$procId) {
+        try {
+            $ci = Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction Stop
+            if (-not $ci -or -not $ci.CommandLine) { return 'cmd=?' }
+            $cl = ([string]$ci.CommandLine).Trim()
+            if ($cl.Length -eq 0) { return 'cmd=?' }
+            $exe = ''; $rest = ''
+            if ($cl.StartsWith('"')) {
+                $end = $cl.IndexOf('"', 1)
+                if ($end -lt 0) { return 'cmd=?' }
+                $exe = [IO.Path]::GetFileName($cl.Substring(1, $end - 1)); $rest = $cl.Substring($end + 1)
+            } else {
+                $sp = $cl.IndexOf(' ')
+                if ($sp -lt 0) { $exe = [IO.Path]::GetFileName($cl) } else { $exe = [IO.Path]::GetFileName($cl.Substring(0, $sp)); $rest = $cl.Substring($sp) }
+            }
+            if ($exe.Length -eq 0) { return 'cmd=?' }
+            foreach ($m in [regex]::Matches($rest, '"([^"]*)"|(\S+)')) {
+                $u = $(if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value })
+                if ($u -match '^([A-Za-z]:|\\\\)[\\/]') {
+                    $segs = @($u -split '[\\/]+' | Where-Object { $_.Length -gt 0 })
+                    $last = $(if ($segs.Count -gt 0) { $segs[$segs.Count - 1] } else { '?' })
+                    return ('cmd="' + $exe + '" folder=Y lastdir="' + $last + '"')
+                }
+            }
+            return ('cmd="' + $exe + '"')
+        } catch { return 'cmd=?' }
+    }
+    # 正文脱敏：形似路径的片段（盘符绝对路径 / UNC）只保留最后一级；截断 100 字符
+    function Limit-RfText([string]$s) {
+        $t = $s -replace '[\r\n\t]', ' '
+        $t = [regex]::Replace($t, '\\\\[^\s「」『』"“”，。]+', { param($m) '…\' + ((($m.Value -split '[\\/]') | Where-Object { $_.Length -gt 0 })[-1]) })
+        $t = [regex]::Replace($t, '[A-Za-z]:\\[^\s「」『』"“”，。]+', { param($m) '…\' + ((($m.Value -split '[\\/]') | Where-Object { $_.Length -gt 0 })[-1]) })
+        if ($t.Length -gt 100) { $t = $t.Substring(0, 100) }
+        return $t
+    }
     Write-RecLog ((Get-RecTs (Get-Date)) + ' START pid=' + $PID + ' computer=' + $env:COMPUTERNAME + ' maxHours=' + $MaxHours)
     [IO.File]::WriteAllText($stateFile, ('pid=' + $PID + "`r`nlog=" + $log + "`r`nstarted=" + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + "`r`n"), $utf8)
     Add-Type -TypeDefinition @'
@@ -122,6 +162,7 @@ public static class RecWin
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr h, EnumProc cb, IntPtr l);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
 
     public struct W { public long H; public uint Pid; public uint Tid; public string Cls; public string Title; public bool Vis; }
@@ -151,10 +192,28 @@ public static class RecWin
     }
 
     public static bool Hung(long h) { return IsHungAppWindow(new IntPtr(h)); }
+
+    // 对话框正文：取 #32770 里所有 Static 子控件的文本，拼接并把换行压成空格
+    public static string DialogText(long h)
+    {
+        StringBuilder sb = new StringBuilder();
+        EnumProc cb = delegate(IntPtr ch, IntPtr l)
+        {
+            StringBuilder c = new StringBuilder(64); GetClassName(ch, c, c.Capacity);
+            if (c.ToString() == "Static")
+            {
+                StringBuilder t = new StringBuilder(512); GetWindowText(ch, t, t.Capacity);
+                if (t.Length > 0) { if (sb.Length > 0) sb.Append(' '); sb.Append(t.ToString()); }
+            }
+            return true;
+        };
+        EnumChildWindows(new IntPtr(h), cb, IntPtr.Zero);
+        return sb.ToString().Replace("\r", " ").Replace("\n", " ");
+    }
 }
 '@
-    $tracked = @('EXCEL', 'et', 'wps')       # 表格类进程；wps.exe 的后台进程很多，只记它们的窗口
-    $procLines = @('EXCEL', 'et')            # 这两类进程记出现 / 消失
+    $tracked = @('EXCEL', 'et', 'wps', 'Re-Filing*')   # 表格类进程；wps.exe 的后台进程很多，只记它们的窗口；Re-Filing* 是第三方归档工具（PyInstaller onefile，父子同名）
+    $procLines = @('EXCEL', 'et')            # 这两类进程记出现 / 消失；Re-Filing* 的出现 / 消失单独记（PROC+ 带 cmd 摘要）
     $popupCls = @('Net UI Tool Window', '#32768', '#32770', 'Qt5QWindowPopupSaveBits', 'KMenuPopupWidget', 'NUIDialog')
     $procs = @{}; $wins = @{}
     $deadline = (Get-Date).AddHours($MaxHours)
@@ -174,6 +233,9 @@ public static class RecWin
                     if ($procLines -contains $p.ProcessName) {
                         $st = ''; try { $st = $p.StartTime.ToString('HH:mm:ss') } catch {}
                         Write-RecLog ((Get-RecTs $t0) + ' PROC+ pid=' + $p.Id + ' start=' + $st + ' name=' + $p.ProcessName)
+                    } elseif ($p.ProcessName -like 'Re-Filing*') {
+                        $st = ''; try { $st = $p.StartTime.ToString('HH:mm:ss') } catch {}
+                        Write-RecLog ((Get-RecTs $t0) + ' PROC+ pid=' + $p.Id + ' start=' + $st + ' name=' + $p.ProcessName + ' ' + (Get-RfCmd $p.Id))
                     }
                     $procs[$p.Id] = @{ Start = $t0; Cpu = $nowCpu[$p.Id]; Name = $p.ProcessName }
                 }
@@ -182,6 +244,8 @@ public static class RecWin
                 if (-not $now.ContainsKey($id0)) {
                     if ($procLines -contains $procs[$id0].Name) {
                         Write-RecLog ((Get-RecTs $t0) + ' PROC- pid=' + $id0 + ' age=' + [int]($t0 - $procs[$id0].Start).TotalSeconds + 's')
+                    } elseif ($procs[$id0].Name -like 'Re-Filing*') {
+                        Write-RecLog ((Get-RecTs $t0) + ' PROC- pid=' + $id0 + ' name=' + $procs[$id0].Name + ' age=' + [int]($t0 - $procs[$id0].Start).TotalSeconds + 's')
                     }
                     $procs.Remove($id0)
                 }
@@ -205,6 +269,7 @@ public static class RecWin
                         if ($w.Vis -and $interesting) {
                             $d = Get-RecDesc $w
                             Write-RecLog ((Get-RecTs $t0) + ' WIN~ vis=1 ' + $d)
+                            if ($w.Cls -eq '#32770') { Write-RecLog ((Get-RecTs $t0) + ' DLGTEXT pid=' + [int]$w.Pid + ' hwnd=' + [long]$w.H + ' text=' + (Limit-RfText ([RecWin]::DialogText($w.H)))) }
                             $e.Logged = $true; $e.Descr = $d
                         } elseif (-not $w.Vis -and $e.Logged) {
                             Write-RecLog ((Get-RecTs $t0) + ' WIN~ vis=0 ' + (Get-RecDesc $w))
@@ -214,6 +279,7 @@ public static class RecWin
                 } elseif ($w.Vis -and $interesting) {
                     $d = Get-RecDesc $w
                     Write-RecLog ((Get-RecTs $t0) + ' WIN+ vis=1 ' + $d)
+                    if ($w.Cls -eq '#32770') { Write-RecLog ((Get-RecTs $t0) + ' DLGTEXT pid=' + [int]$w.Pid + ' hwnd=' + [long]$w.H + ' text=' + (Limit-RfText ([RecWin]::DialogText($w.H)))) }
                     $wins[$key] = @{ Vis = $true; Logged = $true; Descr = $d }
                 } else {
                     $wins[$key] = @{ Vis = [bool]$w.Vis; Logged = $false; Descr = '' }
@@ -230,6 +296,7 @@ public static class RecWin
                 $id = $p.Id
                 if (-not $procs.ContainsKey($id)) { continue }
                 $pr = $procs[$id]
+                if ($pr.Name -like 'Re-Filing*') { continue }   # Re-Filing 只记出现 / 消失和窗口，不逐秒记状态行
                 $cpuDelta = '+' + [int]($nowCpu[$id] - $pr.Cpu) + 'ms'
                 $pr.Cpu = $nowCpu[$id]
                 if (-not $mainH.ContainsKey($id)) { continue }      # 没有可见主窗口的进程不逐秒记
@@ -398,10 +465,14 @@ function Write-EnvInfo([string]$file) {
 function Write-Summary([string[]]$logs, [string]$outFile) {
     $out = New-Object System.Collections.ArrayList
     $u8 = New-Object System.Text.UTF8Encoding($true)
-    [void]$out.Add('摘要：Excel 右键菜单关闭后，多久出现对话框（0～1 秒算正常）')
+    # 2.0（2026-12-04）：AttachLink 的功能改从顶部功能区进入（单元格右键菜单已取消）。功能区按钮点击没有可靠的通用信号，
+    # 不度量；原来的「右键菜单关闭后多久出现对话框」「菜单关闭 → Re-Filing 启动的间隔」两项随之取消。这里只汇总真实记录到的
+    # 东西：AttachLink 的对话框（出现时间、标题、正文）和 Re-Filing 的进程 / 窗口 / 对话框。
+    [void]$out.Add('摘要：AttachLink 对话框与 Re-Filing 观察（2.0：功能从顶部功能区进入，功能区点击不度量）')
     [void]$out.Add('')
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $events = New-Object System.Collections.ArrayList
+    $excelPids = @{}          # 进程号 → $true：由 PROC+ / S 行的 name=EXCEL 认出的 Excel 进程（WPS 的 et 不算）
     $li = 0; $ei = 0
     foreach ($lf in $logs) {
         $li++
@@ -411,50 +482,47 @@ function Write-Summary([string[]]$logs, [string]$outFile) {
             $rest = $line.Substring(15)
             $m = [regex]::Match($rest, 'pid=(\d+)'); if (-not $m.Success) { continue }
             $k = 'other'
-            if ($rest -match '^PROC-') { $k = 'PROC-' } elseif ($rest -match '^WIN\+ ') { $k = 'WIN+' } elseif ($rest -match '^WIN~ vis=1') { $k = 'WIN+' } elseif ($rest -match '^WIN- ') { $k = 'WIN-' }
-            [void]$events.Add([pscustomobject]@{ T = $t; I = ($ei++); K = $k; G = ($li.ToString() + '-' + $m.Groups[1].Value); Cls = [regex]::Match($rest, 'cls=(.*?) title=').Groups[1].Value; Title = [regex]::Match($rest, 'title=(.*)$').Groups[1].Value })
+            if ($rest -match '^PROC\+') { $k = 'PROC+' } elseif ($rest -match '^PROC-') { $k = 'PROC-' } elseif ($rest -match '^WIN\+ ') { $k = 'WIN+' } elseif ($rest -match '^WIN~ vis=1') { $k = 'WIN+' } elseif ($rest -match '^WIN- ') { $k = 'WIN-' } elseif ($rest -match '^DLGTEXT ') { $k = 'DLG' }
+            $nm = [regex]::Match($rest, 'name=(\S*)').Groups[1].Value
+            if (($k -eq 'PROC+' -or $rest -match '^S ') -and $nm -eq 'EXCEL') { $excelPids[$m.Groups[1].Value] = $true }
+            [void]$events.Add([pscustomobject]@{ T = $t; I = ($ei++); K = $k; G = ($li.ToString() + '-' + $m.Groups[1].Value); Cls = [regex]::Match($rest, 'cls=(.*?) title=').Groups[1].Value; Title = [regex]::Match($rest, 'title=(.*)$').Groups[1].Value; Nm = $nm; HasFolder = ($rest -match 'folder=Y'); Txt = [regex]::Match($rest, 'text=(.*)$').Groups[1].Value })
         }
     }
-    $normal = 0; $delayed = 0; $none = 0
-    foreach ($g in ($events | Group-Object G | Sort-Object { ($_.Group | Sort-Object T, I | Select-Object -First 1).T })) {
-        $items = @($g.Group | Sort-Object T, I)
-        $open = 0; $openIdx = -1
-        for ($n = 0; $n -lt $items.Count; $n++) {
-            $e = $items[$n]
-            if ($e.K -eq 'WIN+' -and ($script:excelMenu -contains $e.Cls)) { if ($open -eq 0) { $openIdx = $n }; $open++ }
-            elseif ($e.K -eq 'WIN-' -and ($script:excelMenu -contains $e.Cls)) {
-                $open--
-                if ($open -gt 0) { continue }
-                $open = 0
-                $imm = $null
-                for ($q = $openIdx + 1; $q -lt $items.Count; $q++) {
-                    $f = $items[$q]
-                    if ($f.T -gt $e.T.AddSeconds(1)) { break }
-                    if ($f.K -eq 'WIN+' -and $f.Cls -eq '#32770' -and $f.T -ge $e.T) { $imm = $f; break }
-                }
-                if ($imm) { $normal++; continue }
-                $nextDialog = $null; $nextMenu = $null
-                for ($q = $n + 1; $q -lt $items.Count; $q++) {
-                    $f = $items[$q]
-                    if ($f.K -eq 'WIN+' -and $f.Cls -eq '#32770' -and $f.T -ge $e.T.AddSeconds(2)) { $nextDialog = $f; break }
-                    if ($f.K -eq 'WIN+' -and ($script:excelMenu -contains $f.Cls)) { $nextMenu = $f; break }
-                    if ($f.K -eq 'PROC-') { break }
-                }
-                if ($nextDialog) {
-                    $delayed++
-                    [void]$out.Add(('{0}  Excel(pid {1})：右键菜单关闭 {2} 秒后才出现对话框「{3}」   <== 卡顿' -f $e.T.ToString('MM-dd HH:mm:ss'), ($e.G -replace '^\d+-', ''), [int]($nextDialog.T - $e.T).TotalSeconds, $nextDialog.Title))
-                } else {
-                    $none++
-                    $how = '随后 Excel 关闭'
-                    if ($nextMenu) { $how = ([int]($nextMenu.T - $e.T).TotalSeconds).ToString() + ' 秒后又右键了一次（可能是取消了菜单，也可能第一次点击没反应）' }
-                    [void]$out.Add(('{0}  Excel(pid {1})：右键菜单关闭后没有出现对话框；{2}' -f $e.T.ToString('MM-dd HH:mm:ss'), ($e.G -replace '^\d+-', ''), $how))
-                }
-            }
-        }
+
+    # ---- AttachLink 对话框小节：Excel 进程里的 #32770 对话框（AttachLink 的提示框和文件对话框都是这个窗口类）----
+    # 标题按文件开头的 $script:attachLinkDialogTitles 前缀识别；正文取紧跟其后的 DLGTEXT 行（记录时已脱敏）。
+    [void]$out.Add('== AttachLink 对话框 ==')
+    $dlgAll = @($events | Where-Object { $_.K -eq 'WIN+' -and $_.Cls -eq '#32770' -and $excelPids.ContainsKey(($_.G -replace '^\d+-', '')) } | Sort-Object T, I)
+    $dlgAl = New-Object System.Collections.ArrayList
+    foreach ($d in $dlgAll) {
+        $hit = $false
+        foreach ($p in $script:attachLinkDialogTitles) { if ($d.Title -like $p) { $hit = $true; break } }
+        if ($hit) { [void]$dlgAl.Add($d) }
     }
+    [void]$out.Add(('出现次数：{0} 次（Excel 的其它对话框 {1} 次，不逐条列出）' -f $dlgAl.Count, ($dlgAll.Count - $dlgAl.Count)))
+    foreach ($d in $dlgAl) {
+        $body = ''
+        foreach ($f in @($events | Where-Object { $_.G -eq $d.G -and $_.K -eq 'DLG' -and $_.I -gt $d.I } | Sort-Object I | Select-Object -First 1)) {
+            if ([math]::Abs(($f.T - $d.T).TotalSeconds) -le 2) { $body = $f.Txt }
+        }
+        if (-not $body) { $body = '（未取到）' }
+        [void]$out.Add(('{0}  Excel(pid {1})：「{2}」  正文：{3}' -f $d.T.ToString('MM-dd HH:mm:ss'), ($d.G -replace '^\d+-', ''), $d.Title, $body))
+    }
+    if ($dlgAl.Count -eq 0) { [void]$out.Add('这份记录里没有出现 AttachLink 的对话框。') }
+
+    # ---- Re-Filing 小节（第三方归档工具的启动 / 窗口 / 对话框观察；2.0 起不再与右键菜单配对） ----
     [void]$out.Add('')
-    [void]$out.Add(('合计：同秒或下一秒出对话框 {0} 次；延迟 {1} 次；没出对话框 {2} 次。' -f $normal, $delayed, $none))
-    if ($delayed -eq 0) { [void]$out.Add('这份记录里没有出现卡顿。') }
+    [void]$out.Add('== Re-Filing ==')
+    $rfs = @($events | Where-Object { $_.K -eq 'PROC+' -and $_.Nm -like 'Re-Filing*' } | Sort-Object T, I)
+    [void]$out.Add(('启动次数（PROC+ name=Re-Filing*）：' + $rfs.Count))
+    [void]$out.Add(('其中带文件夹位置参数：' + @($rfs | Where-Object { $_.HasFolder }).Count + ' 次'))
+    $rfPids = @($rfs | ForEach-Object { $_.G -replace '^\d+-', '' })
+    $rfWins = @($events | Where-Object { $_.K -eq 'WIN+' -and $rfPids -contains ($_.G -replace '^\d+-', '') } | Sort-Object T, I)
+    [void]$out.Add(('窗口出现次数（WIN+，Re-Filing 的 pid）：' + $rfWins.Count))
+    $rfDlg = @($rfWins | Where-Object { $_.Cls -eq '#32770' })
+    [void]$out.Add(('其中对话框（#32770）：' + $rfDlg.Count + ' 次'))
+    foreach ($d in $rfDlg) { [void]$out.Add(('{0}  Re-Filing(pid {1})：「{2}」' -f $d.T.ToString('MM-dd HH:mm:ss'), ($d.G -replace '^\d+-', ''), $d.Title)) }
+    if ($rfs.Count -eq 0) { [void]$out.Add('这份记录里 Re-Filing 没有启动过。') }
     [IO.File]::WriteAllLines($outFile, [string[]]$out.ToArray(), $u8)
 }
 

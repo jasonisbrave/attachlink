@@ -24,6 +24,9 @@
 #    判定之前、两条新日志文案在位、旧的「读不到 Visible 按可见处理」写法已移除）。
 # I. 隐藏实例不附着（真实 Excel，隐藏实例）：被测看门狗不带回归开关（产品规则），隐藏实例只被记「暂不附着」、
 #    不装载（实例里取不到加载项）；设为可见后记「已可见，开始处理」并照常装载。
+# J. 取看门狗进程不再误杀（F2-7，2.0 第八轮 2026-12-08）：build\install-elevated.ps1 只把真正的看门狗进程
+#    （.NET 看门狗 / 启动器按进程名；脚本宿主须带着看门狗脚本或启动器的路径）算作看门狗，并且绝不结束
+#    自己、自己的祖先和后代进程（2026-12-07 22:43 曾把命令行恰好带着两个词的编排 shell 强杀）。
 # 用法：powershell -ExecutionPolicy Bypass -File test-watchdog-units.ps1      期望末行 RESULT: PASS
 #       换 .NET 版被测看门狗：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-watchdog-units.ps1 -WatchdogExe dist\AttachLink.Watchdog.exe
 # 需要：桌面版 Excel（B、E、I 段用真实实例；B、E 段的实例是隐藏的，不弹窗口）。v1.6.2 起被测看门狗带
@@ -499,7 +502,7 @@ Check (Test-IsNotRealExcel ([pscustomobject]@{})) '读不到 Path → 判为「�
 # Excel 的加载项列表按【文件名】识别条目：AddIns.Add(路径) 遇到同名条目直接返回它（2026-11-24 实测）。
 # 安装前必须清掉指向其他路径的 AttachLink 登记（Add-in Manager / OPENn），卸载时清掉全部——否则机器级
 # 卸载留下的悬空登记会让「卸载后重装」绑定到它、Installed 置位静默失败。删除 OPEN 条目必须保持序列连续。
-$regText = Get-FunctionsText $installPath @('ConvertFrom-AddInEntry', 'Test-IsAttachLinkEntry', 'Test-IsLibraryEntry', 'Test-SamePath', 'Remove-OpenEntries', 'Remove-AddInManagerEntries', 'Clear-AddInListRegistrations', 'Get-ExcelProcessIds', 'Test-ProcessAlive', 'Wait-HostExit', 'Get-NewExcelProcessIds', 'Invoke-AddInUnregister', 'Test-DisabledItemsBlob', 'Get-DisabledItemsHint')
+$regText = Get-FunctionsText $installPath @('ConvertFrom-AddInEntry', 'Test-IsAttachLinkEntry', 'Test-IsLibraryEntry', 'Test-SamePath', 'Remove-OpenEntries', 'Remove-AddInManagerEntries', 'Clear-AddInListRegistrations', 'Get-ExcelProcessIds', 'Get-ProcessThreadCount', 'Test-ProcessAlive', 'Test-ProcessLive', 'Get-BlockingExcelProcessIds', 'Wait-HostExit', 'Get-ExcelProcessIdOf', 'Get-ExcelProcessStartTicks', 'Stop-ExcelProcesses', 'New-StopOwnExcelScriptBlock', 'Get-NewExcelProcessIds', 'Invoke-AddInUnregister', 'Test-DisabledItemsBlob', 'Get-DisabledItemsHint')
 Check ($regText.Contains('function ConvertFrom-AddInEntry') -and $regText.Contains('function Test-IsAttachLinkEntry') -and $regText.Contains('function Test-IsLibraryEntry') -and $regText.Contains('function Remove-OpenEntries') -and $regText.Contains('function Remove-AddInManagerEntries') -and $regText.Contains('function Clear-AddInListRegistrations') -and $regText.Contains('function Wait-HostExit') -and $regText.Contains('function Invoke-AddInUnregister') -and $regText.Contains('function Test-ProcessAlive') -and $regText.Contains('function Test-DisabledItemsBlob') -and $regText.Contains('function Get-DisabledItemsHint')) '取到 install.ps1 的加载项登记函数'
 . ([scriptblock]::Create($regText))
 $destXlam = 'C:\Users\u\AppData\Roaming\Microsoft\AddIns\AttachLink.xlam'      # install.ps1 由 $env:APPDATA 推出的库目录副本；函数调用时读取
@@ -641,6 +644,22 @@ Remove-Item Function:\Remove-ItemProperty -ErrorAction SilentlyContinue
 Check (Test-ProcessAlive $PID) 'F Test-ProcessAlive：自己所在的进程 → 还在'
 Check (-not (Test-ProcessAlive 999999)) 'F Test-ProcessAlive：不存在的进程号 → 已退出（不抛异常）'
 Check (@(Get-ExcelProcessIds).Count -eq @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue).Count) 'F Get-ExcelProcessIds：没有 Excel 时是空数组，有则逐个列出（与 Get-Process 一致）'
+# Get-ProcessThreadCount：判据本身（进程对象换成桩——已退出却还列在系统进程表里的 Excel 残影造不出来，
+# 本机不一定有，所以「线程数 0 = 已退出」必须在任何机器上都验得到）
+function New-FakeProc([int]$n) {
+    $o = [pscustomobject]@{ Threads = [pscustomobject]@{ Count = $n }; Disposed = 0 }
+    $o | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Disposed++ } -PassThru
+}
+$script:fp = New-FakeProc 0
+Check ((Get-ProcessThreadCount 424242 -GetById { param($id) $script:fp }) -eq 0) 'F Get-ProcessThreadCount：进程号还在、线程数 0（已退出的残影）→ 0'
+Check ($script:fp.Disposed -eq 1) 'F Get-ProcessThreadCount：自己建的进程对象用完即释放'
+$script:fp = New-FakeProc 3
+Check ((Get-ProcessThreadCount 424242 -GetById { param($id) $script:fp }) -eq 3) 'F Get-ProcessThreadCount：线程数 3 → 3（不能把还在运行的实例当残影）'
+Check ($script:fp.Disposed -eq 1) 'F Get-ProcessThreadCount：取不到进程对象时没有东西要释放'
+Check ((Get-ProcessThreadCount 424242 -GetById { param($id) throw [ArgumentException]::new('not running') }) -eq -1) 'F Get-ProcessThreadCount：进程号已不存在 → -1'
+$threw = $false
+try { $null = Get-ProcessThreadCount 424242 -GetById { param($id) throw [ComponentModel.Win32Exception]::new(5) } } catch { $threw = $true }
+Check $threw 'F Get-ProcessThreadCount：其它查询错误（拒绝访问）原样抛出，不当成「已退出」'
 
 # Wait-HostExit：确认不了退出就不能返回成功（卸载据此决定要不要清注册表）
 $script:fakeAlive = @{}
@@ -658,6 +677,22 @@ $script:probeCalls = 0
 $probeCounting = { param($id) $script:probeCalls++; ($script:probeCalls -le 2) }
 Check (Wait-HostExit @(101) -TimeoutSeconds 5 -PollMilliseconds 20 -IsAlive $probeCounting 3>$null) 'F Wait-HostExit：前两次查询还在、第三次已退出 → 确认'
 Check ($script:probeCalls -eq 3) ('F Wait-HostExit：「随后退出」确实经历了多次轮询；实际查询 ' + $script:probeCalls + ' 次')
+# Wait-HostExit + StopOnTimeout：到时没退出 → 交给调用方结束「自己拉起的」实例 → 它消失了才算确认
+$script:fakeAlive = @{ 101 = $true }
+$script:stoppedIds = @()
+$stopRecorder = { param($alive) $script:stoppedIds += @($alive); foreach ($i in @($alive)) { $script:fakeAlive[[int]$i] = $false } }
+Check (Wait-HostExit @(101) -TimeoutSeconds 0 -PollMilliseconds 20 -IsAlive $probe -StopOnTimeout $stopRecorder -StopGraceSeconds 2 3>$null) 'F Wait-HostExit：到时没退出、调用方结束了它 → 消失后确认'
+Check ($script:stoppedIds.Count -eq 1 -and $script:stoppedIds[0] -eq 101) 'F Wait-HostExit：StopOnTimeout 拿到的是仍在运行的进程号'
+$script:fakeAlive = @{ 101 = $true }
+$script:stopCalls = 0
+$stopNoop = { param($alive) $script:stopCalls++ }
+Check (-not (Wait-HostExit @(101) -TimeoutSeconds 0 -PollMilliseconds 20 -IsAlive $probe -StopOnTimeout $stopNoop -StopGraceSeconds 0 3>$null)) 'F Wait-HostExit：调用方没有结束它（不是自己拉起的）→ 仍不确认'
+Check ($script:stopCalls -eq 1) 'F Wait-HostExit：StopOnTimeout 只调用一次'
+$script:fakeAlive = @{ 101 = $true }
+Check (-not (Wait-HostExit @(101) -TimeoutSeconds 0 -PollMilliseconds 20 -IsAlive $probe -StopOnTimeout { param($alive) throw '结束失败' } -StopGraceSeconds 2 3>$null)) 'F Wait-HostExit：结束实例时出错 → 不确认'
+Check (-not (Wait-HostExit @(101) -TimeoutSeconds 0 -PollMilliseconds 20 -IsAlive $probe 3>$null)) 'F Wait-HostExit：不传 StopOnTimeout → 行为不变（到时就不确认）'
+Check ($null -eq (Get-ExcelProcessIdOf $null)) 'F Get-ExcelProcessIdOf：没有实例 → $null'
+Check ($null -eq (Get-ExcelProcessIdOf ([pscustomobject]@{}))) 'F Get-ExcelProcessIdOf：取不到窗口句柄 → $null'
 
 # Get-NewExcelProcessIds：相对快照做差集；没有快照 / 枚举失败时返回 $null（做不了差集，不能当成「没有新进程」）
 $script:fakeIds = [pscustomobject]@{ Calls = 1; Before = @(1); After = @(1, 2); Throw = $false; ThrowAfterFirst = $false }
@@ -701,12 +736,15 @@ function Reset-UnregisterFixture([int[]]$Before, [int[]]$After) {
     $script:fakeIds.Throw = $false; $script:fakeIds.ThrowAfterFirst = $false
     $script:fakeAlive = @{}; $script:fakeQuit = 0; $script:fakeLive = @{}
 }
-function Invoke-FakeUnregister([string]$Mode) {
+function Invoke-FakeUnregister([string]$Mode, [hashtable]$Extra = @{}) {
     # 注意：局部变量不要叫 $create——PowerShell 变量名不分大小写，会和 [string]$Create 参数当成同一个而把脚本块转成字符串
     $make = { New-FakeExcelApp $ains }
     if ($Mode -eq 'throw') { $make = { throw '按 CLSID 激活得到的仍不是 Microsoft Excel' } }
     # $probe 供 Wait-HostExit（进程是否已退出）；$liveProbe 供 council C2 的「卸载前已存在进程是否仍存活」判定
-    return (Invoke-AddInUnregister -CreateExcel $make -GetExcelIds $getIds -IsAlive $probe -IsLive $liveProbe -TimeoutSeconds 1 -PollMilliseconds 20 3>$null)
+    # Extra：按用例覆盖任意参数（GetOwnProcessId / StopProcess / TimeoutSeconds / StopGraceSeconds）
+    $p = @{ CreateExcel = $make; GetExcelIds = $getIds; IsAlive = $probe; IsLive = $liveProbe; TimeoutSeconds = 1; PollMilliseconds = 20 }
+    foreach ($k in @($Extra.Keys)) { $p[$k] = $Extra[$k] }
+    return (Invoke-AddInUnregister @p 3>$null 6>$null)
 }
 $liveProbe = { param($id) [bool]$script:fakeLive[$id] }
 Reset-UnregisterFixture @(1) @(1, 2)
@@ -742,6 +780,91 @@ Reset-UnregisterFixture @() @()
 $script:fakeIds.Throw = $true
 $r = Invoke-FakeUnregister 'throw'
 Check (-not $r.Unregistered -and -not $r.ExitConfirmed) 'F 卸载第 1 步：既没取得实例、又枚举不到进程 → 不确认'
+# 卸载第 1 步的超时兜底：只结束确认是自己拉起的实例；它消失了才算确认；不是自己的 → 不动、不确认
+$script:fakeStopped = @()
+$stopProbe = { param($ids) $script:fakeStopped += @($ids); foreach ($i in @($ids)) { $script:fakeAlive[[int]$i] = $false } }
+# $tickOk：辅助实例的启动时间（创建时记下的、结束前查到的，都是同一个值 → 身份对得上）
+$tickOk = { param($id) 555 }
+Reset-UnregisterFixture @(1) @(1, 2)
+$ains = New-FakeAddInList
+$script:fakeAlive = @{ 2 = $true }
+$r = Invoke-FakeUnregister 'ok' @{ GetOwnProcessId = { param($app) 2 }; GetOwnStartTicks = $tickOk; StopProcess = $stopProbe; TimeoutSeconds = 0; StopGraceSeconds = 2 }
+Check ($r.Unregistered -and $r.ExitConfirmed -and -not $r.Error) 'F 卸载第 1 步：实例到时没退出、结束自己拉起的那个 → 已注销并确认'
+Check ($script:fakeStopped.Count -eq 1 -and $script:fakeStopped[0] -eq 2) 'F 卸载第 1 步：只结束了记下的那个进程号'
+Reset-UnregisterFixture @(1) @(1, 2)
+$ains = New-FakeAddInList
+$script:fakeAlive = @{ 2 = $true }
+$script:fakeStopped = @()
+$r = Invoke-FakeUnregister 'ok' @{ GetOwnProcessId = { param($app) 3 }; GetOwnStartTicks = $tickOk; StopProcess = $stopProbe; TimeoutSeconds = 0; StopGraceSeconds = 0 }
+Check ($r.Unregistered -and -not $r.ExitConfirmed -and $script:fakeStopped.Count -eq 0) 'F 卸载第 1 步：没退出的不是自己拉起的那个 → 不结束、不确认'
+Reset-UnregisterFixture @(1) @(1, 2)
+$ains = New-FakeAddInList
+$script:fakeAlive = @{ 2 = $true }
+$script:fakeStopped = @()
+$r = Invoke-FakeUnregister 'ok' @{ GetOwnProcessId = { param($app) $null }; StopProcess = $stopProbe; TimeoutSeconds = 0; StopGraceSeconds = 0 }
+Check ($r.Unregistered -and -not $r.ExitConfirmed -and $script:fakeStopped.Count -eq 0) 'F 卸载第 1 步：查不到自己实例的进程号 → 不结束、不确认（与兜底之前一致）'
+Reset-UnregisterFixture @(1) @(1, 2)
+$ains = New-FakeAddInList
+$script:fakeAlive = @{ 2 = $true }
+$script:fakeStopped = @()
+$r = Invoke-FakeUnregister 'ok' @{ GetOwnProcessId = { param($app) 2 }; GetOwnStartTicks = $tickOk; StopProcess = { param($ids) throw '结束失败' }; TimeoutSeconds = 0; StopGraceSeconds = 2 }
+Check ($r.Unregistered -and -not $r.ExitConfirmed -and $script:fakeAlive[2]) 'F 卸载第 1 步：结束实例时出错 → 不确认（实例还在）'
+#   身份再认（2026-12-09 复核 P1）：只对进程号就结束，进程号被别的 Excel 复用时会结束错。
+#   探针：创建时记下的启动时间是 555，结束前查到的是 777（同一个进程号、已经不是当初那一个）→ 不结束、不确认
+Reset-UnregisterFixture @(1) @(1, 2)
+$ains = New-FakeAddInList
+$script:fakeAlive = @{ 2 = $true }
+$script:fakeStopped = @()
+$script:startCalls = 0
+$startFlip = { param($id) $script:startCalls++; if ($script:startCalls -eq 1) { return 555 } else { return 777 } }
+$r = Invoke-FakeUnregister 'ok' @{ GetOwnProcessId = { param($app) 2 }; GetOwnStartTicks = $startFlip; StopProcess = $stopProbe; TimeoutSeconds = 0; StopGraceSeconds = 0 } 3>$null
+Check ($r.Unregistered -and -not $r.ExitConfirmed -and $script:fakeStopped.Count -eq 0 -and $script:startCalls -eq 2) 'F 卸载第 1 步：进程号对得上但启动时间对不上（进程号已被复用）→ 不结束、不确认'
+#   创建实例时就读不到启动时间 → 结束前无从核对 → 不结束、不确认（宁可如实报残留）
+Reset-UnregisterFixture @(1) @(1, 2)
+$ains = New-FakeAddInList
+$script:fakeAlive = @{ 2 = $true }
+$script:fakeStopped = @()
+$r = Invoke-FakeUnregister 'ok' @{ GetOwnProcessId = { param($app) 2 }; GetOwnStartTicks = { param($id) $null }; StopProcess = $stopProbe; TimeoutSeconds = 0; StopGraceSeconds = 0 } 3>$null
+Check ($r.Unregistered -and -not $r.ExitConfirmed -and $script:fakeStopped.Count -eq 0) 'F 卸载第 1 步：创建时读不到启动时间 → 不结束、不确认'
+#   结束前再查启动时间时出错 → 不结束、不确认
+Reset-UnregisterFixture @(1) @(1, 2)
+$ains = New-FakeAddInList
+$script:fakeAlive = @{ 2 = $true }
+$script:fakeStopped = @()
+$r = Invoke-FakeUnregister 'ok' @{ GetOwnProcessId = { param($app) 2 }; GetOwnStartTicks = { param($id) throw '读取启动时间失败' }; StopProcess = $stopProbe; TimeoutSeconds = 0; StopGraceSeconds = 0 } 3>$null
+Check ($r.Unregistered -and -not $r.ExitConfirmed -and $script:fakeStopped.Count -eq 0) 'F 卸载第 1 步：读启动时间出错 → 不结束、不确认'
+# New-StopOwnExcelScriptBlock：进程号 + 启动时间都对得上才结束；列表里别的进程号任何情况下都不动
+$script:fakeStopped = @()
+$ownStop = New-StopOwnExcelScriptBlock -OwnProcessId 77 -StopProcess $stopProbe -OwnStartTicks 123 -GetStartTicks { param($id) 123 }
+& $ownStop @(77, 78) 6>$null
+Check ($script:fakeStopped.Count -eq 1 -and $script:fakeStopped[0] -eq 77) 'F New-StopOwnExcelScriptBlock：进程号与启动时间都对得上 → 只结束自己的那个，别的留着'
+$script:fakeStopped = @()
+$ownStop = New-StopOwnExcelScriptBlock -OwnProcessId 77 -StopProcess $stopProbe -OwnStartTicks 123 -GetStartTicks { param($id) 999 }
+& $ownStop @(77, 78) 3>$null 6>$null
+Check ($script:fakeStopped.Count -eq 0) 'F New-StopOwnExcelScriptBlock：启动时间对不上（进程号已被复用）→ 不结束'
+$script:fakeStopped = @()
+$ownStop = New-StopOwnExcelScriptBlock 77 $stopProbe
+& $ownStop @(77, 78) 3>$null 6>$null
+Check ($script:fakeStopped.Count -eq 0) 'F New-StopOwnExcelScriptBlock：没给启动时间 / 查询办法 → 不结束（fail-closed）'
+# Get-ExcelProcessStartTicks：真实进程读得到；进程号不存在 / 读不到 → $null；进程对象读完即释放
+$t = Get-ExcelProcessStartTicks $PID
+Check ($null -ne $t -and $t -is [long] -and $t -gt 0) 'F Get-ExcelProcessStartTicks：真实进程 → 启动时间（Ticks）'
+Check ((Get-ExcelProcessStartTicks $PID) -eq $t) 'F Get-ExcelProcessStartTicks：同一个进程两次读到的启动时间相同'
+Check ($null -eq (Get-ExcelProcessStartTicks 999999)) 'F Get-ExcelProcessStartTicks：进程号不存在 → $null'
+$script:fakeDisposed = 0
+$fakeProc = [pscustomobject]@{ StartTime = [datetime]'2020-01-01 00:00:01' }
+Add-Member -InputObject $fakeProc ScriptMethod Dispose { $script:fakeDisposed++ } -Force
+$t2 = Get-ExcelProcessStartTicks 5 { $fakeProc }
+Check ($t2 -eq ([datetime]'2020-01-01 00:00:01').Ticks -and $script:fakeDisposed -eq 1) 'F Get-ExcelProcessStartTicks：按进程对象读启动时间，读完释放'
+#   读不到启动时间（假进程对象：读属性就抛错）→ $null，进程对象照样释放
+$fakeBoom = [pscustomobject]@{}
+Add-Member -InputObject $fakeBoom ScriptProperty StartTime { throw '拒绝访问' } -Force
+Add-Member -InputObject $fakeBoom ScriptMethod Dispose { $script:fakeDisposed++ } -Force
+$t3 = Get-ExcelProcessStartTicks 5 { $fakeBoom } 2>$null
+Check ($null -eq $t3 -and $script:fakeDisposed -eq 2) 'F Get-ExcelProcessStartTicks：读不到启动时间 → $null，进程对象照样释放'
+#   真实的系统进程（pid 4）通常读不到启动时间：结果是 $null（读得到则是正数），绝不能是 0
+$tSys = Get-ExcelProcessStartTicks 4 2>$null
+Check ((($null -eq $tSys) -or ($tSys -is [long] -and $tSys -gt 0))) ('F Get-ExcelProcessStartTicks：系统进程读不到启动时间 → $null（不返回 0）；实际 ' + $(if ($null -eq $tSys) { '$null' } else { $tSys }))
 
 # 「禁用的项目」二进制值：按完整文件名匹配（值内是 UTF-16 文本：12 字节头 + 路径 + NUL [+ ProgID + NUL]）
 function New-DisabledBlob([string[]]$Parts) {
@@ -882,6 +1005,77 @@ Check ($res.Count -eq 0) 'F2 机器级残留核验：全部干净 → 空清单�
 Remove-Item $mDir -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item $mHive -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item $f2dir -Recurse -Force -ErrorAction SilentlyContinue
+
+# F2-7 install-elevated.ps1：取看门狗进程不再误杀（2.0 第八轮，2026-12-08）
+# 现场依据（2026-12-07 22:43）：旧规则「命令行里同时出现 AttachLink 和 watchdog 就算」，把编排者自己的 shell
+# （powershell.exe，命令行恰好带着这两个词）当成看门狗强杀，提权包装进程随之中断、计划任务停在 Disabled。
+# 现在：.NET 看门狗和启动器按进程名认；脚本宿主必须带着看门狗脚本 / 启动器的路径；自己、祖先、后代一律不动。
+$elText3 = Get-FunctionsText $elevPath @('Test-WatchdogCommandLine', 'Get-ProtectedProcessIds', 'Get-WatchdogProcessObjects', 'Stop-WatchdogProcesses')
+Check ($elText3.Contains('function Test-WatchdogCommandLine') -and $elText3.Contains('function Get-ProtectedProcessIds') -and $elText3.Contains('function Get-WatchdogProcessObjects') -and $elText3.Contains('function Stop-WatchdogProcesses')) 'F2-7 取到 install-elevated.ps1 的看门狗进程判定函数'
+. ([scriptblock]::Create($elText3))
+Check (-not $elText3.Contains("-like '*AttachLink*watchdog*'")) 'F2-7 旧规则（命令行同时带两个词就算看门狗）已从脚本里移除'
+$wdPs = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\Program Files\AttachLink\watchdog.ps1" -XlamPath "C:\Program Files\AttachLink\AttachLink.xlam"'
+$victim = 'powershell.exe -NoProfile -Command "cd ''D:\Code\Projects\excel-attach-addin\2.0''; powershell -File scripts\test-watchdog-units.ps1; Get-ChildItem dist\AttachLink.xlam"'
+Check (Test-WatchdogCommandLine 'AttachLink.Watchdog.exe' '"AttachLink.Watchdog.exe" -XlamPath "C:\Program Files\AttachLink\AttachLink.xlam"') 'F2-7 进程名判定：.NET 看门狗（AttachLink.Watchdog.exe）→ 是'
+Check (Test-WatchdogCommandLine 'AttachLink.WatchdogLauncher.exe' '') 'F2-7 进程名判定：启动器（AttachLink.WatchdogLauncher.exe）→ 是'
+Check (Test-WatchdogCommandLine 'C:\Program Files\AttachLink\AttachLink.Watchdog.exe' '') 'F2-7 进程名判定：名字带路径也按文件名认'
+Check (Test-WatchdogCommandLine 'powershell.exe' $wdPs) 'F2-7 脚本宿主判定：部署目录下的 watchdog.ps1（PowerShell 回退 / 旧 VBS 启动器的子进程）→ 是'
+Check (Test-WatchdogCommandLine 'powershell.exe' 'powershell.exe -NoProfile -File "D:\Code\Projects\excel-attach-addin\2.0\scripts\watchdog.ps1" -IntervalSeconds 2') 'F2-7 脚本宿主判定：仓库 scripts\watchdog.ps1 → 是'
+Check (Test-WatchdogCommandLine 'wscript.exe' 'wscript.exe "C:\Program Files\AttachLink\watchdog_launcher.vbs"') 'F2-7 脚本宿主判定：旧 VBS 启动器 watchdog_launcher.vbs → 是'
+Check (Test-WatchdogCommandLine 'POWERSHELL.EXE' 'powershell.exe -File "c:\program files\ATTACHLINK\Watchdog.PS1"') 'F2-7 脚本宿主判定：不分大小写'
+Check (-not (Test-WatchdogCommandLine 'powershell.exe' $victim)) 'F2-7 误杀回归：命令行同时带着两个词的普通 shell → 不是看门狗'
+Check (-not (Test-WatchdogCommandLine 'powershell.exe' 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "D:\Code\Projects\excel-attach-addin\2.0\build\run-elevated.ps1" -MachineDir "C:\Program Files\AttachLink" -Tag watchdog')) 'F2-7 误杀回归：提权包装脚本自己的宿主（部署目录后面跟着引号，不是看门狗脚本路径）→ 不是'
+Check (-not (Test-WatchdogCommandLine 'powershell.exe' 'powershell.exe -File "C:\Program Files\AttachLink\watchdog2.ps1"')) 'F2-7 脚本宿主判定：同目录下名字相近的别的脚本 → 不是'
+Check (-not (Test-WatchdogCommandLine 'powershell.exe' 'powershell.exe -File "C:\Program Files\AttachLink\watchdog.ps1.bak"')) 'F2-7 脚本宿主判定：watchdog.ps1.bak（后面还跟着字符）→ 不是'
+Check (-not (Test-WatchdogCommandLine 'powershell.exe' 'powershell.exe -File "C:\Program Files\AttachLinkX\watchdog.ps1"')) 'F2-7 脚本宿主判定：部署目录名不完整（AttachLinkX）→ 不是'
+Check (-not (Test-WatchdogCommandLine 'powershell.exe' 'powershell.exe -File "C:\Other\watchdog.ps1"')) 'F2-7 脚本宿主判定：别的目录下的 watchdog.ps1 → 不是'
+Check (-not (Test-WatchdogCommandLine 'powershell.exe' 'powershell.exe -File "D:\x\myscripts\watchdog.ps1"')) 'F2-7 脚本宿主判定：myscripts\watchdog.ps1（scripts 前面不是路径分隔符）→ 不是'
+Check (-not (Test-WatchdogCommandLine 'powershell.exe' '')) 'F2-7 脚本宿主判定：读不到命令行 → 不是'
+Check (-not (Test-WatchdogCommandLine '' $wdPs)) 'F2-7 进程名为空 → 不是'
+Check (-not (Test-WatchdogCommandLine 'excel.exe' 'excel.exe "C:\Program Files\AttachLink\AttachLink.xlam"')) 'F2-7 脚本宿主判定：其它程序名（excel.exe）即使带着部署目录 → 不是'
+Check (-not (Test-WatchdogCommandLine 'cmd.exe' 'cmd.exe /c dir "C:\Program Files\AttachLink\watchdog.ps1"')) 'F2-7 脚本宿主判定：cmd.exe 不在脚本宿主之列 → 不是'
+# 2026-12-08 oracle T1：powershell.exe 分支要求脚本路径紧跟在 -File（含缩写、大小写不敏感）之后——
+# 只是「读脚本内容」的 powershell -Command 同名进程不再被当成看门狗强杀。
+Check (Test-WatchdogCommandLine 'powershell.exe' 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\PROGRA~1\AttachLink\watchdog.ps1 -XlamPath x') 'F2-7 -File 锚定：不带引号的 8.3 短路径 → 是'
+Check (Test-WatchdogCommandLine 'powershell.exe' 'powershell.exe -f "D:\x\scripts\watchdog.ps1"') 'F2-7 -File 锚定：-f 缩写 → 是'
+Check (Test-WatchdogCommandLine 'powershell.exe' 'powershell -FILE "C:\Program Files\AttachLink\watchdog.ps1"') 'F2-7 -File 锚定：-FILE 大写 → 是'
+Check (-not (Test-WatchdogCommandLine 'powershell.exe' 'powershell.exe -NoProfile -Command "Get-Content ''C:\Program Files\AttachLink\watchdog.ps1''"')) 'F2-7 -File 锚定：-Command 里只是读脚本内容 → 不是'
+Check (-not (Test-WatchdogCommandLine 'powershell.exe' 'powershell.exe -NoProfile -Command Get-Content "C:\Program Files\AttachLink\watchdog.ps1" | Select-Object -First 5')) 'F2-7 -File 锚定：-Command 读前几行（-First 不是 -File）→ 不是'
+Check (-not (Test-WatchdogCommandLine 'powershell.exe' 'powershell.exe -NoProfile -Command "& ''C:\Program Files\AttachLink\watchdog.ps1'' -XlamPath x"')) 'F2-7 -File 锚定：-Command 里直接调用脚本 → 不是'
+Check (-not (Test-WatchdogCommandLine 'powershell.exe' 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "D:\x\AttachLink\watchdog.ps1.bak"')) 'F2-7 -File 锚定：watchdog.ps1.bak（-File 带的路径结尾不符）→ 不是'
+function F27Proc([int]$Id, [int]$Parent, [string]$Name, [string]$Cmd) { [pscustomobject]@{ ProcessId = $Id; ParentProcessId = $Parent; Name = $Name; CommandLine = $Cmd } }
+$snap = @(
+    (F27Proc 100 50 'a.exe' ''), (F27Proc 50 4 'b.exe' ''), (F27Proc 4 0 'c.exe' ''),
+    (F27Proc 200 100 'd.exe' ''), (F27Proc 210 200 'e.exe' ''), (F27Proc 300 50 'f.exe' ''), (F27Proc 400 999 'g.exe' ''),
+    (F27Proc 700 701 'h.exe' ''), (F27Proc 701 700 'i.exe' ''))
+$prot = Get-ProtectedProcessIds -RootPid 100 -Procs $snap
+Check ($prot -is [System.Collections.Generic.HashSet[int]] -and $prot.Count -eq 5 -and @(@(100, 50, 4, 200, 210) | Where-Object { -not $prot.Contains($_) }).Count -eq 0 -and -not $prot.Contains(300) -and -not $prot.Contains(400)) 'F2-7 受保护进程：自己 + 祖先链 + 全部后代；兄弟分支和无关进程不算'
+$prot = Get-ProtectedProcessIds -RootPid 700 -Procs $snap
+Check ($prot.Count -eq 2 -and $prot.Contains(700) -and $prot.Contains(701)) 'F2-7 受保护进程：祖先链成环时不死循环'
+$prot = Get-ProtectedProcessIds -RootPid 12345 -Procs $snap
+Check ($prot.Count -eq 1 -and $prot.Contains(12345)) 'F2-7 受保护进程：快照里没有自己 → 只含自己'
+Check (@(Get-ProtectedProcessIds -RootPid 12345 -Procs $null).Count -eq 1) 'F2-7 受保护进程：空快照不抛异常'
+# 取进程 + 结束进程：换成假的进程快照和假的 Stop-Process（只在下面这个子作用域里顶替，出来即失效）。
+# 「真看门狗」用的是本机不可能存在的进程号——万一顶替没生效，也不会结束任何真实进程。
+& {
+    $script:f27snap = @(
+        (F27Proc $PID 4001 'powershell.exe' $wdPs),        # 自己：命令行碰巧就像看门狗
+        (F27Proc 4001 4 'powershell.exe' $wdPs),           # 父进程
+        (F27Proc 4002 $PID 'AttachLink.Watchdog.exe' ''),  # 子进程
+        (F27Proc 5100 4 'powershell.exe' $victim),         # 2026-12-07 被误杀的那种 shell
+        (F27Proc 2000000001 4 'AttachLink.Watchdog.exe' '"AttachLink.Watchdog.exe" -XlamPath "C:\Program Files\AttachLink\AttachLink.xlam"'),
+        (F27Proc 2000000002 2000000001 'powershell.exe' $wdPs),
+        (F27Proc 5200 4 'excel.exe' ''))
+    function Get-CimInstance { [CmdletBinding()] param([Parameter(Position = 0)][string]$ClassName) return $script:f27snap }
+    function Stop-Process { [CmdletBinding()] param([int]$Id, [switch]$Force) [void]$script:f27stopped.Add($Id) }
+    $script:f27stopped = New-Object System.Collections.ArrayList
+    $got = @(Get-WatchdogProcessObjects)
+    Check ((($got | ForEach-Object { $_.ProcessId }) -join ',') -eq '2000000001,2000000002') ('F2-7 取看门狗进程：只取真正的看门狗（自己 / 祖先 / 后代 / 无关 shell / Excel 都不在内）；实际 ' + (($got | ForEach-Object { $_.ProcessId }) -join ','))
+    Stop-WatchdogProcesses
+    Check (($script:f27stopped -join ',') -eq '2000000001,2000000002') ('F2-7 结束看门狗：只结束判定出来的进程；实际 ' + ($script:f27stopped -join ','))
+}
+Check ((Get-Command Stop-Process).CommandType -eq 'Cmdlet' -and (Get-Command Get-CimInstance).CommandType -eq 'Cmdlet') 'F2-7 顶替用的假函数只在子作用域里有效（出来后仍是系统命令）'
+Remove-Item Function:F27Proc -ErrorAction SilentlyContinue
 
 # F2-6 install-elevated.ps1：计划任务登记后的回读核验 + 登记编排
 # 现场依据（2026-11-30，装了 360 的备用机）：Register-ScheduledTask -Force 报「Unspecified error」却没终止脚本，
@@ -1275,7 +1469,70 @@ if ($deployedDiffers) {
     }
 }
 
+
+# ---------------------------------------------------------------------
+# F2-8 提权传参（packaging\elevated-capture.ps1）+ watchdog.conf 自愈（build\install-elevated.ps1）
+#   2026-12-08：旧缺陷——elevated-capture.ps1 把参数整串当一个位置参数传给目标脚本，
+#   install-elevated.ps1 的「-Uninstall」被按位置绑到 $WatchdogParentFilter 并写进 watchdog.conf
+#   的 ParentAllowlist=（/uninstall-elevated 实机复现：看门狗从此不附着任何 Excel）。
+'=== F2-8. 提权传参（elevated-capture.ps1）与 watchdog.conf 自愈（install-elevated.ps1）==='
+$f28 = Join-Path $env:TEMP ('opencode\wdunits-f28-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $f28 | Out-Null
+$probe = Join-Path $f28 'probe.ps1'
+# 探针：与 install-elevated.ps1 相同形状的参数块；打印实际绑定到的值后 exit 7（顺带验证退出码透传）
+Set-Content -Path $probe -Encoding UTF8 -Value @(
+    'param([switch]$Uninstall, [string]$WatchdogParentFilter = '''', [switch]$ClearWatchdogParentFilter)',
+    '"PROBE Uninstall=$Uninstall Filter=[$WatchdogParentFilter] Clear=$ClearWatchdogParentFilter"',
+    'exit 7'
+)
+$capPath = Join-Path $repo 'packaging\elevated-capture.ps1'
+$f28log = Join-Path $f28 'cap1.log'
+& powershell -NoProfile -ExecutionPolicy Bypass -File $capPath -Target $probe -TargetArgs '-Uninstall' -Log $f28log | Out-Null
+Check ($LASTEXITCODE -eq 7) ('F2-8 传参：-TargetArgs "-Uninstall" → 探针 exit 7 透传；实际 ' + $LASTEXITCODE)
+$f28text = @(Get-Content $f28log -ErrorAction SilentlyContinue) -join "`n"
+Check ($f28text.Contains('PROBE Uninstall=True Filter=[] Clear=False')) ('F2-8 传参：-Uninstall 按开关绑定（不再落进 Filter）、另两个保持默认；日志=' + ($f28text -replace "`n", ' | '))
+$f28log2 = Join-Path $f28 'cap2.log'
+& powershell -NoProfile -ExecutionPolicy Bypass -File $capPath -Target $probe -Log $f28log2 | Out-Null
+Check ($LASTEXITCODE -eq 7) ('F2-8 传参：无参数 → 行为与以前一致，退出码仍透传；实际 ' + $LASTEXITCODE)
+$f28text2 = @(Get-Content $f28log2 -ErrorAction SilentlyContinue) -join "`n"
+Check ($f28text2.Contains('PROBE Uninstall=False Filter=[] Clear=False')) 'F2-8 传参：无参数 → 三个值都是默认（原有行为不变）'
+$f28log3 = Join-Path $f28 'cap3.log'
+& powershell -NoProfile -ExecutionPolicy Bypass -File $capPath -Target $probe -TargetArgs '-Uninstall -WatchdogParentFilter sjp7.exe -ClearWatchdogParentFilter' -Log $f28log3 | Out-Null
+$f28text3 = @(Get-Content $f28log3 -ErrorAction SilentlyContinue) -join "`n"
+Check ($f28text3.Contains('PROBE Uninstall=True Filter=[sjp7.exe] Clear=True')) ('F2-8 传参：开关 + 带值参数混用各归各位；日志=' + ($f28text3 -replace "`n", ' | '))
+$f28log4 = Join-Path $f28 'cap4.log'
+& powershell -NoProfile -ExecutionPolicy Bypass -File $capPath -Target $probe -TargetArgs '-WatchdogParentFilter \"a b.exe\"' -Log $f28log4 | Out-Null
+$f28text4 = @(Get-Content $f28log4 -ErrorAction SilentlyContinue) -join "`n"
+Check ($LASTEXITCODE -ne 0) ('F2-8 传参：带空格的引号值 → 报错退出非 0；实际 ' + $LASTEXITCODE)
+Check ($f28text4.Contains('[异常]') -and $f28text4.Contains('不支持这种写法')) ('F2-8 传参：带空格的引号值 → 日志有 [异常] 与说明；日志=' + ($f28text4 -replace "`n", ' | '))
+Check (-not $f28text4.Contains('PROBE')) 'F2-8 传参：带空格的引号值 → 探针没被调用（日志无 PROBE 行）'
+
+# 自愈函数：从 install-elevated.ps1 取出 Repair-WatchdogParentFilter 文本，点源载入后用临时 conf 实测
+$f28repairText = Get-FunctionsText $elevPath @('Repair-WatchdogParentFilter')
+Check ($f28repairText.Contains('function Repair-WatchdogParentFilter')) 'F2-8 自愈：取到 install-elevated.ps1 的 Repair-WatchdogParentFilter'
+. ([scriptblock]::Create($f28repairText))
+$f28conf = Join-Path $f28 'watchdog.conf'
+Set-Content -Path $f28conf -Encoding ASCII -Value 'ParentAllowlist=-Uninstall'
+$f28msg = Repair-WatchdogParentFilter $f28conf
+Check (-not (Test-Path $f28conf)) 'F2-8 自愈：白名单只有 -Uninstall → watchdog.conf 整个删除'
+Check ($f28msg.Contains('-Uninstall') -and $f28msg.Contains('已删除')) ('F2-8 自愈：删除时日志说明清掉了什么；msg=' + $f28msg)
+Set-Content -Path $f28conf -Encoding ASCII -Value 'ParentAllowlist=-Uninstall,sjp7.exe'
+$f28msg = Repair-WatchdogParentFilter $f28conf
+$f28text = (Get-Content $f28conf -Raw).Trim()
+Check ($f28text -eq 'ParentAllowlist=sjp7.exe') ('F2-8 自愈：-Uninstall,sjp7.exe → 只剩 sjp7.exe；实际 ' + $f28text)
+Check ($f28msg.Contains('-Uninstall') -and $f28msg.Contains('sjp7.exe')) ('F2-8 自愈：改写时日志说明清掉与保留；msg=' + $f28msg)
+[IO.File]::WriteAllText($f28conf, "ParentAllowlist=sjp7.exe,et.exe`r`nOtherLine=keep", [Text.Encoding]::ASCII)
+$f28msg = Repair-WatchdogParentFilter $f28conf
+Check (-not $f28msg) 'F2-8 自愈：名单正常 → 不改、不写日志'
+$f28text = (Get-Content $f28conf -Raw)
+Check ($f28text.Contains('sjp7.exe,et.exe') -and $f28text.Contains('OtherLine=keep')) 'F2-8 自愈：名单正常 → 内容未动（其余行原样保留）'
+Remove-Item $f28conf -Force
+$f28msg = Repair-WatchdogParentFilter $f28conf
+Check (-not $f28msg) 'F2-8 自愈：没有 conf → 什么都不做'
+Remove-Item $f28 -Recurse -Force -ErrorAction SilentlyContinue
 '--- 清理 ---'
 try { Remove-Item $base -Recurse -Force -ErrorAction SilentlyContinue } catch {}
 try { Remove-Item $regBase -Recurse -Force -ErrorAction SilentlyContinue } catch {}
 "RESULT: " + $(if ($ok) { 'PASS' } else { 'FAIL' })
+# 退出码与结果一致（2026-12-09 复核 P3 同类）：只看退出码的回归驱动不能把 RESULT: FAIL 当成通过
+if (-not $ok) { exit 1 }
