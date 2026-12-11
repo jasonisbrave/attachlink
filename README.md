@@ -710,13 +710,15 @@ powershell -ExecutionPolicy Bypass -File build\build.ps1
 
 2026-11-18 的双重复核记录（oracle 视角的架构与方案建议 O1–O14、explorer 视角的逐文件代码核对 E1–E7）与当轮修复后验证，已于 2026-11-25 移入仓库中的 [WORKLOG.md](https://github.com/jasonisbrave/attachlink/blob/1.0/WORKLOG.md) 的「十二、历史复核记录」；其中的状态仅反映复核当日，当前口径以本 README 各章节为准。
 
-### v1.7.3（未发版）
+### v1.7.3（2026-12-11）
 
-- 构建：`1.7\dist\AttachLink.xlam` 405602 B，SHA-256 前 16 位 `6726FABBE8198DB7`。
+- 构建：`1.7\dist\AttachLink.xlam` 405602 B，SHA-256 前 16 位 `6726FABBE8198DB7`；安装器 `AttachLinkSetup.exe` 12419079 B，SHA-256 前 16 位 `329970A37ED3500F`，`/selfcheck` 退出码 0。
 - 新功能：
-  - 从 2.0 线移植「拾取单元格」：功能区新增「引用」组（底稿引用 / 拾取单元格 / 打开源工作簿 / 插入引用）与两行实时预览；拾取期间由类模块 `AttachLinkPickListener` 临时监听点选，结束即释放。
-  - 归档迁移结束时在同级自动生成「！附件目录.xlsx」：五列（超链接位置 / 显示名称 / 对应附件 / 操作人 / 修改时间），点「超链接位置」直接导航到底稿的工作表与单元格；自动筛选、表头批注、打印区域、缩放 95，版式对齐 Re-Filing 0.8.6。
-- 回归：`test-ribbon`、`test-cellref`（334 项通过、2 项跳过）、`test-catalog`、`test-migrate`（64 项通过）、`test-init-contract` 均为 `RESULT: PASS`；`build\build.ps1` 的编译与五项自检通过（版本自报 1.7.3）。
+  - 从 2.0 线移植「拾取单元格」：功能区新增「引用」组（底稿引用 / 拾取单元格 / 打开源工作簿 / 插入引用）与两行实时预览；拾取期间由类模块 `AttachLinkPickListener` 临时监听点选，结束即释放；加载项卸载时释放监听并收掉本功能打开的只读源副本。
+  - 归档迁移结束时在同级自动生成「！附件目录.xlsx」：五列（超链接位置 / 显示名称 / 对应附件 / 操作人 / 修改时间），点「超链接位置」直接导航到底稿的工作表与单元格；自动筛选、表头批注、打印区域、缩放 95，版式对齐 Re-Filing 0.8.6。重跑保留 F 列以后的人工列，外来同名文件或无「附件目录」表时拒绝覆盖。
+- 独立复核：GLM 5.3 复审，P1 无；应修项已整（Auto_Close 收尾、目录归属前置、扫描快照、迁移跳过目录文件、版式写入回读告警）。
+- 回归：`test-ribbon`（499 项）、`test-cellref`（334 项通过、2 项既有跳过）、`test-catalog`（含空目录 0 条链接与无目录表外来文件拒绝）、`test-migrate`（64 项）、`test-init-contract`、`test-crossref-open`（104 项）、`test-crossref-menu`、`test-compile-probe` 均为 `RESULT: PASS`。
+- 发布：`release\AttachLink-1.7.3.zip` 12215651 B、SHA-256 `17f90ac5c10467a1…b0`；`latest.json` 893 B、SHA-256 `ae6590b6bd3442…54`（已用现行发布密钥签名，1.x 线验签通过）；Release <https://github.com/jasonisbrave/attachlink/releases/tag/v1.7.3> 标为「最新版」，target `1.0`。`build\verify-channels.ps1 -Expect 1.x=1.7.3` 结论「1.x 通过；2.0 未发布」（2.0 线清单尚未发布，属预期，退出码 2）；发布后下载回来的 zip 与 `latest.json` 哈希与本地一致。
 
 ### v1.7.2
 
