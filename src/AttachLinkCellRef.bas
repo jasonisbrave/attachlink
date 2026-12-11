@@ -613,7 +613,7 @@ Public Function AttachLinkCellRef_OpenSourceByPath(ByVal path As String) As Bool
             Set wb = Nothing
             RestoreAppState prevEvents, prevAlerts, prevScreen, prevAutoSec, haveAutoSec
             stateChanged = False
-            lastOpenNote = "打开源工作簿时出错：" & failDesc & leftOpenNote
+            lastOpenNote = "打开源工作簿时出错：" & failDesc & leftOpenNote & CloudSuffix(path)
             SayUser lastOpenNote, vbExclamation, "AttachLink"
             Exit Function
         End If
@@ -655,10 +655,10 @@ Public Function AttachLinkCellRef_OpenSourceByPath(ByVal path As String) As Bool
                            "无法确认是同一本。请改用该工作簿打开时显示的路径，或直接在那本工作簿里选取单元格。"
         ElseIf lastOpenReturnedNothing Then
             lastOpenNote = "Excel 打开该文件后没有交回工作簿：它可能以受保护视图方式打开了（请在源工作簿里点「启用编辑」，" & _
-                           "再重新拾取），也可能已经开着、只是路径写法不同（请直接在那本工作簿里选取单元格）。"
+                           "再重新拾取），也可能已经开着、只是路径写法不同（请直接在那本工作簿里选取单元格）。" & CloudSuffix(path)
         Else
             lastOpenNote = "无法读取源工作簿（文件可能在受保护视图中打开，或被锁定、格式不支持）。" & vbCrLf & _
-                           "请先在源工作簿里点「启用编辑」，再重新拾取。" & leftOpenNote
+                           "请先在源工作簿里点「启用编辑」，再重新拾取。" & leftOpenNote & CloudSuffix(path)
         End If
         SayUser lastOpenNote, vbExclamation, "AttachLink"
         Exit Function
@@ -736,7 +736,7 @@ Fail:
         RestoreAppState prevEvents, prevAlerts, prevScreen, prevAutoSec, haveAutoSec
         stateChanged = False
     End If
-    SayUser "打开源工作簿时出错：" & failDesc, vbExclamation, "AttachLink"
+    SayUser "打开源工作簿时出错：" & failDesc & CloudSuffix(path), vbExclamation, "AttachLink"
 End Function
 
 ' 测试钩子（隐藏实例经 Application.Run 调用；生产不调用）：跳过文件对话框，
@@ -800,6 +800,15 @@ Private Sub SayUser(ByVal msg As String, ByVal style As Long, ByVal title As Str
     If testNoMsg Then Exit Sub
     MsgBox msg, style, title
 End Sub
+
+' 失败文案后面补一句云文件说明（不是 OneDrive / SharePoint 的按需文件或离线文件时返回空串）。
+Private Function CloudSuffix(ByVal path As String) As String
+    Dim h As String
+    On Error Resume Next
+    CloudSuffix = ""
+    h = AttachLink_CloudHintForPath(path)
+    If Len(h) > 0 Then CloudSuffix = vbCrLf & h
+End Function
 
 '把一份已经打开的工作簿定为源（「打开源工作簿」打开后走这里）。
 '只记下工作簿，不把当时的活动单元格当作拾取结果：功能区显示的是「请在里面点选要引用的格子」，

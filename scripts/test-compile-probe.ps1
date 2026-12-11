@@ -122,6 +122,8 @@ $entryTable = [ordered]@{
     'AttachLink_TestReentrySeen'      = @{ mode = 'phase2' }   # 重入拦截结果读取
     'AttachLink_TestThrowAtInsert'    = @{ mode = 'phase2'; args = @('NUM:0') }   # 包装器兜底注入归零
     'AttachLink_TestWebPathGate'      = @{ mode = 'phase2'; args = @('STR:https://example.test/wb.xlsx') }   # 网页闸
+    'AttachLink_CloudHintForPath'     = @{ mode = 'phase2'; args = @('STR:C:\no-such-cloud-file.txt') }   # 云占位符提示：文件不存在 → 空串
+    'AttachLink_TestSetCloudAttrs'    = @{ mode = 'compile-only' }   # 测试钩子：注入文件属性，由 test-cellref.ps1 调用
     # ---- 2.0 功能区回调（src\AttachLinkRibbon.bas）：经自检驱动逐个调用，返回必须是 OK ----
     'AttachLinkRibbon_OnLoad'         = @{ mode = 'ribbon' }
     'AttachLinkRibbon_OnAction'       = @{ mode = 'ribbon' }

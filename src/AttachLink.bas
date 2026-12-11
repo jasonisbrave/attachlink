@@ -184,6 +184,19 @@ Public Const ATTACHLINK_VERSION As String = "2.0.0"
 
 Private Const MENU_TAG As String = "AttachLinkCtx"
 
+' 云文件属性（2026-12-11）：OneDrive / SharePoint 的「按需文件」在资源管理器里只是一个占位符，
+' 读取时才透明下载；离线或未下载时 Workbooks.Open 会失败，但错误里看不出原因。这里读文件属性里的
+' OFFLINE / RECALL_ON_OPEN / RECALL_ON_DATA_ACCESS 三个位，命中就补一句可执行的说明。
+' W 版 API 配 StrPtr：路径里的中文和空格不会被转成 ANSI。
+Private Declare PtrSafe Function AttachLink_GetFileAttributesW Lib "kernel32" Alias "GetFileAttributesW" (ByVal lpFileName As LongPtr) As Long
+Private Const ATTACHLINK_FILE_ATTRIBUTE_OFFLINE As Long = &H1000
+Private Const ATTACHLINK_FILE_ATTRIBUTE_RECALL_ON_OPEN As Long = &H40000
+Private Const ATTACHLINK_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS As Long = &H400000
+' 测试钩子（生产不调用）：testCloudAttrsOn=True 时把 testCloudAttrs 当作读到的属性——
+' 隐藏实例里造不出真正的云占位符，属性判定只能靠注入演练。
+Private testCloudAttrsOn As Boolean
+Private testCloudAttrs As Long
+
 ' ■ VBA 位置规则：模块级 Declare 必须放在【第一条过程之前】（本声明区）。
 ' 曾放在模块中段导致全量编译失败——SaveAs(xlam) 触发全项目编译时报
 ' 0x800A03EC 或产物宏不可用，而按需编译的 Run 却正常，极具迷惑性
@@ -1299,6 +1312,7 @@ End Function
 Public Sub CrossRefObtainTarget(ByVal hostWb As Object, ByVal hostCells As Object, ByVal targetPath As String, _
                                 ByRef targetWb As Object, ByRef openedByUs As Boolean, ByRef sheetList As String, _
                                 Optional ByRef note As String = "", Optional ByVal couple As Boolean = False)
+    Dim cloudNote As String
     On Error GoTo Fail
     Set targetWb = Nothing
     openedByUs = False
@@ -1313,7 +1327,11 @@ Public Sub CrossRefObtainTarget(ByVal hostWb As Object, ByVal hostCells As Objec
     AttachLink_OpenTargetReadOnly targetPath, targetWb, openedByUs, note, hostWb
     If targetWb Is Nothing Then
         If couple Then
-            If Len(note) = 0 Then note = "无法读取目标底稿（文件可能被锁定或格式不支持）。"
+            If Len(note) = 0 Then
+                note = "无法读取目标底稿（文件可能被锁定或格式不支持）。"
+                cloudNote = AttachLink_CloudHintForPath(targetPath)
+                If Len(cloudNote) > 0 Then note = note & vbCrLf & cloudNote
+            End If
             MsgBox note, vbExclamation, "AttachLink"
         End If
         RestoreHostIfNeeded hostWb, couple
@@ -1919,6 +1937,39 @@ Private Function IsWebPathWorkbook(ByVal wb As Object) As Boolean
     On Error Resume Next
     IsWebPathWorkbook = (Len(WebPathGateText(CStr(wb.Path))) > 0)
     Err.Clear
+End Function
+
+' 测试钩子（生产不调用）：把下一次属性读取强制成 attrs；传 -1 恢复真实读取。返回上一次的值。
+Public Function AttachLink_TestSetCloudAttrs(ByVal attrs As Long) As Long
+    On Error Resume Next
+    If testCloudAttrsOn Then
+        AttachLink_TestSetCloudAttrs = testCloudAttrs
+    Else
+        AttachLink_TestSetCloudAttrs = -1
+    End If
+    testCloudAttrs = attrs
+    testCloudAttrsOn = (attrs >= 0)
+End Function
+
+' 云占位符 / 离线文件的补充说明（"" = 不是，调用方不用追加）。
+' 只看三个属性位；文件不存在时 GetFileAttributesW 返回 -1，同样返回 ""。
+' 用于「打开源工作簿」「底稿引用」读取目标失败时，把「受保护视图 / 被锁定」之外最常见的一种原因说出来。
+Public Function AttachLink_CloudHintForPath(ByVal path As String) As String
+    Dim attrs As Long
+    On Error Resume Next
+    AttachLink_CloudHintForPath = ""
+    If Len(path) = 0 Then Exit Function
+    If testCloudAttrsOn Then
+        attrs = testCloudAttrs
+    Else
+        attrs = AttachLink_GetFileAttributesW(StrPtr(path))
+    End If
+    If attrs = -1 Then Exit Function
+    If (attrs And ATTACHLINK_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) <> 0 Or _
+       (attrs And ATTACHLINK_FILE_ATTRIBUTE_RECALL_ON_OPEN) <> 0 Or _
+       (attrs And ATTACHLINK_FILE_ATTRIBUTE_OFFLINE) <> 0 Then
+        AttachLink_CloudHintForPath = "这个文件还没下载到本机（OneDrive / SharePoint 的按需文件，或当前处于离线状态）：请联网后在资源管理器里右键它选「始终保留在此设备上」，等同步完成后再试。"
+    End If
 End Function
 
 ' 展开选区为单元格列表（行优先，合并格只保留左上角格）

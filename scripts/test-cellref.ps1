@@ -955,6 +955,23 @@ function Sel($ws, $addr) {
     $null = RunX 'AttachLinkCellRef_Cancel'
     Check ($null -eq (WbOpen $srcC)) '4g 结束拾取后临时副本已关'
 
+    # 4h. 云占位符 / 离线文件（2026-12-11）：打开失败时补一句可执行的说明
+    $fakeCloud = Join-Path $fx '云端占位.xlsx'
+    Set-Content -LiteralPath $fakeCloud -Value 'not a real workbook' -Encoding ASCII
+    Sel $wsT 'M16'
+    $null = RunX 'AttachLinkCellRef_StartPick'
+    $null = RunX 'AttachLink_TestSetCloudAttrs' 0x400000
+    try {
+        $r = [string](RunX 'AttachLinkCellRef_TestOpenSource' $fakeCloud)
+        Check ($r -match 'ok=0') ("4h 云占位文件打不开（$r）")
+        Check (($r -like '*还没下载到本机*') -and ($r -like '*始终保留在此设备上*')) ("4h 提示指出按需文件 / 离线并给出处置（$r）")
+    } finally {
+        $null = RunX 'AttachLink_TestSetCloudAttrs' -1
+    }
+    $r = [string](RunX 'AttachLinkCellRef_TestOpenSource' $fakeCloud)
+    Check (($r -match 'ok=0') -and ($r -notlike '*还没下载到本机*')) ("4h 普通文件打开失败不补云提示（$r）")
+    $null = RunX 'AttachLinkCellRef_Cancel'
+
     # ---------- 5. 本功能打开的源副本被改过：不自动关（二轮 GLM-R2）----------
     # 缺陷：源副本只要被改过（或 SaveAs 另存过），结束拾取 / 换源 / 卸载时仍被
     # SaveChanges:=False 静默关掉，用户的修改丢失。
