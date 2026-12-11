@@ -88,6 +88,19 @@ Check ($addrB -contains "$attach\a.pdf")                'WP-B 链接已改写为
 $wbB.Close($false)
 Check (Test-Path "$arch\$attach\b.pdf")                 '改写后相对地址可解析到文件'
 
+'--- 归档迁移结束时自动生成「！附件目录.xlsx」（工作簿导航）---'
+$cat = Join-Path $arch '！附件目录.xlsx'
+Check (Test-Path -LiteralPath $cat)                        '在同级目录生成「！附件目录.xlsx」'
+$cw = $xl.Workbooks.Open($cat, 0, $true)
+$cs = $cw.Worksheets.Item('附件目录')
+Check ($cs.Range('A2').Text -match '^共 3 条超链接')       "目录条数 = 3（$($cs.Range('A2').Text)）"
+Check ($cs.Cells(4, 1).Text -eq 'WP-A.xlsx · Sheet1!A1')  "第一条导航到底稿单元格（$($cs.Cells(4,1).Text)）"
+Check ($cs.Cells(4, 1).Hyperlinks.Item(1).Address -eq 'WP-A.xlsx') "导航地址是相对工作簿名（$($cs.Cells(4,1).Hyperlinks.Item(1).Address)）"
+Check ($cs.Cells(4, 1).Hyperlinks.Item(1).SubAddress -eq "'Sheet1'!A1") "导航 SubAddress 指到单元格（$($cs.Cells(4,1).Hyperlinks.Item(1).SubAddress)）"
+Check ($cs.Cells(4, 3).Text -eq 'a.pdf')                  "对应附件显示文件名（$($cs.Cells(4,3).Text)）"
+Check ($cs.Cells(4, 5).Text -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$') '修改时间已填'
+$cw.Close($false)
+
 '--- V5：文件被独占占用 → 移动失败，链接不改写、汇总单列 ---'
 $base5 = Join-Path $env:TEMP 'opencode\alm5'
 $zht5 = "$base5\zht\14370003000"; $srcA5 = "$zht5\$attach"

@@ -10,6 +10,9 @@
 #   - 构建前先过两道静态闸门：assert-vba.ps1（括号 / 引号配对）、
 #     assert-ribbon.ps1（功能区标记规则 + 与回调模块交叉核对）；源码里出现
 #     系统 ANSI(GBK) 编不出的字符直接报错（导入后会变成问号）
+#   - 标准模块：AttachLinkRibbon.bas（功能区回调）、AttachLinkCellRef.bas（拾取单元格）、
+#     AttachLinkCatalog.bas（附件目录）与主模块一起导入；类模块 AttachLinkPickListener.cls
+#     先按 CRLF + 导出头转换再导入（1.7.3）
 #   - 功能区：保存 xlam 后由 inject-ribbon.ps1 把 src\ribbon\customUI.xml 注入包内
 #     （customUI 部件 + 包级关系，不登记 Override——登记了 Excel 会报「已删除的部件」）
 #   - 构建完成后自动打开产物调用自检函数，编译错误会在这一步暴露；
@@ -25,9 +28,13 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 $srcBas = Join-Path $PSScriptRoot '..\src\AttachLink.bas'
 $srcTw  = Join-Path $PSScriptRoot '..\src\AttachLink.ThisWorkbook.vba'
 $srcRibbonXml = Join-Path $PSScriptRoot '..\src\ribbon\customUI.xml'
-$srcRibbonModules = @('AttachLinkRibbon.bas')
+# 功能区回调、拾取单元格、附件目录三个标准模块；顺序即导入顺序
+$srcRibbonModules = @('AttachLinkRibbon.bas', 'AttachLinkCellRef.bas', 'AttachLinkCatalog.bas')
+# 拾取期间临时监听点选的类模块。VBE 的 Import 只有文件带导出头（VERSION 1.0 CLASS /
+# BEGIN / MultiUse / END）且换行为 CRLF 时才认成类模块，否则静默导入成标准模块
+$srcClassNames = @('AttachLinkPickListener.cls')
 $srcImageMsoList = Join-Path $PSScriptRoot 'imageMso-ok.txt'
-foreach ($p in @($srcBas, $srcTw, $srcRibbonXml, $srcImageMsoList) + @($srcRibbonModules | ForEach-Object { Join-Path $PSScriptRoot "..\src\$_" })) {
+foreach ($p in @($srcBas, $srcTw, $srcRibbonXml, $srcImageMsoList) + @($srcRibbonModules | ForEach-Object { Join-Path $PSScriptRoot "..\src\$_" }) + @($srcClassNames | ForEach-Object { Join-Path $PSScriptRoot "..\src\$_" })) {
     if (-not (Test-Path -LiteralPath $p)) { throw "找不到源码: $p" }
 }
 
@@ -39,7 +46,7 @@ $utf8 = [System.Text.Encoding]::UTF8
 $ansi = [System.Text.Encoding]::GetEncoding(0)
 
 # ---- 闸门 1：静态语法（括号 / 引号配对）----
-$vbaSources = @($srcBas) + @($srcRibbonModules | ForEach-Object { Join-Path $PSScriptRoot "..\src\$_" }) + @($srcTw)
+$vbaSources = @($srcBas) + @($srcRibbonModules | ForEach-Object { Join-Path $PSScriptRoot "..\src\$_" }) + @($srcClassNames | ForEach-Object { Join-Path $PSScriptRoot "..\src\$_" }) + @($srcTw)
 . (Join-Path $PSScriptRoot 'assert-vba.ps1')
 foreach ($v in $vbaSources) { Assert-VbaDelimiters $v ([System.IO.File]::ReadAllText($v, $utf8)) }
 Write-Host ("静态语法闸门通过: {0} 个 VBA 源文件的括号 / 引号配对正常。" -f $vbaSources.Count)
@@ -72,6 +79,22 @@ foreach ($m in $moduleSources) {
     $tmp = Join-Path $tempDir ([System.IO.Path]::GetFileName($m))
     [System.IO.File]::WriteAllText($tmp, $text, $ansi)
     $tempModules += $tmp
+}
+
+# 类模块同样 UTF-8 -> 系统 ANSI，另加两条：换行统一成 CRLF、核对导出头（见 $srcClassNames 处说明）
+$tempClasses = @()
+foreach ($c in $srcClassNames) {
+    $path = Join-Path $PSScriptRoot ("..\src\" + $c)
+    $text = [System.IO.File]::ReadAllText($path, $utf8)
+    $text = $text -replace "`r`n", "`n"
+    $text = $text -replace "`n", "`r`n"
+    if (-not $text.StartsWith("VERSION 1.0 CLASS`r`nBEGIN`r`n")) { throw "类模块缺少导出头（VERSION 1.0 CLASS / BEGIN）: $c" }
+    if (-not $text.EndsWith("End Sub`r`n")) { throw "类模块结尾不是 End Sub + 换行: $c" }
+    $back = $ansi.GetString($ansi.GetBytes($text))
+    if ($back -ne $text) { throw "源码含系统 ANSI(GBK) 无法编码的字符，导入后会变成问号，请改写该字符: $c" }
+    $tmp = Join-Path $tempDir $c
+    [System.IO.File]::WriteAllText($tmp, $text, $ansi)
+    $tempClasses += $tmp
 }
 
 $excel = $null
@@ -114,6 +137,7 @@ try {
 
     $wb = $excel.Workbooks.Add()
     $vbproj = $wb.VBProject
+    foreach ($tmp in $tempClasses) { [void]$vbproj.VBComponents.Import($tmp) }   # 先类模块，再标准模块
     foreach ($tmp in $tempModules) { [void]$vbproj.VBComponents.Import($tmp) }
     $twComp = $vbproj.VBComponents.Item('ThisWorkbook')
     [void]$twComp.CodeModule.AddFromString($codeTw)
@@ -139,13 +163,22 @@ try {
     try {
         $names = @()
         foreach ($c in $wbTest.VBProject.VBComponents) { $names += $c.Name }
-        foreach ($need in @('ThisWorkbook', 'AttachLink', 'AttachLinkRibbon')) {
+        foreach ($need in @('ThisWorkbook', 'AttachLink', 'AttachLinkRibbon', 'AttachLinkCellRef', 'AttachLinkCatalog', 'AttachLinkPickListener')) {
             if ($names -notcontains $need) { throw "产物缺少模块: $need（实际模块：$($names -join ', ')）" }
         }
+        # 类模块必须是「类模块」类型（2）——被导成标准模块时 WithEvents 会编译失败，且原因很不直观
+        $clsType = $wbTest.VBProject.VBComponents.Item('AttachLinkPickListener').Type
+        if ($clsType -ne 2) { throw "AttachLinkPickListener 被导入成了类型 $clsType（应为 2 = 类模块）" }
         $ok = $excel.Run("'$smokeName'!AttachLink_SelfTest")
         if (-not $ok) { throw '自检失败: AttachLink_SelfTest 返回 False' }
         $okRib = $excel.Run("'$smokeName'!AttachLinkRibbon_SelfTest")
         if (-not $okRib) { throw '自检失败: AttachLinkRibbon_SelfTest 返回 False' }
+        $okPick = $excel.Run("'$smokeName'!AttachLinkCellRef_SelfTest")
+        if (-not $okPick) { throw '自检失败: AttachLinkCellRef_SelfTest 返回 False' }
+        $okLsn = $excel.Run("'$smokeName'!AttachLinkCellRef_ListenerWorks")
+        if (-not $okLsn) { throw '自检失败: AttachLinkCellRef_ListenerWorks 返回 False（拾取监听类无法创建或绑定）' }
+        $catMsg = [string]$excel.Run("'$smokeName'!AttachLink_BuildCatalogCore", '')
+        if ($catMsg -notlike '附件目录未生成：没有归档目录。*') { throw "附件目录自检失败：空目录应返回「没有归档目录」，实际 $catMsg" }
         $ver = [string]$excel.Run("'$smokeName'!AttachLink_GetVersion")
         Write-Host "产物自报版本: $ver"
     } finally {

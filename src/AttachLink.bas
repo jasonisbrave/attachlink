@@ -23,15 +23,20 @@ Attribute VB_Name = "AttachLink"
 '      处理范围。在归档目录打开任一底稿后运行：把账套附件文件夹整体
 '      【移动】到归档目录同级（不留副本；目标同名以账套原件覆盖），
 '      并把归档目录全部底稿的附件链接改写为相对地址（处理绝对路径
-'      与 ../ 指回两种形态），使归档件自包含
+'      与 ../ 指回两种形态），使归档件自包含；结束时在同级自动生成
+'      「！附件目录.xlsx」，点「超链接位置」可直接导航到底稿对应单元格
 '   7. 入口（1.7.1）：Excel 下是顶部功能区「AttachLink」选项卡——「链接」组（附件链接 /
-'      文件夹引用 / 底稿引用 / 重命名）、「附件管理」组（清单体检 / 断链修复 / 版本更新）、
+'      文件夹引用 / 重命名）、「引用」组（底稿引用 / 拾取单元格 / 打开源工作簿 / 插入引用，
+'      右侧两行实时预览）、「附件管理」组（清单体检 / 断链修复 / 版本更新）、
 '      「归档清理」组（归档迁移 / 附件删除 / 清除链接）、「更新」组（检查更新）；标记在
 '      src\ribbon\customUI.xml，回调在 AttachLinkRibbon.bas。单元格右键菜单只在 WPS 表格下
 '      保留（WPS 没有功能区，菜单内容与 1.7.0 相同）。看门狗用的在位标记在两种宿主下
 '      都挂在单元格命令栏上（Excel 下不可见），见 RegisterMenu
 '   8. 检查更新（1.7.1，功能区「更新」组）：本机留有安装器副本时启动它检查，否则打开发布页；
 '      不阻塞 Excel，见「检查更新」一节
+'   9. 拾取单元格（1.7.3，从 2.0 移植）：在底稿里选中目标格后点「拾取单元格」，再到源工作簿里
+'      点选格子——预览行实时显示源格内容与去向，点「插入引用」写入快照；拾取期间由类模块
+'      AttachLinkPickListener 监听点选，结束即释放，见 AttachLinkCellRef.bas
 ' 设计约定：
 '   - 与鼎信诺 COM 加载项共存（走「Excel 加载项」通道，不注册 COM）
 '   - 底稿文件保持无宏（宏全部在本加载项内，不污染底稿）
@@ -67,6 +72,15 @@ Public Const HOTKEY_INDEX As String = ""        ' 空 = 不设快捷键（功能
 Public Const INDEX_SHEET_NAME As String = "附件清单"
 
 ' 版本号（单一事实源：安装器/看门狗日志/支持排障都以此为准；语义化递增）
+' 1.7.3：① 把 2.0 的「引用单元格」整套移植到 1.7 线：功能区新增「引用」组（拾取单元格 /
+'       打开源工作簿 / 插入引用）与两行实时预览，拾取期间由类模块 AttachLinkPickListener
+'       临时监听点选、结束即释放；云占位符判定、别名路径归属等依赖函数一并移植。
+'       ② 归档迁移结束时在归档目录同级自动生成「！附件目录.xlsx」：每条附件链接一行，
+'       列为超链接位置 / 显示名称 / 对应附件 / 操作人 / 修改时间；「超链接位置」是相对地址 +
+'       SubAddress，点开直接导航到底稿的工作表与单元格。版式与 Re-Filing 0.8.6 的台账一致
+'       （自动筛选、表头批注、打印区域、缩放 95、末三行 Tool / Version / Exported）；
+'       操作人一列本加载项不记日志、留空，修改时间取附件文件在磁盘上的时间。已存在同名文件
+'       但没有本加载项归属标记时拒绝覆盖（可能是 Re-Filing 或手工台账）。
 ' 1.7.2：修复「底稿引用」会关掉用户正开着的工作簿——目标底稿已在 Excel 里打开时，原先无条件以只读方式
 '       打开、用完再关，关掉的是用户的那一本，未保存的修改随之丢失；现在先按完整路径找已打开的工作簿，
 '       找到直接用、之后不关；找不到才只读打开并在用完后关闭；同名但路径不同的工作簿已打开时提示先关闭。
@@ -129,7 +143,7 @@ Public Const INDEX_SHEET_NAME As String = "附件清单"
 ' 1.2.1：风险处置（Issue #1）——看门狗父进程白名单（配置化默认开放）+ 装载版本日志
 ' 1.2.0：文件夹引用（复制入附件夹+夹内基线）/ 重命名链接显示名 / 插入对话框记忆上次源目录 / 右键菜单二级化
 ' ■ 发布流程约定：版本发布（GitHub Release + git push）必须先经用户确认
-Public Const ATTACHLINK_VERSION As String = "1.7.2"
+Public Const ATTACHLINK_VERSION As String = "1.7.3"
 '=====================================================================
 
 Private Const MENU_TAG As String = "AttachLinkCtx"
@@ -206,6 +220,16 @@ Private Declare Function AttachLink_GUnlock Lib "kernel32" Alias "GlobalUnlock" 
 Private Declare Function AttachLink_GFree Lib "kernel32" Alias "GlobalFree" (ByVal hMem As Long) As Long
 Private Declare Function AttachLink_LCopyW Lib "kernel32" Alias "lstrcpyW" (ByVal dest As Long, ByVal src As Long) As Long
 #End If
+
+' ---- 拾取单元格：文件属性（云占位符判定），1.7.2 从 2.0 移植；WPS 走 #Else 分支 ----
+#If Win64 Then
+Private Declare PtrSafe Function AttachLink_GetFileAttributesW Lib "kernel32" Alias "GetFileAttributesW" (ByVal lpFileName As LongPtr) As Long
+#Else
+Private Declare Function AttachLink_GetFileAttributesW Lib "kernel32" Alias "GetFileAttributesW" (ByVal lpFileName As Long) As Long
+#End If
+Private Const ATTACHLINK_FILE_ATTRIBUTE_OFFLINE As Long = &H1000
+Private Const ATTACHLINK_FILE_ATTRIBUTE_RECALL_ON_OPEN As Long = &H40000
+Private Const ATTACHLINK_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS As Long = &H400000
 ' CAPI 会话句柄（模块级保存，避免在多个函数签名里重复条件类型；0 = 未占用）
 #If Win64 Then
 Private capiHProv As LongPtr
@@ -273,6 +297,11 @@ Private testElevatedAnswer As Long
 ' 测试钩子（仅测试使用）：代答为 vbYes 时「写入剪贴板」的计数（不真的写，避免动用户剪贴板）。
 ' 由 AttachLink_TestSetElevatedAnswer 清零。生产恒 0。
 Private testElevatedClipWrites As Long
+
+' 测试钩子：仅测试脚本使用；>=0 时 AttachLink_CloudHintForPath 按该值回答（0 = 真读磁盘属性），由 AttachLink_TestSetCloudAttrs 设置。
+' 恢复值 -1 表示关掉钩子。正常 -1 / False。
+Private testCloudAttrs As Long
+Private testCloudAttrsOn As Boolean
 
 ' 归档判定类别（ArchiveFileEx 的 category 输出）
 Private Const CAT_NEW As Long = 1       ' 目标不存在，已复制并登记
@@ -360,6 +389,10 @@ Public Sub AttachLink_EnsureMenu()
 End Sub
 
 Public Sub Auto_Close()
+    On Error Resume Next
+    ' 结束可能还在进行的拾取：释放监听、关掉本功能只读打开的源工作簿（不刷新功能区）
+    AttachLinkCellRef_Shutdown
+    On Error GoTo 0
     RegisterMenu False
     AttachLink_UpdateStatusCancel
     If Len(HOTKEY_INSERT) > 0 Then Application.OnKey HOTKEY_INSERT
@@ -3641,7 +3674,9 @@ End Function
 '   1) 把该附件文件夹整体【移动】到归档目录同级（账套不再保留副本，
 '      避免双份存储；目标已有同名文件以账套原件覆盖）
 '   2) 批量改写归档目录下所有 Excel 底稿的附件链接（绝对地址 -> 相对地址）
-'   3) 汇总每个文件的处理结果；单个文件失败不影响其余文件
+'   3) 在归档目录同级生成「！附件目录.xlsx」（每条附件链接一行，点开导航到底稿单元格），
+'      见 AttachLinkCatalog.bas；生成失败只并入汇总，不影响迁移结果
+'   4) 汇总每个文件的处理结果；单个文件失败不影响其余文件
 ' 注意：移动后账套底稿的附件链接将失效（后续以归档目录为准；如需回溯
 '       账套底稿，可用「附件断链修复」指向归档附件夹重连）
 ' 范围：仅处理归档目录第一层的 .xls/.xlsx/.xlsm/.xlsb（与鼎信诺归档输出一致）
@@ -3788,6 +3823,8 @@ Private Function ArchiveMigrateCoreInner(ByVal srcDir As String) As String
                 GoTo NextFile
         End Select
         If Left$(f.Name, 2) = "~$" Then GoTo NextFile
+        ' 上一轮生成的「！附件目录.xlsx」不是底稿：重跑迁移时不要把它当底稿扫描/保存
+        If StrComp(f.Name, CATALOG_FILE_NAME, vbTextCompare) = 0 Then GoTo NextFile
         scanned = scanned + 1
         Set wb = Nothing
         opened = False
@@ -3847,6 +3884,10 @@ FileFail:
 NextFile:
     Next f
 
+    ' 3) 附件目录：与底稿同级，供复核人在各底稿之间点开导航。失败只并入汇总
+    Dim catMsg As String
+    catMsg = AttachLink_BuildCatalogCore(archiveRoot)
+
     Application.EnableEvents = prevEvents
     Application.DisplayAlerts = prevAlerts
     Application.ScreenUpdating = prevScreen
@@ -3854,7 +3895,8 @@ NextFile:
     Dim s As String, i As Long
     s = "归档迁移完成：" & vbCrLf & _
         "· 附件已移动到 " & dstDir & "（成功 " & movedCnt & " 个文件）" & vbCrLf & _
-        "· 扫描底稿 " & scanned & " 个，改写链接 " & rewritten & " 处（涉及 " & touched & " 个底稿）"
+        "· 扫描底稿 " & scanned & " 个，改写链接 " & rewritten & " 处（涉及 " & touched & " 个底稿）" & vbCrLf & _
+        "· " & catMsg
     ' T-05：点名被就地写盘的底稿——Save 会把用户其它未保存修改一并保存，
     ' 用户需要知道哪些文件已经被写盘
     If inPlace.Count > 0 Then
@@ -5991,4 +6033,142 @@ Private Function ClearCellLinks(ByVal c As Object, ByRef failOut As Long) As Lon
         End If
     End If
     ClearCellLinks = removed
+End Function
+
+'============================ 8. 拾取单元格依赖的公有辅助 =============================
+' 1.7.3（2026-12-11）从 2.0\src\AttachLink.bas 原样移植：AttachLinkCellRef.bas 只依赖这几个公有函数。
+' SameFileIdentity（2.0 :1047-1061）1.7 本文件上方已有且逻辑逐行一致，不重复定义；
+' AttachLink_SnapshotWorkbooks / AttachLink_WasOpenBefore 沿用 1.7 现有实现（语义等价）。
+Public Function AttachLink_WorkbookByAliasPath(ByVal p As String) As Object
+    Dim fso As Object, f As Object, key As String, w As Object, k2 As String
+    On Error Resume Next
+    Set AttachLink_WorkbookByAliasPath = Nothing
+    If testSkipAlias Then Exit Function           '测试注入：跳过别名查找，让调用方真的去 Open
+    If Len(p) = 0 Then Exit Function
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If fso Is Nothing Then Exit Function
+    Set f = fso.GetFile(p)
+    If f Is Nothing Then Exit Function
+    key = CStr(f.ShortPath)
+    If Len(key) = 0 Then Exit Function
+    For Each w In Application.Workbooks
+        Set f = Nothing                        'GetFile 失败时 f 保持上一次的值，先清掉
+        k2 = ""
+        Set f = fso.GetFile(CStr(w.FullName))  '未保存的工作簿没有路径：GetFile 失败 → 跳过
+        If Not f Is Nothing Then k2 = CStr(f.ShortPath)
+        Err.Clear
+        If Len(k2) > 0 Then
+            If StrComp(k2, key, vbTextCompare) = 0 Then
+                Set AttachLink_WorkbookByAliasPath = w
+                Exit Function
+            End If
+        End If
+    Next w
+End Function
+
+Public Function AttachLink_PathMatchesWorkbook(ByVal p As String, ByVal wb As Object) As Boolean
+    Dim fso As Object, f As Object
+    On Error Resume Next
+    AttachLink_PathMatchesWorkbook = False
+    If wb Is Nothing Then Exit Function
+    If Len(p) = 0 Then Exit Function
+    If StrComp(p, CStr(wb.FullName), vbTextCompare) = 0 Then
+        AttachLink_PathMatchesWorkbook = True
+        Exit Function
+    End If
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If fso Is Nothing Then Exit Function
+    Dim a As String, b As String
+    Set f = fso.GetFile(p)
+    If Not f Is Nothing Then a = CStr(f.ShortPath)
+    Set f = Nothing
+    Set f = fso.GetFile(CStr(wb.FullName))
+    If Not f Is Nothing Then b = CStr(f.ShortPath)
+    If Len(a) > 0 And Len(b) > 0 Then
+        If StrComp(a, b, vbTextCompare) = 0 Then AttachLink_PathMatchesWorkbook = True
+    End If
+End Function
+
+Public Function AttachLink_SameNameWorkbook(ByVal targetPath As String) As Object
+    Dim name As String, w As Object
+    On Error Resume Next
+    Set AttachLink_SameNameWorkbook = Nothing
+    If Len(targetPath) = 0 Then Exit Function
+    name = CrossRefBaseName(targetPath)
+    If Len(name) = 0 Then Exit Function
+    For Each w In Application.Workbooks
+        If StrComp(w.Name, name, vbTextCompare) = 0 Then
+            Set AttachLink_SameNameWorkbook = w
+            Exit Function
+        End If
+    Next w
+End Function
+
+Public Function AttachLink_ConflictNote(ByVal targetPath As String, ByVal hostWb As Object) As String
+    Dim sameName As Object, name As String
+    On Error Resume Next
+    AttachLink_ConflictNote = ""
+    name = CrossRefBaseName(targetPath)
+    Set sameName = AttachLink_SameNameWorkbook(targetPath)
+    If Not sameName Is Nothing Then
+        If Not hostWb Is Nothing Then
+            If sameName Is hostWb Then
+                ' 同名的那本可能就是底稿自己，只是路径写法认不出（映射盘 / UNC 等）：
+                ' 文件只有一份，叫用户「换文件名」做不到，要直接说不能引用自身。
+                ' 宿主未保存时 FullName 为空 → SameFileIdentity 返回 False → 仍走原文案。
+                ' 判定只靠大小 + 修改时间，所以说法保持中性（「应当就是」），不说成已确认。
+                If SameFileIdentity(targetPath, CStr(hostWb.FullName)) Then
+                    AttachLink_ConflictNote = "所选文件与当前底稿同名，大小和修改时间也相同，应当就是当前底稿自己（路径写法不同）。" & _
+                        "为避免在同一个 Excel 里开出第二份同名工作簿，这里不打开它；要引用自身不必绕路。"
+                    Exit Function
+                End If
+                AttachLink_ConflictNote = "所选文件与当前底稿同名（都是「" & name & "」）。Excel 不允许在同一个 Excel 里同时打开两份同名工作簿，" & _
+                    "所以没法在这里引用它。请先给其中一份换个文件名，再重新操作。"
+                Exit Function
+            End If
+        End If
+    End If
+    AttachLink_ConflictNote = "同名工作簿「" & name & "」已经在 Excel 里开着，但路径与所选文件不同。" & _
+        "如果它就是所选文件（映射盘、UNC 等别名写法），请改用它在标题栏里显示的路径重新选择；" & _
+        "如果是另一份同名文件，请先关掉那一本再试。"
+End Function
+
+Public Function AttachLink_TestSetCloudAttrs(ByVal attrs As Long) As Long
+    On Error Resume Next
+    If testCloudAttrsOn Then
+        AttachLink_TestSetCloudAttrs = testCloudAttrs
+    Else
+        AttachLink_TestSetCloudAttrs = -1
+    End If
+    testCloudAttrs = attrs
+    testCloudAttrsOn = (attrs >= 0)
+End Function
+
+Public Function AttachLink_CloudHintForPath(ByVal path As String) As String
+    Dim attrs As Long
+    On Error Resume Next
+    AttachLink_CloudHintForPath = ""
+    If Len(path) = 0 Then Exit Function
+    If testCloudAttrsOn Then
+        attrs = testCloudAttrs
+    Else
+        attrs = AttachLink_GetFileAttributesW(StrPtr(path))
+    End If
+    If attrs = -1 Then Exit Function
+    If (attrs And ATTACHLINK_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) <> 0 Or _
+       (attrs And ATTACHLINK_FILE_ATTRIBUTE_RECALL_ON_OPEN) <> 0 Or _
+       (attrs And ATTACHLINK_FILE_ATTRIBUTE_OFFLINE) <> 0 Then
+        AttachLink_CloudHintForPath = "这个文件还没下载到本机（OneDrive / SharePoint 的按需文件，或当前处于离线状态）：请联网后在资源管理器里右键它选「始终保留在此设备上」，等同步完成后再试。"
+    End If
+End Function
+
+Public Function AttachLink_CloudRefusalNote(ByVal path As String) As String
+    Dim hint As String
+    On Error Resume Next
+    AttachLink_CloudRefusalNote = ""
+    If Len(path) = 0 Then Exit Function
+    hint = AttachLink_CloudHintForPath(path)
+    If Len(hint) = 0 Then Exit Function
+    AttachLink_CloudRefusalNote = "这个文件还没下载到本机（OneDrive / SharePoint 的按需文件，或当前处于离线状态）。" & _
+        "为了避免触发自动下载，这次没有打开它：请联网后在资源管理器里右键它选「始终保留在此设备上」，等同步完成后再操作。"
 End Function

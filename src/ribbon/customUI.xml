@@ -18,14 +18,33 @@
                   imageMso="Folder" keytip="F" screentip="插入文件夹引用"
                   supertip="选择一个文件夹，整体复制到底稿的「附件」文件夹，并在当前单元格写入指向它的链接。"
                   getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
-          <button id="AttachLink.InsertCrossRef" label="底稿引用"
-                  imageMso="CrossReferenceInsert" keytip="R" screentip="插入底稿引用"
-                  supertip="选择另一份底稿和其中一张工作表，把那份底稿的副本归档进「附件」文件夹，并在当前单元格写入链接。点击链接会打开那份底稿并跳到该工作表。"
-                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
           <button id="AttachLink.RenameLink" label="重命名"
                   imageMso="Rename" keytip="N" screentip="重命名链接显示名"
                   supertip="逐个修改选区里附件链接显示出来的文字，链接指向的文件不变。"
                   getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
+        </group>
+        <!-- 引用：底稿引用 + 拾取单元格 → 打开源工作簿 → 插入引用；两行 labelControl 随点选实时刷新 -->
+        <group id="AttachLink.Group.Ref" label="引用">
+          <button id="AttachLink.InsertCrossRef" label="底稿引用" size="large"
+                  imageMso="CrossReferenceInsert" keytip="R" screentip="插入底稿引用"
+                  supertip="选择另一份底稿和其中一张工作表，把那份底稿的副本归档进「附件」文件夹，并在当前单元格写入链接。点击链接会打开那份底稿并跳到该工作表。"
+                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
+          <toggleButton id="AttachLink.CellRef.Pick" size="large" imageMso="SelectCell" keytip="P"
+                        getLabel="AttachLinkRibbon_GetLabel" getScreentip="AttachLinkRibbon_GetScreentip"
+                        getSupertip="AttachLinkRibbon_GetSupertip" getPressed="AttachLinkRibbon_GetPressed"
+                        getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnToggle" />
+          <button id="AttachLink.CellRef.Open" imageMso="FileOpen" keytip="O"
+                  getLabel="AttachLinkRibbon_GetLabel" getScreentip="AttachLinkRibbon_GetScreentip"
+                  getSupertip="AttachLinkRibbon_GetSupertip"
+                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
+          <button id="AttachLink.CellRef.Insert" size="large" imageMso="HyperlinkInsert" keytip="T"
+                  getLabel="AttachLinkRibbon_GetLabel" getScreentip="AttachLinkRibbon_GetScreentip"
+                  getSupertip="AttachLinkRibbon_GetSupertip"
+                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
+          <labelControl id="AttachLink.CellRef.CopyLabel" getLabel="AttachLinkRibbon_GetLabel"
+                        getScreentip="AttachLinkRibbon_GetScreentip" getSupertip="AttachLinkRibbon_GetSupertip" />
+          <labelControl id="AttachLink.CellRef.PasteLabel" getLabel="AttachLinkRibbon_GetLabel"
+                        getScreentip="AttachLinkRibbon_GetScreentip" getSupertip="AttachLinkRibbon_GetSupertip" />
         </group>
         <group id="AttachLink.Group.Manage" label="附件管理">
           <button id="AttachLink.BuildIndex" label="清单体检" size="large"

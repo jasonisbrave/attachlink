@@ -196,7 +196,7 @@ function Remove-TagControls {
 
 try {
     '--- 3) Excel 在位标记：恰有 1 个、不可见、无标题、无 OnAction；没有可见菜单项 ---'
-    Check ([string]$xl.Run($q + 'AttachLink_GetVersion') -eq '1.7.2') '被测副本自报版本 1.7.2（确认打的是这份副本）'
+    Check ([string]$xl.Run($q + 'AttachLink_GetVersion') -eq '1.7.3') '被测副本自报版本 1.7.3（确认打的是这份副本）'
     $st = [string]$xl.Run($q + 'AttachLink_BeaconState')
     "    BeaconState（标记数|可见|带标题）: $st"
     Check ($st -eq '1|0|0') 'AttachLink_Initialize 后：在位标记 1 个、不可见、无标题'

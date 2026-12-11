@@ -5,8 +5,9 @@
 #   1. 静态（不启动 Excel）
 #      a. 标记 src\ribbon\customUI.xml：build\assert-ribbon.ps1 闸门（命名空间、元素与属性白名单、keytip、
 #         id 唯一、静态 / 动态提示不并存、回调签名与分发表交叉核对）+ 图标名单 build\imageMso-ok.txt
-#      b. 1.7.1 结构表：选项卡 AttachLink（KeyTip K）= 链接 | 附件管理 | 归档清理 | 更新；11 个控件的
-#         id / 大小 / 标签 / KeyTip / 图标 / 屏幕提示逐项核对（屏幕提示沿用 1.7.0 右键菜单的文字）
+#      b. 1.7.3 结构表：选项卡 AttachLink（KeyTip K）= 链接 | 引用 | 附件管理 | 归档清理 | 更新；
+#         11 个静态按钮逐项核对 id / 大小 / 标签 / KeyTip / 图标 / 屏幕提示，另核对拾取开关、
+#         打开源工作簿、插入引用三个动态控件与两行实时预览（动态标签，回调逐项连对）
 #      c. 中文核对：组名、按钮名、屏幕提示、超级提示都是中文；拉丁字母只允许出现在选项卡名
 #         （产品名 AttachLink，用户认可）、快捷键写法 Ctrl+Shift+K、产品名 Excel
 #      d. 源码约定：回调签名（button 的 onAction 一个参数、取值回调两个参数、没有 Optional、都有 On Error、
@@ -223,13 +224,13 @@ try {
 }
 Check ($warn.Count -eq 0) '所有 imageMso 都在本机验证过的名单里'
 
-'=== 1b. 1.7.1 结构表 ==='
-# 组 id|组名|控件 id|大小|标签|KeyTip|图标|屏幕提示|入口过程
+'=== 1b. 1.7.3 结构表 ==='
+# 组 id|组名|控件 id|大小|标签|KeyTip|图标|屏幕提示|入口过程（静态按钮）
 $expect = @(
     'AttachLink.Group.Link|链接|AttachLink.InsertFiles|large|附件链接|A|AttachFile|插入附件链接（可多选）|AttachLink_Insert',
     'AttachLink.Group.Link|链接|AttachLink.InsertFolder|small|文件夹引用|F|Folder|插入文件夹引用|AttachLink_InsertFolder',
-    'AttachLink.Group.Link|链接|AttachLink.InsertCrossRef|small|底稿引用|R|CrossReferenceInsert|插入底稿引用|AttachLink_InsertCrossRef',
     'AttachLink.Group.Link|链接|AttachLink.RenameLink|small|重命名|N|Rename|重命名链接显示名|AttachLink_RenameLink',
+    'AttachLink.Group.Ref|引用|AttachLink.InsertCrossRef|large|底稿引用|R|CrossReferenceInsert|插入底稿引用|AttachLink_InsertCrossRef',
     'AttachLink.Group.Manage|附件管理|AttachLink.BuildIndex|large|清单体检|I|CreateReport|附件清单 / 体检|AttachLink_BuildIndex',
     'AttachLink.Group.Manage|附件管理|AttachLink.Repair|small|断链修复|B|HyperlinkEdit|附件断链修复|AttachLink_Repair',
     'AttachLink.Group.Manage|附件管理|AttachLink.UpdateVersion|small|版本更新|V|Import|附件版本更新|AttachLink_UpdateVersion',
@@ -238,6 +239,14 @@ $expect = @(
     'AttachLink.Group.Archive|归档清理|AttachLink.ClearSelection|small|清除链接|C|HyperlinkRemove|清除选区链接|AttachLink_ClearSelection',
     'AttachLink.Group.Update|更新|AttachLink.CheckUpdate|small|检查更新|U|RefreshAll|检查更新|AttachLink_CheckUpdate'
 )
+# 动态控件（标签 / 屏幕提示 / 详细说明由回调取）：组 id|组名|控件 id|类型|大小|KeyTip|图标|onAction
+$dyn = @(
+    'AttachLink.Group.Ref|引用|AttachLink.CellRef.Pick|toggleButton|large|P|SelectCell|AttachLinkRibbon_OnToggle',
+    'AttachLink.Group.Ref|引用|AttachLink.CellRef.Open|button|small|O|FileOpen|AttachLinkRibbon_OnAction',
+    'AttachLink.Group.Ref|引用|AttachLink.CellRef.Insert|button|large|T|HyperlinkInsert|AttachLinkRibbon_OnAction'
+)
+# 实时预览两行：标签 / 屏幕提示 / 详细说明都走回调
+$labelIds = @('AttachLink.CellRef.CopyLabel', 'AttachLink.CellRef.PasteLabel')
 $xml = New-Object System.Xml.XmlDocument
 $xml.Load($srcXml)
 $nsm = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
@@ -259,10 +268,14 @@ if ($tabs.Count -eq 1) {
         $eg = $expGroups[$i] -split '\|'
         Check ($groups[$i].GetAttribute('id') -eq $eg[0] -and $groups[$i].GetAttribute('label') -eq $eg[1]) "第 $($i + 1) 组 = $($eg[1])（$($eg[0])）"
     }
-    $extra = $xml.SelectNodes('//r:toggleButton | //r:menu | //r:splitButton | //r:gallery | //r:checkBox | //r:dropDown | //r:editBox | //r:comboBox | //r:labelControl | //r:separator | //r:box | //r:buttonGroup | //r:dynamicMenu | //r:control', $nsm)
-    Check ($extra.Count -eq 0) "没有表外的控件类型、分隔线和容器（实际 $($extra.Count)）"
-    $allButtons = $xml.SelectNodes('//r:button', $nsm)
-    Check ($allButtons.Count -eq $expect.Count) "按钮总数 = $($expect.Count)（实际 $($allButtons.Count)）"
+    $bad = $xml.SelectNodes('//r:menu | //r:splitButton | //r:gallery | //r:checkBox | //r:dropDown | //r:editBox | //r:comboBox | //r:separator | //r:box | //r:buttonGroup | //r:dynamicMenu | //r:control', $nsm)
+    Check ($bad.Count -eq 0) "没有表外的控件类型、分隔线和容器（实际 $($bad.Count)）"
+    $toggles = @($xml.SelectNodes('//r:toggleButton', $nsm))
+    Check ($toggles.Count -eq 1 -and $toggles[0].GetAttribute('id') -eq 'AttachLink.CellRef.Pick') '恰好一个拾取开关（toggleButton）'
+    $lcs = @($xml.SelectNodes('//r:labelControl', $nsm))
+    Check ($lcs.Count -eq 2) "实时预览恰好两行（labelControl，实际 $($lcs.Count)）"
+    $allButtons = @($xml.SelectNodes('//r:button', $nsm))
+    Check ($allButtons.Count -eq 13) "普通按钮总数 = 13（实际 $($allButtons.Count)）"
     foreach ($row in $expect) {
         $f = $row -split '\|'
         $node = $xml.SelectSingleNode("//r:group[@id='$($f[0])']/r:button[@id='$($f[2])']", $nsm)
@@ -282,7 +295,34 @@ if ($tabs.Count -eq 1) {
         Check ($node.GetAttribute('getEnabled') -eq 'AttachLinkRibbon_GetEnabled') "$($f[4])：getEnabled = AttachLinkRibbon_GetEnabled"
         Check ($node.GetAttribute('onAction') -eq 'AttachLinkRibbon_OnAction') "$($f[4])：onAction = AttachLinkRibbon_OnAction"
     }
-    $keytips = @($allButtons | ForEach-Object { $_.GetAttribute('keytip') })
+    foreach ($row in $dyn) {
+        $f = $row -split '\|'
+        $node = $xml.SelectSingleNode("//r:group[@id='$($f[0])']/r:$($f[3])[@id='$($f[2])']", $nsm)
+        Check ($null -ne $node) "动态控件存在且在「$($f[1])」组里：$($f[2])"
+        if ($null -eq $node) { continue }
+        $size = 'small'; if ($node.HasAttribute('size')) { $size = $node.GetAttribute('size') }
+        Check ($size -eq $f[4]) "$($f[2])：大小 = $($f[4])"
+        Check (-not $node.HasAttribute('label')) "$($f[2])：标签由 getLabel 动态取（不写静态 label）"
+        Check ($node.GetAttribute('getLabel') -eq 'AttachLinkRibbon_GetLabel') "$($f[2])：getLabel = AttachLinkRibbon_GetLabel"
+        Check ($node.GetAttribute('keytip') -eq $f[5]) "$($f[2])：KeyTip = $($f[5])"
+        Check ($node.GetAttribute('imageMso') -eq $f[6]) "$($f[2])：图标 = $($f[6])"
+        Check ($node.GetAttribute('getScreentip') -eq 'AttachLinkRibbon_GetScreentip') "$($f[2])：getScreentip 已接"
+        Check ($node.GetAttribute('getSupertip') -eq 'AttachLinkRibbon_GetSupertip') "$($f[2])：getSupertip 已接"
+        Check (-not $node.HasAttribute('screentip') -and -not $node.HasAttribute('supertip')) "$($f[2])：静态 / 动态提示不并存"
+        Check ($node.GetAttribute('getEnabled') -eq 'AttachLinkRibbon_GetEnabled') "$($f[2])：getEnabled 已接"
+        Check ($node.GetAttribute('onAction') -eq $f[7]) "$($f[2])：onAction = $($f[7])"
+        if ($f[3] -eq 'toggleButton') { Check ($node.GetAttribute('getPressed') -eq 'AttachLinkRibbon_GetPressed') "$($f[2])：getPressed 已接" }
+    }
+    foreach ($id in $labelIds) {
+        $node = $xml.SelectSingleNode("//r:labelControl[@id='$id']", $nsm)
+        Check ($null -ne $node) "预览行存在：$id"
+        if ($null -eq $node) { continue }
+        Check ($node.GetAttribute('getLabel') -eq 'AttachLinkRibbon_GetLabel') "$id：getLabel 已接"
+        Check ($node.GetAttribute('getScreentip') -eq 'AttachLinkRibbon_GetScreentip') "$id：getScreentip 已接"
+        Check ($node.GetAttribute('getSupertip') -eq 'AttachLinkRibbon_GetSupertip') "$id：getSupertip 已接"
+        Check (-not $node.HasAttribute('label') -and -not $node.HasAttribute('screentip') -and -not $node.HasAttribute('supertip')) "$id：不写静态文字"
+    }
+    $keytips = @($xml.SelectNodes('//r:button | //r:toggleButton', $nsm) | ForEach-Object { $_.GetAttribute('keytip') })
     Check (($keytips | Select-Object -Unique).Count -eq $keytips.Count) '按钮 KeyTip 互不重复'
 }
 
@@ -311,7 +351,12 @@ $twText = Read-Src $twSrc
 $sig = [ordered]@{
     OnLoad = 'Public Sub AttachLinkRibbon_OnLoad(ByVal ribbon As Object)'
     OnAction = 'Public Sub AttachLinkRibbon_OnAction(ByVal control As Object)'
+    OnToggle = 'Public Sub AttachLinkRibbon_OnToggle(ByVal control As Object, ByVal pressed As Variant)'
     GetEnabled = 'Public Sub AttachLinkRibbon_GetEnabled(ByVal control As Object, ByRef enabled As Variant)'
+    GetLabel = 'Public Sub AttachLinkRibbon_GetLabel(ByVal control As Object, ByRef label As Variant)'
+    GetScreentip = 'Public Sub AttachLinkRibbon_GetScreentip(ByVal control As Object, ByRef screentip As Variant)'
+    GetSupertip = 'Public Sub AttachLinkRibbon_GetSupertip(ByVal control As Object, ByRef supertip As Variant)'
+    GetPressed = 'Public Sub AttachLinkRibbon_GetPressed(ByVal control As Object, ByRef pressed As Variant)'
 }
 foreach ($k in $sig.Keys) {
     $name = 'AttachLinkRibbon_' + $k
@@ -329,16 +374,19 @@ Check ($rb -notmatch 'As[ \t]+IRibbonUI|As[ \t]+IRibbonControl') '回调模块�
 $stBody = Get-ProcBody $rb 'AttachLinkRibbon_SelfTest'
 Check ($null -ne $stBody -and $rb.Contains('Public Function AttachLinkRibbon_SelfTest()')) 'AttachLinkRibbon_SelfTest 是无参 Public Function'
 
-# 分发表：Case ID_x: … AttachLink_入口
+# 分发表：只解析 OnAction 的 Select Case（LabelFor / SupertipFor 里的同名 Case 目标是字符串）
+$cellref = Read-Src (Join-Path $repo 'src\AttachLinkCellRef.bas')
+$onActionBody = Get-ProcBody $rb 'AttachLinkRibbon_OnAction'
 $disp = @{}
-foreach ($m in [regex]::Matches($rb, '(?m)^[ \t]*Case[ \t]+((?:ID_\w+[ \t]*,[ \t]*)*ID_\w+)[ \t]*:[ \t]*(.*?)[ \t]*\r?$')) {
+foreach ($m in [regex]::Matches($onActionBody, '(?m)^[ \t]*Case[ \t]+((?:ID_\w+[ \t]*,[ \t]*)*ID_\w+)[ \t]*:[ \t]*(.*?)[ \t]*\r?$')) {
     $names = [regex]::Matches($m.Groups[1].Value, 'ID_\w+') | ForEach-Object { $_.Value }
-    $target = [regex]::Match($m.Groups[2].Value, 'AttachLink_\w+').Value
-    foreach ($n in $names) { $disp[$n] = $target }
+    $target = [regex]::Match($m.Groups[2].Value, '(?i)\bAttachLink[A-Za-z0-9]*_[A-Za-z0-9_]+').Value
+    # LabelFor / SupertipFor 里的同名 Case 目标是字符串，不能把 OnAction 的分发目标覆盖成空
+    if ($target -ne '') { foreach ($n in $names) { $disp[$n] = $target } }
 }
 $constOf = @{}
 foreach ($m in [regex]::Matches($rb, '(?m)^[ \t]*Private Const (ID_\w+) As String = "([^"]+)"')) { $constOf[$m.Groups[2].Value] = $m.Groups[1].Value }
-Check ($constOf.Count -eq $expect.Count) "ID 常量恰好 $($expect.Count) 个（实际 $($constOf.Count)）"
+Check ($constOf.Count -eq 16) "ID 常量恰好 16 个（11 个静态按钮 + 拾取开关 / 打开 / 插入 / 两行预览，实际 $($constOf.Count)）"
 foreach ($row in $expect) {
     $f = $row -split '\|'
     $cn = $constOf[$f[2]]
@@ -346,7 +394,14 @@ foreach ($row in $expect) {
     if ($cn) { Check ($disp[$cn] -eq $f[8]) "控件 $($f[2]) → $($f[8])（实际 $($disp[$cn])）" }
     Check ($bs.Contains("Public Sub $($f[8])()")) "入口过程存在：Public Sub $($f[8])()"
 }
-Check ($disp.Count -eq $expect.Count) "分发表恰好 $($expect.Count) 项（实际 $($disp.Count)）"
+# 拾取相关的两个按钮分发到 AttachLinkCellRef.bas；开关走 OnToggle
+Check ($disp['ID_CELLREF_OPEN'] -eq 'AttachLinkCellRef_OpenSource') "打开源工作簿 → AttachLinkCellRef_OpenSource（实际 $($disp['ID_CELLREF_OPEN'])）"
+Check ($disp['ID_CELLREF_INSERT'] -eq 'AttachLinkCellRef_Insert') "插入引用 → AttachLinkCellRef_Insert（实际 $($disp['ID_CELLREF_INSERT'])）"
+Check ($cellref.Contains('Public Function AttachLinkCellRef_OpenSource() As Boolean')) '入口过程存在：AttachLinkCellRef_OpenSource'
+Check ($cellref.Contains('Public Sub AttachLinkCellRef_Insert()')) '入口过程存在：AttachLinkCellRef_Insert'
+$toggleBody = Get-ProcBody $rb 'AttachLinkRibbon_OnToggle'
+Check ($null -ne $toggleBody -and $toggleBody -match 'AttachLinkCellRef_StartPick' -and $toggleBody -match 'AttachLinkCellRef_Cancel') '拾取开关按下 / 抬起分别开始与结束拾取'
+Check ($disp.Count -eq 13) "OnAction 分发表恰好 13 项（11 个静态 + 打开 / 插入，实际 $($disp.Count)）"
 $legacy = @('AttachLink_Insert', 'AttachLink_InsertFolder', 'AttachLink_InsertCrossRef', 'AttachLink_ArchiveMigrate', 'AttachLink_BuildIndex', 'AttachLink_Repair', 'AttachLink_UpdateVersion', 'AttachLink_RenameLink', 'AttachLink_DeleteAttachment')
 foreach ($p in $legacy) { Check ($disp.Values -contains $p) "1.7.0 右键菜单的入口在功能区有按钮：$p" }
 $onActionBody = Get-ProcBody $rb 'AttachLinkRibbon_OnAction'
@@ -388,7 +443,7 @@ Check ((Get-Const $bs 'HOTKEY_INSERT') -eq '^+k') 'HOTKEY_INSERT = ^+k（Ctrl+Sh
 Check ((Get-Const $bs 'HOTKEY_INDEX') -eq '') 'HOTKEY_INDEX 为空（清单体检不再占快捷键；键盘路径 Alt → K → I）'
 Check ($initBody -match 'If Len\(HOTKEY_INDEX\) > 0 Then') '初始化对空快捷键是跳过而不是报错'
 Check ((Get-Const $bs 'ATTACHLINK_VERSION') -match '^\d+\.\d+\.\d+$') "版本号是纯数字三段式（安装器按它比较新旧）：$(Get-Const $bs 'ATTACHLINK_VERSION')"
-Check ((Get-Const $bs 'ATTACHLINK_VERSION') -eq '1.7.2') 'ATTACHLINK_VERSION = 1.7.2'
+Check ((Get-Const $bs 'ATTACHLINK_VERSION') -eq '1.7.3') 'ATTACHLINK_VERSION = 1.7.3'
 Check ((Get-Const $bs 'UPDATE_RIBBON_ARG') -eq '/ribbon-check-update') '安装器参数 = /ribbon-check-update'
 Check ((Get-Const $bs 'UPDATE_INSTALLER_RELATIVE') -eq 'Programs\AttachLink\AttachLinkSetup.exe') '安装器副本相对路径 = Programs\AttachLink\AttachLinkSetup.exe'
 Check ((Get-Const $bs 'UPDATE_RELEASES_URL') -eq 'https://github.com/jasonisbrave/attachlink/releases') '发布页网址 = https://github.com/jasonisbrave/attachlink/releases'
@@ -481,10 +536,10 @@ if ($hiddenOk) {
         Release-Com $opened
 
         '--- 2a. 自检与回调 ---'
-        Check (([string]$xl.Run($q + 'AttachLink_GetVersion')) -eq '1.7.2') "产物自报版本 1.7.2（Excel pid $excelPid）"
+        Check (([string]$xl.Run($q + 'AttachLink_GetVersion')) -eq '1.7.3') "产物自报版本 1.7.3（Excel pid $excelPid）"
         Check ($xl.Run($q + 'AttachLink_SelfTest') -eq $true) 'AttachLink_SelfTest = True'
         Check ($xl.Run($q + 'AttachLinkRibbon_SelfTest') -eq $true) 'AttachLinkRibbon_SelfTest = True'
-        $ids = @($expect | ForEach-Object { ($_ -split '\|')[2] })
+        $ids = @($expect | ForEach-Object { ($_ -split '\|')[2] }) + @($dyn | ForEach-Object { ($_ -split '\|')[2] }) + $labelIds
         $idsOk = 0
         foreach ($id in $ids) {
             $r = [string]$xl.Run($q + 'AttachLinkRibbon_TestCallback', 'AttachLinkRibbon_HasControl', $id)
@@ -772,8 +827,8 @@ public static class Rw2 {
         }
         Check ($null -ne $mine) '自己的选项卡可以选中（下面有「清单体检」按钮）'
 
-        '--- 3a. 四个组、十一个按钮、全部可用 ---'
-        $groups = @('链接', '附件管理', '归档清理', '更新')
+        '--- 3a. 五个组、十一个静态按钮、全部可用 ---'
+        $groups = @('链接', '引用', '附件管理', '归档清理', '更新')
         foreach ($g in $groups) {
             $ge = @(Find-Named $g $CT::Group) | Where-Object { $_.Current.BoundingRectangle.Height -gt 0 } | Select-Object -First 1
             if ($null -eq $ge) { Check $false "功能区上有组「$g」" } else {

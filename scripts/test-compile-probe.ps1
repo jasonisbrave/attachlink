@@ -152,6 +152,14 @@ $entryTable = [ordered]@{
     'AttachLink_UpdateStatusTest'      = @{ mode = 'phase2' }   # 只写状态栏文字并挂一次性计时（Auto_Close 会取消）
     'AttachLink_UpdateStatusClear'     = @{ mode = 'phase1' }   # 清状态栏文字
     'AttachLink_UpdateStatusCancel'    = @{ mode = 'phase1' }   # 取消可能存在的计时
+    # ---- v1.7.3：2.0 拾取单元格移植过来的公有辅助（源文件第 8 节） ----
+    'AttachLink_WorkbookByAliasPath'  = @{ mode = 'phase2'; args = @('SRCXLSX') }   # 只按已打开工作簿的短名匹配；夹具没开着 → Nothing
+    'AttachLink_PathMatchesWorkbook'  = @{ mode = 'phase2'; args = @('SRCXLSX', 'WB') }
+    'AttachLink_SameNameWorkbook'     = @{ mode = 'phase2'; args = @('SRCXLSX') }
+    'AttachLink_ConflictNote'         = @{ mode = 'phase2'; args = @('SRCXLSX', 'WB') }
+    'AttachLink_TestSetCloudAttrs'    = @{ mode = 'noexec' }   # 会改变云属性判定钩子，只由 test-cellref 驱动并复位
+    'AttachLink_CloudHintForPath'     = @{ mode = 'phase2'; args = @('SRCFILE') }   # 本地文件 → 空串
+    'AttachLink_CloudRefusalNote'     = @{ mode = 'phase2'; args = @('SRCFILE') }
     # ---- v1.7.1：功能区模块（AttachLinkRibbon.bas） ----
     'AttachLinkRibbon_OnLoad'          = @{ mode = 'noexec' }   # 实参是 Excel 回调时传入的功能区对象
     'AttachLinkRibbon_OnAction'        = @{ mode = 'noexec' }   # 同上（经 TestCallback 的假控件路径覆盖，见 phase2b）
@@ -161,6 +169,12 @@ $entryTable = [ordered]@{
     'AttachLinkRibbon_Refresh'         = @{ mode = 'phase1' }
     'AttachLinkRibbon_SelfTest'        = @{ mode = 'phase1' }
     'AttachLinkRibbon_TestCallback'    = @{ mode = 'phase2'; args = @('STR:AttachLinkRibbon_SelfTest') }
+    # ---- v1.7.3：拾取相关的动态回调（会改拾取状态 / ByRef 回填） ----
+    'AttachLinkRibbon_OnToggle'        = @{ mode = 'noexec' }
+    'AttachLinkRibbon_GetLabel'        = @{ mode = 'noexec' }
+    'AttachLinkRibbon_GetScreentip'    = @{ mode = 'noexec' }
+    'AttachLinkRibbon_GetSupertip'     = @{ mode = 'noexec' }
+    'AttachLinkRibbon_GetPressed'      = @{ mode = 'noexec' }
     'Auto_Close'                      = @{ mode = 'phase2' }   # 最后：注销在位标记、快捷键与状态栏计时
 }
 

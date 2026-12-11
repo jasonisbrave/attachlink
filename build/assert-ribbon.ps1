@@ -174,12 +174,14 @@ function Assert-RibbonMarkup {
     # ---- 与回调模块交叉核对 ----
     $mod = [System.IO.File]::ReadAllText($ModulePath, [System.Text.Encoding]::UTF8)
     $entry = [System.IO.File]::ReadAllText($EntryModulePath, [System.Text.Encoding]::UTF8)
-    $callbacks = @{}   # 回调名 -> 类别（load / get / action）
+    $callbacks = @{}   # 回调名 -> 类别（load / get / action / toggle）
     foreach ($el in $all) {
         foreach ($a in $el.Attributes) {
             if ($a.LocalName -eq 'onAction' -or $a.LocalName -eq 'onLoad' -or $a.LocalName -like 'get*') {
                 if ($a.Value -eq '') { $errors.Add("$($a.LocalName) 不能为空（id=$($el.GetAttribute('id'))）") }
                 $kindOfAttr = if ($a.LocalName -eq 'onLoad') { 'load' } elseif ($a.LocalName -like 'get*') { 'get' } else { 'action' }
+                # toggleButton 的 onAction 是 2 个形参（control, pressed），与普通 button 不同
+                if ($el.LocalName -eq 'toggleButton' -and $a.LocalName -eq 'onAction') { $kindOfAttr = 'toggle' }
                 if ($callbacks.ContainsKey($a.Value) -and $callbacks[$a.Value] -ne $kindOfAttr) { $errors.Add("回调 $($a.Value) 同时被当作 $($callbacks[$a.Value]) 和 $kindOfAttr 使用") }
                 $callbacks[$a.Value] = $kindOfAttr
             }
@@ -192,9 +194,10 @@ function Assert-RibbonMarkup {
         $params = $m.Groups[2].Value
         if ($params -match '(?i)\bOptional\b') { $errors.Add("回调 $cb 不能有 Optional 形参（Excel 传参固定，带了会崩溃）") }
         $n = 0; if ($params.Trim() -ne '') { $n = ($params -split ',').Count }
-        $expect = switch ($kind) { 'load' { 1 } 'get' { 2 } default { 1 } }
+        $expect = switch ($kind) { 'load' { 1 } 'get' { 2 } 'toggle' { 2 } default { 1 } }
         if ($n -ne $expect) { $errors.Add("回调 $cb 应有 $expect 个形参（$kind），实际 $n 个：($($params.Trim()))") }
         if ($kind -eq 'action' -and $params -notmatch '(?i)ByVal\s+\w+\s+As\s+Object') { $errors.Add("回调 $cb 的形参应为 ByVal control As Object") }
+        if ($kind -eq 'toggle' -and $params -notmatch '(?i)ByVal\s+\w+\s+As\s+Object\s*,\s*ByVal\s+\w+\s+As\s+Variant') { $errors.Add("toggleButton 的回调 $cb 形参应为 (ByVal control As Object, ByVal pressed As Variant)") }
         if ($kind -eq 'get' -and $params -notmatch '(?i)ByVal\s+\w+\s+As\s+Object\s*,\s*ByRef\s+\w+\s+As\s+Variant') { $errors.Add("回调 $cb 的形参应为 (ByVal control As Object, ByRef x As Variant)") }
     }
 
@@ -203,22 +206,40 @@ function Assert-RibbonMarkup {
     $dispatch = @{}   # 常量名 -> 入口过程
     foreach ($m in $caseRe.Matches($mod)) {
         $names = [regex]::Matches($m.Groups[1].Value, 'ID_\w+') | ForEach-Object { $_.Value }
-        $tm = [regex]::Match($m.Groups[2].Value, '(?i)\bAttachLink_[A-Za-z0-9_]+')
+        $tm = [regex]::Match($m.Groups[2].Value, '(?i)\bAttachLink[A-Za-z0-9]*_[A-Za-z0-9_]+')
         $target = if ($tm.Success) { $tm.Value } else { '' }
-        foreach ($nme in $names) { $dispatch[$nme] = $target }
+        # 同一个 ID 会在 LabelFor / SupertipFor 等 Select Case 里再次出现（目标是字符串，没有入口过程），
+        # 不能让这些行把 OnAction 的分发目标覆盖成空
+        if ($target -ne '') { foreach ($nme in $names) { $dispatch[$nme] = $target } }
     }
     $constRe = [regex]'(?im)^[ \t]*Private[ \t]+Const[ \t]+(ID_\w+)[ \t]+As[ \t]+String[ \t]*=[ \t]*"([^"]+)"'
     $constById = @{}
     foreach ($m in $constRe.Matches($mod)) { $constById[$m.Groups[1].Value] = $m.Groups[2].Value }
     if ($constById.Count -eq 0) { $errors.Add("回调模块里没有 ID_* 控件 id 常量") }
+    # 入口过程可以在主模块，也可以在同一个 src 目录的其他标准模块（如 AttachLinkCellRef.bas）
+    $projText = $entry
+    $srcDir = Split-Path $ModulePath -Parent
+    foreach ($f in (Get-ChildItem -LiteralPath $srcDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.bas', '.cls' })) {
+        $projText += "`n" + [System.IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8)
+    }
+    $elById = @{}
+    foreach ($el in $all) {
+        $cid0 = $el.GetAttribute('id')
+        if ($cid0 -ne '' -and -not $elById.ContainsKey($cid0)) { $elById[$cid0] = $el }
+    }
     foreach ($cname in $constById.Keys) {
         $cid = $constById[$cname]
-        if (-not $ids.ContainsKey($cid)) { $errors.Add("回调模块的常量 $cname = `"$cid`" 在标记里没有对应控件") }
-        if (-not $dispatch.ContainsKey($cname)) { $errors.Add("常量 $cname（$cid）没有出现在分发表（Select Case）里") }
+        if (-not $ids.ContainsKey($cid)) { $errors.Add("回调模块的常量 $cname = `"$cid`" 在标记里没有对应控件"); continue }
+        $el = $elById[$cid]
+        # labelControl 等没有 onAction 的控件不参与分发表（靠 getLabel / getSupertip 取值）
+        if ($null -eq $el -or -not $el.HasAttribute('onAction')) { continue }
+        # toggleButton 的 onAction 走 OnToggle（按下 / 抬起两个分支），由功能区测试单独核对
+        if ($el.LocalName -eq 'toggleButton') { continue }
+        if (-not $dispatch.ContainsKey($cname)) { $errors.Add("常量 $cname（$cid）没有出现在分发表（Select Case）里"); continue }
         $t = $dispatch[$cname]
         if ($t -eq '') { $errors.Add("分发表里 $cname 没有指向任何入口过程") }
-        elseif (-not [regex]::IsMatch($entry, '(?im)^[ \t]*Public[ \t]+Sub[ \t]+' + [regex]::Escape($t) + '[ \t]*(\(|\r?\n)')) {
-            $errors.Add("分发目标 $t 在 $(Split-Path $EntryModulePath -Leaf) 里不是 Public Sub")
+        elseif (-not [regex]::IsMatch($projText, '(?im)^[ \t]*Public[ \t]+(Sub|Function)[ \t]+' + [regex]::Escape($t) + '[ \t]*(\(|\r?\n)')) {
+            $errors.Add("分发目标 $t 在 src 目录的 VBA 模块里不是 Public Sub / Function")
         }
     }
     foreach ($el in $all) {
