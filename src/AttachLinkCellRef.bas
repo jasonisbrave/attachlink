@@ -52,6 +52,11 @@ Private lastMsg As String           '最近一次结果或提醒（√ / ！ 开
 Private batchDone As Boolean        '上一批已全部写完（未拾取时提示「再点拾取」）
 Private doneWb As String            '上一批写进了哪份底稿（文件名）
 Private doneRange As String         '上一批写完了哪些格子（如 Sheet1!B2:B4）
+'会话锚点（2026-12-11 用户反馈「切换工作簿后引用区跟着变」）：结束拾取后不丢上一批的底稿与目标格——
+'空闲时在别的工作簿里点「插入引用」据此提示先切回去，结束拾取时据此把用户送回那片区域。
+Private hostWb As Object            '上一次拾取的底稿（卸载时清）
+Private hostSheet As String         '目标工作表名
+Private hostAddrs As Collection     '目标格地址（字符串，按拾取顺序）
 Private listener As Object          'AttachLinkPickListener 实例，仅拾取中存在
 Private inOpen As Boolean           'OpenSource / UseSource 执行中：打开 / 激活带出的选中不算用户点选
 Private lastOpenNote As String      '最近一次「打开源工作簿」给用户的说明（成功时为空；测试钩子带进返回值）
@@ -169,6 +174,7 @@ Public Function AttachLinkCellRef_StartPick() As Boolean
     End If
     Set tgtWb = wb
     tgtIndex = 1
+    RememberHost wb, tgtCells
     '上一轮没来得及收的源副本在这里收（当前在功能区回调里，关闭是安全的）：
     '没动过的不保存关闭；改过的不关，去向写进下面的提示行
     If ClearSource(True) Then
@@ -192,8 +198,9 @@ End Function
 
 '结束拾取。keepMessage = True 时保留最后一行提示（一批写完后显示「这一批已写完」）。
 Public Sub AttachLinkCellRef_Cancel(Optional ByVal keepMessage As Boolean = False)
-    Dim kept As Boolean
+    Dim kept As Boolean, wasPicking As Boolean
     On Error Resume Next
+    wasPicking = picking
     ReleaseListener
     kept = ClearSource(True)
     picking = False
@@ -210,8 +217,75 @@ Public Sub AttachLinkCellRef_Cancel(Optional ByVal keepMessage As Boolean = Fals
         Note ""
         batchDone = False
     End If
+    If wasPicking Then ReturnToHostView
     AttachLinkRibbon_Refresh
 End Sub
+
+'记下这一批的底稿与目标格（字符串地址：工作簿被关掉再打开、窗口换了都能重新定位）。
+Private Sub RememberHost(ByVal wb As Object, ByVal cells As Collection)
+    Dim i As Long, c As Object
+    On Error Resume Next
+    Set hostWb = wb
+    hostSheet = ""
+    Set hostAddrs = New Collection
+    If wb Is Nothing Then Exit Sub
+    If cells Is Nothing Then Exit Sub
+    For i = 1 To cells.Count
+        Set c = cells(i)
+        If Not c Is Nothing Then
+            If Len(hostSheet) = 0 Then hostSheet = c.Worksheet.Name
+            hostAddrs.Add c.Address(True, True)
+        End If
+    Next i
+End Sub
+
+'结束拾取 / 写完一批后把用户送回那片底稿区域：激活原底稿、选中这一批目标格。
+' 只「切到」别的工作簿不该让引用区换家（2026-12-11）；目标格可见比原滚动位置重要，
+' 所以选中目标格、由 Excel 把它带进视野，不强行恢复切走前的滚动位置。
+' 底稿已关 / 改名 / 受保护选不了：一律安静跳过（这是收尾动作，不打断）。
+Private Sub ReturnToHostView()
+    Dim sh As Object, firstAddr As String, lastAddr As String, n As Long
+    On Error Resume Next
+    If hostWb Is Nothing Then Exit Sub
+    If Not WorkbookIsOpen(hostWb) Then Exit Sub
+    If Len(hostSheet) = 0 Then Exit Sub
+    Set sh = Nothing
+    Set sh = hostWb.Worksheets.Item(hostSheet)
+    If sh Is Nothing Then Exit Sub
+    n = 0
+    If Not hostAddrs Is Nothing Then n = hostAddrs.Count
+    If n = 0 Then Exit Sub
+    firstAddr = CStr(hostAddrs(1))
+    lastAddr = CStr(hostAddrs(n))
+    If Len(firstAddr) = 0 Then Exit Sub
+    hostWb.Activate
+    sh.Activate
+    If n = 1 Then
+        sh.Range(firstAddr).Select
+    Else
+        sh.Range(firstAddr & ":" & lastAddr).Select
+    End If
+End Sub
+
+'当前活动工作簿是不是上一次的底稿；没有可回跳的底稿（没拾取过 / 底稿已关）时算「是」，
+'不拦正常流程。供空闲时点「插入引用」判断要不要先把用户送回去。
+Private Function HostIsActive() As Boolean
+    Dim cur As Object
+    On Error Resume Next
+    HostIsActive = True
+    If hostWb Is Nothing Then Exit Function
+    If Not WorkbookIsOpen(hostWb) Then Exit Function
+    Set cur = ActiveWorkbook
+    If cur Is Nothing Then Exit Function
+    HostIsActive = SameWorkbook(cur, hostWb)
+End Function
+
+'提示行里用的底稿名（限宽，避免把下一步指引挤掉）。
+Private Function HostNameForUser() As String
+    On Error Resume Next
+    HostNameForUser = ""
+    If Not hostWb Is Nothing Then HostNameForUser = ClipW(hostWb.Name, CELLREF_NAME_MAX)
+End Function
 
 '卸载时收尾（Auto_Close 调用）：释放监听、清空会话状态。
 '本功能打开的源副本：没动过的在这里不保存关闭；改过的一律不关——留给 Excel 在退出时
@@ -233,6 +307,9 @@ Public Sub AttachLinkCellRef_Shutdown()
     Set staleOwns = Nothing
     Set staleNoteTexts = Nothing
     Set staleDirty = Nothing
+    Set hostWb = Nothing
+    Set hostAddrs = Nothing
+    hostSheet = ""
     testCloseFailCount = 0
     Note ""
 End Sub
@@ -242,6 +319,14 @@ Public Sub AttachLinkCellRef_Insert()
     Dim wb As Object, sh As Object, c As Object
     On Error GoTo Fail
     If Not picking Then
+        '空闲时人在别的工作簿里点「插入引用」：不把引用区换成当时活动的那本，先把用户送回上次的底稿
+        '（2026-12-11 用户反馈：切换工作簿后引用区跟着变）。显式点「拾取单元格」仍可在任意工作簿开新会话。
+        If Not HostIsActive() Then
+            batchDone = False
+            Note "！ 上次的底稿是「" & HostNameForUser() & "」；当前不在底稿里"
+            AttachLinkRibbon_Refresh
+            Exit Sub
+        End If
         If AttachLinkCellRef_StartPick() Then
             Note ""
             AttachLinkRibbon_Refresh
@@ -260,10 +345,10 @@ Public Sub AttachLinkCellRef_Insert()
         '还没显示过源格，或当前位置和显示的不是同一个格子：只显示，不写，再点一次才写
         If CurrentCell(wb, sh, c) Then
             If CaptureCell(wb, sh, c) Then
-                Note "已选中当前格子，再点一次「插入引用」"
+                Note "已选中此格，再点「插入引用」"
             End If
         Else
-            Note "！ 读不到当前格子，请先点一下源工作簿里的格子"
+            Note "！ 读不到当前格，请先点一下源格"
         End If
         AttachLinkRibbon_Refresh
     End If
@@ -286,7 +371,7 @@ Private Sub WriteNext(ByVal allowOverwrite As Boolean)
         elapsed = Timer - lastWriteTick
         If elapsed < 0 Then elapsed = elapsed + 86400      'Timer 跨过午夜会归零：差值为负时按一天补回
         If elapsed < WRITE_GUARD_SEC Then                '误双击：不连写两格，但要说明这一下没写
-            Note "！ 刚写入一格，稍等一下再点（防止连点误写）"
+            Note "！ 刚写过一格，稍等再点"
             AttachLinkRibbon_Refresh
             Exit Sub
         End If
@@ -409,6 +494,9 @@ Public Function AttachLinkCellRef_OpenSource() As Boolean
     fd.AllowMultiSelect = False
     fd.Filters.Clear
     fd.Filters.Add "Excel 工作簿", "*.xlsx;*.xls;*.xlsm;*.xlsb"
+    '浏览窗默认落在当前底稿（xlsx）所在目录——2026-12-10 用户要求：与「附件链接」「底稿引用」一致。
+    '这里取开始拾取时记下的底稿 tgtWb，而不是当前活动工作簿：拾取中用户很可能已经切到源表，
+    '按活动工作簿取会落到源表目录。底稿没保存过（Path 为空）时不设初始目录，交给 Excel 的上次位置。
     fd.InitialFileName = tgtWb.Path & "\"
     If fd.Show <> -1 Then Exit Function
     path = CStr(fd.SelectedItems(1))
@@ -792,6 +880,15 @@ Public Sub AttachLinkCellRef_OnSheetActivate(ByVal Sh As Object)
         AttachLinkRibbon_Refresh
         Exit Sub
     End If
+    '只「切到」另一个工作簿（工作表激活多半由工作簿切换带出来）不改源：换源要用户真的在那个工作簿里
+    '点一下格子（SelectionChange）。否则在几本工作簿之间来回看时，引用区会跟着活动工作簿跑（2026-12-11 用户反馈）。
+    If Not srcWb Is Nothing Then
+        If Not SameWorkbook(wb, srcWb) Then
+            Note "！ 已切到「" & ClipW(wb.Name, CELLREF_NAME_MAX) & "」；点它的格子才会换成新源"
+            AttachLinkRibbon_Refresh
+            Exit Sub
+        End If
+    End If
     If Len(srcAddr) > 0 Then
         If SameWorkbook(wb, srcWb) Then
             If StrComp(Sh.Name, srcSheet, vbTextCompare) = 0 Then Exit Sub
@@ -845,11 +942,11 @@ Public Function AttachLinkCellRef_TipText() As String
                 AttachLinkCellRef_TipText = TipWithKept(s, extra)
                 Exit Function
             End If
-            s = s & "。要继续引用，请再点「拾取单元格」"
+            s = s & "。再点「拾取单元格」继续"
         ElseIf KeptNoteLive() Then
             s = savedKeptNote
         Else
-            s = "在底稿里选中要写入的格子（可纵向多选），再点「拾取单元格」"
+            s = "选中要写入的格子，点「拾取单元格」"
         End If
     ElseIf Len(lastMsg) > 0 Then
         s = lastMsg
@@ -862,11 +959,11 @@ Public Function AttachLinkCellRef_TipText() As String
         '上一轮的源副本是改过、没有自动关的：新会话里也要说出来，别被引导语盖掉
         s = savedKeptNote
     ElseIf srcWb Is Nothing Then
-        s = "点「打开源工作簿」选源表，或直接切到已打开的源工作簿；写入 " & TargetShort()
+        s = "打开或切到源工作簿；写入 " & TargetShort()
     ElseIf Len(srcAddr) = 0 Then
-        s = "在源工作簿里点一下要引用的格子；写入 " & TargetShort()
+        s = "在源工作簿里点选要引用的格子；写入 " & TargetShort()
     ElseIf Len(previewText) = 0 Then
-        s = "空格子不能引用——请点一个有内容的格子；写入 " & TargetShort()
+        s = "空格子不能引用；写入 " & TargetShort()
     Else
         s = "点「插入引用」写入 " & TargetShort()
     End If
@@ -959,7 +1056,7 @@ Public Function AttachLinkCellRef_TipTip() As String
         End If
         If KeptNoteLive() Then s = s & IIf(Len(s) > 0, vbCrLf, "") & savedKeptNote
         If Len(s) > 0 Then
-            s = s & vbCrLf & "要继续引用，请再点「拾取单元格」。"
+            s = s & vbCrLf & "再点「拾取单元格」继续。"
         Else
             s = "还没开始拾取。"
         End If
@@ -988,13 +1085,24 @@ Public Function AttachLinkCellRef_PickLabel() As String
     End If
 End Function
 
-'拾取开关的屏幕提示。
+'拾取开关的屏幕提示（Excel 里显示为加粗首行）。2026-12-10 用户反馈「结束拾取」的提示太长：
+'加粗首行只留按钮名，操作细节移到下面一句的详细说明（AttachLinkCellRef_PickSupertip）。
 Public Function AttachLinkCellRef_PickScreentip() As String
     On Error Resume Next
     If picking Then
-        AttachLinkCellRef_PickScreentip = "结束拾取（拾取进行中）：在源工作簿里点格子实时预览，点「插入引用」写入；再点一次结束拾取"
+        AttachLinkCellRef_PickScreentip = "结束拾取"
     Else
-        AttachLinkCellRef_PickScreentip = "拾取单元格：把选中的格子作为目标，然后到源工作簿里点选要引用的格子；开始后按钮变成「结束拾取」，再点一次结束拾取"
+        AttachLinkCellRef_PickScreentip = "拾取单元格"
+    End If
+End Function
+
+'拾取开关的详细说明（悬停提示的正文），一句话讲完最要紧的一条。
+Public Function AttachLinkCellRef_PickSupertip() As String
+    On Error Resume Next
+    If picking Then
+        AttachLinkCellRef_PickSupertip = "在源工作簿点格子预览，点「插入引用」写入；再点本按钮结束拾取。"
+    Else
+        AttachLinkCellRef_PickSupertip = "选中要写入的格子作目标（可纵向多选，多列只算第一列，最多 200 格），再点本按钮开始。"
     End If
 End Function
 
@@ -1717,7 +1825,7 @@ Private Function TargetGoneNote() As String
     Dim s As String
     s = "！ 目标底稿已关闭，拾取已取消"
     If Not openedByUs Is Nothing Then
-        s = s & "。源工作簿还开着：没改过的会在下次拾取或退出 Excel 时关闭，改过的不会自动关闭"
+        s = s & "。源工作簿仍开着：没改过的会在下次拾取或退出 Excel 时关闭，改过的不会自动关闭"
     End If
     If StaleCount() > 0 Then
         ' 底稿关掉时也要把「还有源副本开着」说出来，别被「底稿已关闭」盖掉（oracle D4-N2）

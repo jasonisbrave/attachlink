@@ -335,8 +335,14 @@ Public Sub AttachLink_Insert()
     summary = AttachLink_InsertCore(srcPaths, Selection)
     If Left$(summary, 3) = "失败：" Then
         MsgBox summary, vbCritical, "AttachLink"
-    Else
-        MsgBox summary, IIf(InStr(summary, "失败 ") > 0, vbExclamation, vbInformation), "AttachLink"
+    ElseIf InStr(summary, "失败 ") > 0 Then
+        '带「失败 」的提醒照弹（与文件夹链接同一口径）
+        MsgBox summary, vbExclamation, "AttachLink"
+    ElseIf Not HintSeen("InsertLinks") Then
+        '汇总只在第一次成功插入时弹一次（2026-12-11 用户反馈：切换工作簿后仍会弹框提示）。
+        '链接本身写在格子里、显示名就是文件名，之后逐次弹窗只是打断；失败仍提示。
+        MsgBox summary, vbInformation, "AttachLink"
+        MarkHintSeen "InsertLinks"
     End If
     Exit Sub
 Fail:
@@ -674,7 +680,12 @@ Public Sub AttachLink_InsertFolder()
         MsgBox summary, vbCritical, "AttachLink 插入文件夹引用"
         Exit Sub
     End If
-    MsgBox summary, vbInformation, "AttachLink 插入文件夹引用"
+    ' 汇总只在第一次成功插入时弹一次（2026-12-10 用户反馈「第一次弹窗就行了」）：链接本身就写着
+    ' 指向哪个文件夹，归档时 Re-Filing 整夹复制，之后逐次弹窗只是打断。带「失败 」的提醒照样弹。
+    If InStr(summary, "失败 ") > 0 Or Not HintSeen("FolderRefInsert") Then
+        MsgBox summary, vbInformation, "AttachLink 插入文件夹引用"
+        MarkHintSeen "FolderRefInsert"
+    End If
 
     ' 链接插入当前选区的第一个可用格（沿用插入的扩展约定：一格一链接）。
     ' V1：Core 决定复用原副本或整夹另存 名(2)，链接地址以汇总里「· 链接指向：」为准
@@ -700,6 +711,20 @@ Public Sub AttachLink_InsertFolder()
 Fail:
     Application.ScreenUpdating = True
     MsgBox "插入文件夹引用时出错：" & Err.Description, vbCritical, "AttachLink"
+End Sub
+
+' 一次性提示的「已看过」标记（2026-12-10）：按当前 Windows 用户记在
+' HKCU\Software\VB and VBA Program Settings\AttachLink\Hints\<name>，跨 Excel 会话有效。
+' 读失败（权限 / 安全软件拦截）按「没看过」处理——宁可多弹一次也不吞掉说明；写失败同理，下次还会弹。
+Private Function HintSeen(ByVal hintName As String) As Boolean
+    On Error Resume Next
+    HintSeen = False
+    HintSeen = (GetSetting("AttachLink", "Hints", hintName, "") = "1")
+End Function
+
+Private Sub MarkHintSeen(ByVal hintName As String)
+    On Error Resume Next
+    SaveSetting "AttachLink", "Hints", hintName, "1"
 End Sub
 
 ' 文件夹引用核心（独立公开函数：便于自动化测试）。引用模型（2.0）：只校验源文件夹

@@ -144,6 +144,7 @@ $entryTable = [ordered]@{
     'AttachLinkCellRef_TipText'       = @{ mode = 'phase1' }   # 第 2 行：下一步指引 / 结果 / 提醒（取代 MessageText）
     'AttachLinkCellRef_PickLabel'     = @{ mode = 'phase1' }
     'AttachLinkCellRef_PickScreentip' = @{ mode = 'phase1' }
+    'AttachLinkCellRef_PickSupertip'  = @{ mode = 'phase1' }   # 悬停提示的正文（2026-12-10：加粗首行只说按钮名）
     'AttachLinkCellRef_ContentTip'    = @{ mode = 'phase1' }
     'AttachLinkCellRef_TipTip'        = @{ mode = 'phase1' }   # 取代 SourceTip / TargetTip
     'AttachLinkCellRef_State'         = @{ mode = 'phase1' }

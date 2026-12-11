@@ -15,7 +15,10 @@
 #      有回执或提醒时换成那一条）。StartPick 即绑定监听（AttachLinkPickListener）→ 还没点选源格之前两行都是指引
 #      （打开源那一刻的活动单元格不算拾取结果）→ 点格子 / 换工作表立即显示源格与内容（真实 SelectionChange /
 #      SheetActivate 事件；另以直接调用事件处理覆盖确定性路径）→ Insert 写入（在源工作簿里只写空目标、两步确认）
-#      → 整批写完自动结束并释放监听；目标已有内容 / 源为空 / 源被关 / 底稿被关 / Cancel / Shutdown 各自有明确文案。
+#      → 整批写完自动结束并释放监听，并回到底稿、选中这一批目标格（2026-12-11）；目标已有内容 / 源为空 / 源被关 /
+#      底稿被关 / Cancel / Shutdown 各自有明确文案。
+#      2026-12-11 另加：只「切到」别的工作簿不改源（点格子才换源）；空闲时在别的工作簿里点「插入引用」
+#      不换底稿，只在提示行说明。
 #      「消息去向」逐条核对：原先分散在目标行 / 内容行的每一处回执和提醒（√ / ！ 开头）现在都显示在提示行
 #      （AttachLinkCellRef_TipText，State 的 msg= 里同样可查）；另经 AttachLinkRibbon_TestCallback(回调名, 控件 id) 验证
 #      getLabel / getScreentip / getSupertip 的分发，证明 AttachLink.CellRef.Content / .Tip 两个控件确实接在这两行上
@@ -29,7 +32,7 @@
 #   三处提醒正常操作走不到、没有用例：WriteNext 的两处「找不到目标单元格」（目标格所在工作表被删）和
 #   「源工作簿在网页路径」（需要网络位置的工作簿）——它们与其它提醒走同一条路（Note → 提示行）。
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-cellref.ps1
-# 期望末行 RESULT: PASS（2026-12-07 对 dist 142229 B 的构建：pass 131 条、skip 2 条、FAIL 0 条；2026-12-08 加 3 条去首尾空白断言后 pass 134 条）；
+# 期望末行 RESULT: PASS（2026-12-07 对 dist 142229 B 的构建：pass 131 条、skip 2 条、FAIL 0 条；2026-12-08 加 3 条去首尾空白断言后 pass 134 条；2026-12-11 加 4 条回跳 / 换工作簿断言后 pass 329 条）；
 #   退出码 0 = 通过，1 = 有失败，2 = 关键别名用例被跳过（本卷没有 8.3 短文件名时无法验证别名归属，
 #   按 SKIP 处理、不算通过；与别名无关的既有 skip 只计数）。
 # 红线：只结束自己拉起的实例；夹具放在 %TEMP%\opencode\cellref，结束后清理；不触碰已安装加载项。
@@ -384,8 +387,8 @@ function Sel($ws, $addr) {
         }
         return $w
     }
-    $IDLE_TIP = '在底稿里选中要写入的格子（可纵向多选），再点「拾取单元格」'
-    $CANCEL_TIP = L2 '！ 目标底稿已关闭，拾取已取消。要继续引用，请再点「拾取单元格」'
+    $IDLE_TIP = '选中要写入的格子，点「拾取单元格」'
+    $CANCEL_TIP = L2 '！ 目标底稿已关闭，拾取已取消。再点「拾取单元格」继续'
 
     # 空闲：内容行说明状态，提示行是「从哪开始」的指引
     [void]$wbT.Activate(); [void]$wsT.Activate()
@@ -424,12 +427,12 @@ function Sel($ws, $addr) {
     Check (RunX 'AttachLinkCellRef_ListenerBound') '拾取开始即绑定监听（AttachLinkPickListener）'
     Check (-not (RunX 'AttachLinkCellRef_HasSource')) '还没有点选源格 HasSource=False'
     Check ((Con) -eq (L1 '—')) "还没点选源格：内容行只有「—」（实际：$(Con)）"
-    Check ((Tip) -eq (L2 '点「打开源工作簿」选源表，或直接切到已打开的源工作簿；写入 底稿表!J1（1/3）')) "提示行：怎么打开源工作簿 + 当前目标 底稿表!J1（1/3）（实际：$(Tip)）"
+    Check ((Tip) -eq (L2 '打开或切到源工作簿；写入 底稿表!J1（1/3）')) "提示行：怎么打开源工作簿 + 当前目标 底稿表!J1（1/3）（实际：$(Tip)）"
     Check ([string](RunX 'AttachLinkCellRef_PickLabel') -eq '结束拾取') '拾取开关的文字变为「结束拾取」'
     Check ([string](RunX 'AttachLinkCellRef_PickScreentip') -like '结束拾取*') '拾取开关的屏幕提示以「结束拾取」开头（说明怎么结束）'
     $null = RunX 'AttachLinkCellRef_Insert'
     Check (([string]$wsT.Range('J1').Value2 -eq '') -and ((St) -like '*index=1;*')) '没点选源格就点「插入引用」（人在底稿）：不写入'
-    Check ((Tip) -eq (L2 '点「打开源工作簿」选源表，或直接切到已打开的源工作簿；写入 底稿表!J1（1/3）')) '没点选源格就点「插入引用」：提示行仍是「怎么打开源工作簿」的指引'
+    Check ((Tip) -eq (L2 '打开或切到源工作簿；写入 底稿表!J1（1/3）')) '没点选源格就点「插入引用」：提示行仍是「怎么打开源工作簿」的指引'
 
     # 打开源工作簿（走 OpenSource 的后半段 UseSource：已打开的工作簿直接定为源）
     $r = RunX 'AttachLinkCellRef_UseSource' $wbS
@@ -437,7 +440,7 @@ function Sel($ws, $addr) {
     $st = St
     Check (($st -like '*src=源 工作簿.xlsx;*') -and ($st -like '*opened=;*')) "定为源后还没点选：只记工作簿、不记格子；已打开的工作簿不算「我们打开的」（$st）"
     Check ((Con) -eq (L1 '—')) "打开源后、用户还没点选：内容行只有「—」，不把当时的活动格子当源格（实际：$(Con)）"
-    Check ((Tip) -eq (L2 '在源工作簿里点一下要引用的格子；写入 底稿表!J1（1/3）')) "打开源后提示行：去点格子 + 当前目标（实际：$(Tip)）"
+    Check ((Tip) -eq (L2 '在源工作簿里点选要引用的格子；写入 底稿表!J1（1/3）')) "打开源后提示行：去点格子 + 当前目标（实际：$(Tip)）"
     Check (-not (RunX 'AttachLinkCellRef_HasSource')) '仍未点选 HasSource=False'
 
     # 用户真的点了格子：真实 SelectionChange 经监听类进来，立刻显示源格和内容
@@ -458,7 +461,7 @@ function Sel($ws, $addr) {
     Sel $sh3 'A1'
     $xl.EnableEvents = $false
     Check ((Con) -eq (L1 ('（空格子，不能引用）' + (Route ($SRCW + '表3!A1') '底稿表!J1（1/3）')))) "换到 表3!A1（空格子）：内容行说明空格子，并带出是哪个源格（实际：$(Con)）"
-    Check ((Tip) -eq (L2 '空格子不能引用——请点一个有内容的格子；写入 底稿表!J1（1/3）')) "空格子的指引（实际：$(Tip)）"
+    Check ((Tip) -eq (L2 '空格子不能引用；写入 底稿表!J1（1/3）')) "空格子的指引（实际：$(Tip)）"
     Check ((ConTip) -like '*（空格子）*') '空格子时内容行屏幕提示写明（空格子）'
     Check (((WireText 'AttachLinkRibbon_GetLabel' 'AttachLink.CellRef.Content') -eq (Con)) -and ((WireText 'AttachLinkRibbon_GetLabel' 'AttachLink.CellRef.Tip') -eq (Tip)) -and ((WireText 'AttachLinkRibbon_GetSupertip' 'AttachLink.CellRef.Tip') -eq (TipTip))) 'getLabel / getSupertip 在拾取中随状态变化（与两行文字函数一致）'
 
@@ -474,21 +477,31 @@ function Sel($ws, $addr) {
     $null = RunX 'AttachLinkCellRef_OnSheetActivate' $sh3
     $null = RunX 'AttachLinkCellRef_OnSheetSelection' $sh $sh.Range('E5')
 
+    # 只「切到」另一个工作簿不改源（2026-12-11 用户反馈）：工作表激活带出来的切换只提示；真的点了格子才换源
+    $shU0 = $wbU.Worksheets.Item(1)
+    $null = RunX 'AttachLinkCellRef_OnSheetActivate' $shU0
+    $st = St
+    Check (($st -like '*src=源 工作簿.xlsx!序时账E5;*') -and ((Tip) -eq (L2 ('！ 已切到「' + $wbU.Name + '」；点它的格子才会换成新源')))) "只切到别的工作簿：源不变，只提示（$st / $(Tip)）"
+    $null = RunX 'AttachLinkCellRef_OnSheetSelection' $shU0 $shU0.Range('A1')
+    $st = St
+    Check ($st -like ('*src=' + $wbU.Name + '!' + $shU0.Name + 'A1;*')) "真的点了别的工作簿的格子：才换成新源（$st）"
+    $null = RunX 'AttachLinkCellRef_OnSheetSelection' $sh $sh.Range('E5')
+
     # 在底稿里点「插入引用」：写进第 1 个目标 J1；回执和提醒都显示在提示行
     [void]$wbT.Activate(); [void]$wsT.Activate(); [void]$wsT.Range('J2').Select()
     $null = RunX 'AttachLinkCellRef_Insert'
     # 紧接着再点一次（0.6 秒内）：按连点处理，不写下一格，提示行说明
     $null = RunX 'AttachLinkCellRef_Insert'
     $stGuard = St
-    Check (([string]$wsT.Range('J2').Value2 -eq '') -and ($stGuard -like '*msg=！ 刚写入一格*') -and ($stGuard -notlike '*msgline=*')) "写入后 0.6 秒内再点：不连写，提示「刚写入一格」（$stGuard）"
+    Check (([string]$wsT.Range('J2').Value2 -eq '') -and ($stGuard -like '*msg=！ 刚写过一格*') -and ($stGuard -notlike '*msgline=*')) "写入后 0.6 秒内再点：不连写，提示「刚写入一格」（$stGuard）"
     $h = $wsT.Range('J1')
     Check ((([string]$h.Value2 -eq '备注：引用选定单元格预览')) -and ($h.Hyperlinks.Count -eq 1)) '在底稿里点「插入引用」：写进第 1 个目标 J1'
     Release-Com $h
     $st = St
     Check ($st -like '*index=2;*') "写完指向第 2 个目标（$st）"
-    Check ((Tip) -eq (L2 '！ 刚写入一格，稍等一下再点（防止连点误写）')) "提醒显示在提示行（实际：$(Tip)）"
+    Check ((Tip) -eq (L2 '！ 刚写过一格，稍等再点')) "提醒显示在提示行（实际：$(Tip)）"
     $tip = TipTip
-    Check (($tip -like '！ 刚写入一格*') -and ($tip -like '*底稿：*') -and ($tip -like '*当前目标：底稿表!J2（2/3）*')) "提醒的同时，提示行的屏幕提示里仍能查到当前目标格（$($tip -replace "`r`n", ' / ')）"
+    Check (($tip -like '！ 刚写过一格*') -and ($tip -like '*底稿：*') -and ($tip -like '*当前目标：底稿表!J2（2/3）*')) "提醒的同时，提示行的屏幕提示里仍能查到当前目标格（$($tip -replace "`r`n", ' / ')）"
     Check ((Con) -eq (L1 ('备注：引用选定单元格预览' + (Route ($SRCW + '序时账!E5') '底稿表!J2（2/3）')))) '提醒不挤掉内容行；内容行里的目标换成第 2 个'
     Start-Sleep -Milliseconds 700      # 越过防双击的 0.6 秒
 
@@ -497,7 +510,7 @@ function Sel($ws, $addr) {
     $null = RunX 'AttachLinkCellRef_Insert'
     Check ([string]$wsT.Range('J2').Value2 -eq '') '当前位置和显示的不一致：第一次点「插入引用」只显示、不写入'
     Check ((Con) -eq (L1 ('2026-12-04' + (Route ($SRCW + '序时账!D5') '底稿表!J2（2/3）')))) "内容行显示当前格子 D5 和它的内容（实际：$(Con)）"
-    Check ((Tip) -eq (L2 '已选中当前格子，再点一次「插入引用」')) "提示行提示再点一次（实际：$(Tip)）"
+    Check ((Tip) -eq (L2 '已选中此格，再点「插入引用」')) "提示行提示再点一次（实际：$(Tip)）"
     $null = RunX 'AttachLinkCellRef_Insert'
     Check (([string]$wsT.Range('J2').Text -eq '2026-12-04') -and ($wsT.Range('J2').Hyperlinks.Count -eq 1)) '再点一次：写进第 2 个目标 J2（日期连同显示格式）'
     $st = St
@@ -509,15 +522,22 @@ function Sel($ws, $addr) {
     # 第 3 个目标：写完最后一块 → 自动结束、监听释放；提示行 = 回执 + 写了哪些格子 + 怎么继续；已打开的工作簿不被关闭
     Sel $sh 'C5'
     $null = RunX 'AttachLinkCellRef_Insert'
-    Check ((Tip) -eq (L2 '已选中当前格子，再点一次「插入引用」')) '第 3 个目标前同样是两步确认'
+    Check ((Tip) -eq (L2 '已选中此格，再点「插入引用」')) '第 3 个目标前同样是两步确认'
     $null = RunX 'AttachLinkCellRef_Insert'
     Check (([double]$wsT.Range('J3').Value2 -eq 1234567.89)) '写进第 3 个目标 J3'
     Check ((-not (RunX 'AttachLinkCellRef_IsPicking')) -and (-not (RunX 'AttachLinkCellRef_ListenerBound'))) '整批写完自动结束拾取，监听释放'
     Check ((Con) -eq (L1 '—（这一批已写完）')) "结束后的内容行（实际：$(Con)）"
-    Check ((Tip) -eq (L2 ('√ 已全部写完：底稿T.xlsx' + $SEP + '底稿表!J1:J3。要继续引用，请再点「拾取单元格」'))) "结束后的提示行：回执 + 写了哪些格子 + 怎么继续（实际：$(Tip)）"
+    Check ((Tip) -eq (L2 ('√ 已全部写完：底稿T.xlsx' + $SEP + '底稿表!J1:J3。再点「拾取单元格」继续'))) "结束后的提示行：回执 + 写了哪些格子 + 怎么继续（实际：$(Tip)）"
     $tip = TipTip
-    Check (($tip -like '*这一批写入的格子：底稿T.xlsx › 底稿表!J1:J3*') -and ($tip -like '*√ 已全部写完*') -and ($tip -like '*要继续引用，请再点「拾取单元格」。*')) "结束后的屏幕提示（$($tip -replace "`r`n", ' / ')）"
+    Check (($tip -like '*这一批写入的格子：底稿T.xlsx › 底稿表!J1:J3*') -and ($tip -like '*√ 已全部写完*') -and ($tip -like '*再点「拾取单元格」继续。*')) "结束后的屏幕提示（$($tip -replace "`r`n", ' / ')）"
     Check ([string](RunX 'AttachLinkCellRef_PickLabel') -eq '拾取单元格') '拾取开关的文字恢复「拾取单元格」'
+    # 结束拾取后自动回到底稿的目标区域（2026-12-11 用户反馈）：激活底稿、选中这一批目标格
+    $act = ''
+    try { $act = [string]$xl.ActiveWorkbook.Name } catch {}
+    $selAddr = ''
+    try { $selAddr = [string]$xl.Selection.Address() } catch {}
+    Check ($act -eq [string]$wbT.Name) "整批写完：自动回到底稿（实际在 $act）"
+    Check ($selAddr -eq '$J$1:$J$3') "整批写完：选中这一批写入的目标格（实际 $selAddr）"
     Check ([string]$wbS.Name -eq '源 工作簿.xlsx') '用户自己打开的源工作簿不会被关闭'
     Start-Sleep -Milliseconds 700      # 越过防双击的 0.6 秒
 
@@ -535,7 +555,7 @@ function Sel($ws, $addr) {
     $null = RunX 'AttachLinkCellRef_Insert'
     Check ([double]$wsT.Range('K1').Value2 -eq 1234567.89) '回到底稿再点：允许覆盖'
     Check (-not (RunX 'AttachLinkCellRef_IsPicking')) '单格目标写完自动结束'
-    Check ((Tip) -eq (L2 ('√ 已全部写完：底稿T.xlsx' + $SEP + '底稿表!K1。要继续引用，请再点「拾取单元格」'))) "单格写完的提示行（实际：$(Tip)）"
+    Check ((Tip) -eq (L2 ('√ 已全部写完：底稿T.xlsx' + $SEP + '底稿表!K1。再点「拾取单元格」继续'))) "单格写完的提示行（实际：$(Tip)）"
     Start-Sleep -Milliseconds 700
 
     # 软失败（不弹框，只写在提示行）：目标格含公式 / 目标格被锁定（工作表受保护）
@@ -551,7 +571,7 @@ function Sel($ws, $addr) {
     try {
         $wsT.Range('H10').Select()
         $null = RunX 'AttachLinkCellRef_StartPick'
-        Check ((Tip) -eq (L2 '点「打开源工作簿」选源表，或直接切到已打开的源工作簿；写入 底稿表!H10')) "受保护的工作表上也能开始拾取（实际：$(Tip)）"
+        Check ((Tip) -eq (L2 '打开或切到源工作簿；写入 底稿表!H10')) "受保护的工作表上也能开始拾取（实际：$(Tip)）"
         $null = RunX 'AttachLinkCellRef_UseSource' $wbS
         $null = RunX 'AttachLinkCellRef_OnSheetSelection' $sh $sh.Range('C5')
         [void]$wbT.Activate(); [void]$wsT.Activate(); [void]$wsT.Range('H10').Select()
@@ -569,7 +589,7 @@ function Sel($ws, $addr) {
     Check ((Con) -eq (L1 ('（空格子，不能引用）' + (Route ($SRCW + '序时账!F9') '底稿表!J5')))) "空格子：内容行说明原因并带出源格（实际：$(Con)）"
     [void]$wbT.Activate(); [void]$wsT.Activate()
     $null = RunX 'AttachLinkCellRef_Insert'
-    Check (([string]$wsT.Range('J5').Value2 -eq '') -and ((Tip) -eq (L2 '空格子不能引用——请点一个有内容的格子；写入 底稿表!J5'))) "空格子：不写入、不弹框，提示行说明原因（实际：$(Tip)）"
+    Check (([string]$wsT.Range('J5').Value2 -eq '') -and ((Tip) -eq (L2 '空格子不能引用；写入 底稿表!J5'))) "空格子：不写入、不弹框，提示行说明原因（实际：$(Tip)）"
 
     # 超长内容：行内截断（最宽 56 个全角字），先保住「← 取自 → 写到」，全文在屏幕提示里
     $null = RunX 'AttachLinkCellRef_OnSheetSelection' $sh $sh.Range('L2')
@@ -582,6 +602,13 @@ function Sel($ws, $addr) {
     $null = RunX 'AttachLinkCellRef_Cancel'
     Check ((-not (RunX 'AttachLinkCellRef_IsPicking')) -and (-not (RunX 'AttachLinkCellRef_ListenerBound'))) 'Cancel 结束拾取并释放监听'
     Check (((Con) -eq (L1 '—（还没开始拾取）')) -and ((Tip) -eq (L2 $IDLE_TIP))) "Cancel 后回到空闲指引（$(Con) / $(Tip)）"
+
+    # 空闲时人在别的工作簿里点「插入引用」（2026-12-11 用户反馈）：不把引用区换成当时活动的那本
+    $shU1 = $wbU.Worksheets.Item(1)
+    Sel $shU1 'A1'
+    $null = RunX 'AttachLinkCellRef_Insert'
+    Check ((-not (RunX 'AttachLinkCellRef_IsPicking')) -and (-not (RunX 'AttachLinkCellRef_ListenerBound'))) '空闲时在别的工作簿里点「插入引用」：不会悄悄开始拾取'
+    Check ((Tip) -eq (L2 ('！ 上次的底稿是「' + $wbT.Name + '」；当前不在底稿里。再点「拾取单元格」继续'))) "空闲时在别的工作簿里点「插入引用」：提示先回底稿或显式重新拾取（实际：$(Tip)）"
 
     # 不能把底稿自己定为源 / 加载项不能当源：拒绝理由在提示行
     Sel $wsT 'J6'
@@ -614,7 +641,7 @@ function Sel($ws, $addr) {
     $chartSh = $wbS.Sheets.Add([Type]::Missing, [Type]::Missing, [Type]::Missing, 3)      # 3 = xlChartSheet
     [void]$chartSh.Activate()
     $null = RunX 'AttachLinkCellRef_Insert'
-    Check (([string]$wsT.Range('J6').Value2 -eq '') -and ((Tip) -eq (L2 '！ 读不到当前格子，请先点一下源工作簿里的格子'))) "当前位置不是单元格：不写入，提示行说明（实际：$(Tip)）"
+    Check (([string]$wsT.Range('J6').Value2 -eq '') -and ((Tip) -eq (L2 '！ 读不到当前格，请先点一下源格'))) "当前位置不是单元格：不写入，提示行说明（实际：$(Tip)）"
     $null = RunX 'AttachLinkCellRef_OnSheetSelection' $chartSh $sh.Range('C5')
     Check (((Tip) -eq (L2 '！ 只能引用普通工作表里的单元格')) -and ((Con) -eq (L1 '—'))) "图表工作表上的选区事件：不切换源格，提示行说明只能引用普通工作表，内容行清空（实际：$(Tip) / $(Con)）"
     [void]$sh.Activate()
@@ -1401,10 +1428,10 @@ function Sel($ws, $addr) {
         $shl2 = $l5ob.Worksheets.Item(1)
         $null = RunX 'AttachLinkCellRef_OnSheetSelection' $shl2 $shl2.Range('A1')
         $l5ob.Activate(); $shl2.Activate(); $shl2.Range('B5').Select()
-        $null = RunX 'AttachLinkCellRef_Insert'      # 位置与显示的不是同一格：只提示「再点一次」
+        $null = RunX 'AttachLinkCellRef_Insert'      # 位置与显示的不是同一格：只提示「已选中此格，再点「插入引用」」
     }
     $tip5ob = [string](RunX 'AttachLinkCellRef_TipText')
-    Check ($tip5ob -like '提示*再点一次*') ("5o-b 拾取分支有结果消息（$tip5ob）")
+    Check ($tip5ob -like '提示*再点「插入引用」*') ("5o-b 拾取分支有结果消息（$tip5ob）")
     Check ($tip5ob -like '*仍开着）*') ("5o-b 拾取分支短说明完整收尾（$tip5ob）")
     $null = RunX 'AttachLinkCellRef_Cancel'
     if ($null -ne $l5ob) { try { $l5ob.Close($false) } catch {} }

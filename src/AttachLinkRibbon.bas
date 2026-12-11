@@ -167,6 +167,8 @@ End Sub
 Private Function SupertipFor(ByVal id As String) As String
     On Error Resume Next
     Select Case id
+        Case ID_CELLREF_PICK
+            SupertipFor = AttachLinkCellRef_PickSupertip()
         Case ID_CELLREF_CONTENT
             SupertipFor = AttachLinkCellRef_ContentTip()
         Case ID_CELLREF_TIP

@@ -14,10 +14,12 @@
 #         imageMso 都在本机真实功能区里验证过能显示的名单内（缺失的图标不报错、只是不显示）；
 #         选项卡不写任何定位属性（追加到标签行末尾）——实测 Office 只对「用 idQ 声明」的选项卡解析
 #         insertAfterQ / insertBeforeQ，鼎信诺的选项卡用普通 id，从 xlam 侧锚定不到它的「底稿」之后；
-#         布局 = 用户 2026-12-04 定稿两块（2026-12-07 用户看过样张后确认按钮间距保持原样）：「链接」「引用单元格」；
-#         「引用单元格」里一条分隔线右侧是实时预览（两行动态 labelControl：内容 / 提示——源格、目标格并进内容行，
-#         结果和提醒都显示在提示行）；操作说明不设文字块，写在「拾取单元格 / 打开源工作簿 / 插入引用」的悬停提示里
-#         （2026-12-07 试过加一块「使用说明」，用户看过定稿截图后拿掉：悬停提示已经够用）；其他地方不加分隔；
+#         布局 = 用户 2026-12-04 定稿两块（2026-12-07 用户看过样张后确认按钮间距保持原样），2026-12-10 按用户反馈重排：
+#         「附件链接」（附件链接 / 附件（文件夹）链接 / 重命名）、「引用」（底稿引用 + 拾取单元格 → 打开源工作簿 → 插入引用）；
+#         「引用」里一条分隔线右侧是实时预览（两行动态 labelControl：内容 / 提示——源格、目标格并进内容行，
+#         结果和提醒都显示在提示行）；操作说明不设文字块，写在「底稿引用 / 拾取单元格 / 打开源工作簿 / 插入引用」的悬停提示里
+#         （2026-12-07 试过加一块「使用说明」，用户看过定稿截图后拿掉：悬停提示已经够用；2026-12-10 用户又嫌长，
+#         拾取开关改成加粗首行只说按钮名、正文一句话）；其他地方不加分隔；
 #         2026-12-08 第八轮按用户要求在最右加第三块「更新」（检查更新 / 归档工具更新，上下两个小按钮；前两块不动）；
 #         没有归档功能、没有单独的「预览」按钮（「归档」二字只出现在「归档工具更新」这一个入口上，它只打开发布页）；
 #         同一个控件上同一种提示不能既写静态属性又写动态回调（实测 supertip + getSupertip 并存 = 整个功能区被静默丢弃）
@@ -124,9 +126,10 @@ $builtinTabKeytips = @('F', 'H', 'N', 'JI', 'P', 'M', 'A', 'R', 'W', 'U', 'X', '
 # 真机看过、折行不断词的大按钮文案（宽度 5 / 6 等；改大按钮文案 = 先看真机效果再更新这里）
 #   拾取单元格 → 「拾取 / 单元格」；打开源工作簿 → 「打开源 / 工作簿」（2026-12-04 实测，200% DPI）
 $largeLabelOk = @('拾取单元格', '打开源工作簿')
-# 功能区（顺序即从左到右；用户 2026-12-04 定稿两块，2026-12-07 确认不再增减；2026-12-08 第八轮按用户要求在最右加第三块「更新」）：
-# 「引用单元格」里一条分隔线右侧是两行实时预览
-$groupLabels = @('链接', '引用单元格', '更新')
+# 功能区（顺序即从左到右；用户 2026-12-04 定稿两块，2026-12-07 确认不再增减；2026-12-08 第八轮按用户要求在最右加第三块「更新」；
+# 2026-12-10 按用户反馈重排：文件夹引用改名「附件（文件夹）链接」并与「附件链接」同组，底稿引用并入「拾取」那组、组名改「引用」）：
+# 「引用」里底稿引用之后一条分隔线右侧是两行实时预览
+$groupLabels = @('附件链接', '引用', '更新')
 
 # ---------------------------------------------------------------------
 # 0. 静态断言
@@ -183,7 +186,7 @@ if ($null -ne $srcText) {
 
         # ---- 控件 ----
         $buttons = @($nodes | Where-Object { $_.LocalName -eq 'button' -or $_.LocalName -eq 'toggleButton' })
-        Check ($buttons.Count -eq 9) "按钮恰好 9 个：4 个链接入口 + 拾取 / 打开源工作簿 / 插入引用 + 检查更新 / 归档工具更新（实际 $($buttons.Count)）"
+        Check ($buttons.Count -eq 9) "按钮恰好 9 个：附件链接组 3 个（附件链接 / 附件（文件夹）链接 / 重命名）+ 引用组 4 个（底稿引用 / 拾取单元格 / 打开源工作簿 / 插入引用）+ 检查更新 / 归档工具更新（实际 $($buttons.Count)）"
         foreach ($b in $buttons) {
             $label = [string]$b.GetAttribute('label'); $bid = [string]$b.GetAttribute('id')
             $hasLabel = (-not [string]::IsNullOrWhiteSpace($label)) -or $b.HasAttribute('getLabel')
@@ -205,12 +208,33 @@ if ($null -ne $srcText) {
             Check ((Test-PublicProc $ribbonText $gl) -and ($ribbonText -match 'AttachLinkCellRef_PickLabel\b')) "开关标签走 $gl → AttachLinkCellRef_PickLabel"
             Check ($cellText -match '"拾取单元格"' -and $cellText -match '"结束拾取"') 'PickLabel 的两种文案：拾取单元格 / 结束拾取'
             Check ($pick[0].HasAttribute('getPressed')) '开关带 getPressed（拾取进行中显示按下态）'
-            Check ($cellText -match '再点一次结束拾取') '屏幕提示写明「再点一次结束拾取」'
+            Check ($pick[0].HasAttribute('getSupertip') -and -not $pick[0].HasAttribute('supertip')) '拾取开关的正文走动态 getSupertip（2026-12-10：加粗首行只说按钮名，正文一句）'
+            Check ($cellText -match '再点本按钮结束拾取') '正文写明怎么结束拾取（再点本按钮）'
         }
         $groups = @($sx.customUI.ribbon.tabs.tab | ForEach-Object { $_.group })
-        Check ($groups.Count -eq 3) "恰好三块功能区（链接 / 引用单元格 / 更新；实际 $($groups.Count)）"
+        Check ($groups.Count -eq 3) "恰好三块功能区（附件链接 / 引用 / 更新；实际 $($groups.Count)）"
         $gl2 = @($groups | ForEach-Object { [string]$_.GetAttribute('label') })
         Check (($gl2 -join '|') -eq ($groupLabels -join '|')) ("功能区名称与顺序：{0}" -f ($gl2 -join ' → '))
+
+        # 组内顺序（2026-12-10 用户反馈）：附件链接 / 附件（文件夹）链接 / 重命名 同组；底稿引用 与 拾取三步 同组
+        $linkGroup = @($groups | Where-Object { [string]$_.GetAttribute('id') -eq 'AttachLink.Group.Link' })
+        Check ($linkGroup.Count -eq 1) '有且只有一个「附件链接」组（id = AttachLink.Group.Link）'
+        if ($linkGroup.Count -eq 1) {
+            $lgKids = @()
+            foreach ($c in $linkGroup[0].ChildNodes) { if ([string]$c.NodeType -eq 'Element') { $lgKids += $c } }
+            $lgIds = @($lgKids | ForEach-Object { [string]$_.GetAttribute('id') })
+            Check (($lgIds -join '|') -eq 'AttachLink.InsertFiles|AttachLink.InsertFolder|AttachLink.RenameLink') ("「附件链接」组里从左到右：附件链接 → 附件（文件夹）链接 → 重命名（实际 {0}）" -f ($lgIds -join ' → '))
+            $lgLabels = @($lgKids | ForEach-Object { [string]$_.GetAttribute('label') })
+            Check (($lgLabels -join '|') -eq '附件链接|附件（文件夹）链接|重命名') ("「附件链接」组按钮文字：{0}" -f ($lgLabels -join ' → '))
+            Check (@($lgKids | Where-Object { [string]$_.GetAttribute('size') -eq 'large' }).Count -eq 1) '「附件链接」组里只有「附件链接」是大按钮（附件（文件夹）链接 / 重命名 都是小按钮）'
+        }
+        $refGroup = @($groups | Where-Object { [string]$_.GetAttribute('id') -eq 'AttachLink.Group.CellRef' })
+        Check ($refGroup.Count -eq 1) '有且只有一个「引用」组（id = AttachLink.Group.CellRef）'
+        if ($refGroup.Count -eq 1) {
+            $rgIds = @()
+            foreach ($c in $refGroup[0].ChildNodes) { if ([string]$c.NodeType -eq 'Element') { $rgIds += [string]$c.GetAttribute('id') } }
+            Check (($rgIds -join '|') -eq 'AttachLink.InsertCrossRef|AttachLink.CellRef.Pick|AttachLink.CellRef.OpenSource|AttachLink.CellRef.Insert|AttachLink.Sep.Preview|AttachLink.Box.Preview') ("「引用」组里从左到右：底稿引用 → 拾取单元格 → 打开源工作簿 → 插入引用 → 分隔线 → 预览（实际 {0}）" -f ($rgIds -join ' → '))
+        }
 
         # ---- imageMso ----
         $imgs = @($nodes | Where-Object { $_.HasAttribute('imageMso') } | ForEach-Object { [string]$_.GetAttribute('imageMso') })
@@ -234,19 +258,19 @@ if ($null -ne $srcText) {
             Check ([string]$boxes[0].GetAttribute('id') -eq 'AttachLink.Box.Preview') ("box 的 id：{0}" -f [string]$boxes[0].GetAttribute('id'))
             $preview = @(Get-LabelChildren $boxes[0])
             Check ((Get-ChildElements $boxes[0]).Count -eq $preview.Count) '实时预览 box 里只有 labelControl'
-            Check ([string]$boxes[0].ParentNode.GetAttribute('label') -eq '引用单元格') '实时预览块在「引用单元格」功能区里'
+            Check ([string]$boxes[0].ParentNode.GetAttribute('label') -eq '引用') '实时预览块在「引用」功能区里'
         }
         $seps = @($nodes | Where-Object { $_.LocalName -eq 'separator' })
-        Check ($seps.Count -eq 1) ("分隔线恰好一条——只在「引用单元格」里隔出实时预览，其余功能区不分隔（实际 $($seps.Count)）")
+        Check ($seps.Count -eq 1) ("分隔线恰好一条——只在「引用」里隔出实时预览，其余功能区不分隔（实际 $($seps.Count)）")
         if ($seps.Count -eq 1 -and $boxes.Count -eq 1) {
             $sep = $seps[0]
             $sepGroup = [string]$sep.ParentNode.GetAttribute('label')
-            Check ($sepGroup -eq '引用单元格') "分隔线在「引用单元格」里（实际 $sepGroup）"
+            Check ($sepGroup -eq '引用') "分隔线在「引用」里（实际 $sepGroup）"
             Check ($sep.HasAttribute('id')) '分隔线有 id'
             Check ([object]::ReferenceEquals((Get-NextElement $sep), $boxes[0])) '分隔线在实时预览之前'
             $beforeSep = Get-PrevElement $sep
             Check (([string]$beforeSep.LocalName -eq 'button') -and ([string]$beforeSep.GetAttribute('id') -eq 'AttachLink.CellRef.Insert')) '分隔线在「插入引用」之后'
-            Check ((Get-NextElement $boxes[0]) -eq $null) '实时预览是「引用单元格」里的最后一样东西（后面没有文字说明块）'
+            Check ((Get-NextElement $boxes[0]) -eq $null) '实时预览是「引用」里的最后一样东西（后面没有文字说明块）'
         }
         Check ($srcText -notmatch 'AttachLink\.Group\.Help|AttachLink\.Box\.Help|AttachLink\.Help\.|使用说明') '标记里没有「使用说明」文字块（2026-12-07 用户定稿：操作说明写在按钮的悬停提示里）'
         # 「归档」二字只允许出现在「归档工具更新」这一个入口上（用户 2026-12-07 要求 2.0 提供归档工具更新的入口；它只打开发布页）；
@@ -295,6 +319,9 @@ if ($null -ne $srcText) {
         Check (([string](Get-ProcBody $ribbonText 'AttachLinkRibbon_GetLabel') -match 'LabelFor\(')) 'AttachLinkRibbon_GetLabel 转发给 LabelFor'
         Check (([string](Get-ProcBody $ribbonText 'AttachLinkRibbon_GetScreentip') -match 'ScreentipFor\(')) 'AttachLinkRibbon_GetScreentip 转发给 ScreentipFor'
         Check (([string](Get-ProcBody $ribbonText 'AttachLinkRibbon_GetSupertip') -match 'SupertipFor\(')) 'AttachLinkRibbon_GetSupertip 转发给 SupertipFor'
+        # 拾取开关的文字也走同一条分发（2026-12-10）：加粗首行 → PickScreentip，正文 → PickSupertip
+        Check (($bodyScreentip -match 'ID_CELLREF_PICK\b') -and ($bodyScreentip -match 'AttachLinkCellRef_PickScreentip\b')) '拾取开关的加粗首行 → ScreentipFor → AttachLinkCellRef_PickScreentip'
+        Check (($bodySupertip -match 'ID_CELLREF_PICK\b') -and ($bodySupertip -match 'AttachLinkCellRef_PickSupertip\b')) '拾取开关的正文 → SupertipFor → AttachLinkCellRef_PickSupertip'
         Check ($ribbonText -notmatch 'CellRef\.(Caption|Value|Message)') '回调模块里不再有「源 / 目标 / 内容」三行时代的 id'
         Check ($srcText -notmatch 'CellRef\.(Caption|Value|Message)') '标记里不再有「源 / 目标 / 内容」三行时代的 id'
         # 提醒不再选行：Note 只收一个参数，一律显示在提示行
@@ -308,19 +335,23 @@ if ($null -ne $srcText) {
         $relClose = if ($null -ne $relBody) { $relBody.IndexOf('CloseIfUntouched') } else { -1 }
         $relClear = if ($null -ne $relBody) { $relBody.IndexOf('Set openedByUs = Nothing') } else { -1 }
         Check (($null -ne $relBody) -and ($relClose -ge 0) -and ($relClear -gt $relClose)) 'CellRef：先关（或转进集合）再解除单份归属（C-05 / D4-N1 / D5-D4-04）'
-        # 操作说明写在三个按钮的悬停提示里（按钮名与界面文字一字不差）；原先打算放进「使用说明」文字块的几条事实逐条有出处
+        # 操作说明写在各按钮的悬停提示里（按钮名与界面文字一字不差）。2026-12-10 用户反馈「结束拾取的提示长了」：
+        # 拾取开关改成动态——加粗首行只说按钮名，正文一句话，细节都在 CellRef 的 PickScreentip / PickSupertip
         $tipById = @{}
         foreach ($b in $buttons) { $tipById[[string]$b.GetAttribute('id')] = [string]$b.GetAttribute('supertip') }
-        $pickTip = [string]$tipById['AttachLink.CellRef.Pick']
-        Check (($pickTip -match '可纵向多选') -and ($pickTip -match '选了多列只算第一列') -and ($pickTip -match '最多 200 格')) '「拾取单元格」悬停提示：可纵向多选、选了多列只算第一列、一次最多 200 格'
-        Check ($pickTip -match '再点一次结束拾取') '「拾取单元格」悬停提示：写明怎么结束拾取'
+        $pickSupertip = [string](Get-ProcBody $cellText 'AttachLinkCellRef_PickSupertip')
+        $pickScreen = [string](Get-ProcBody $cellText 'AttachLinkCellRef_PickScreentip')
+        Check (($pickSupertip -match '插入引用') -and ($pickSupertip -match '结束拾取')) '「拾取单元格」正文：点「插入引用」写入、再点本按钮结束拾取'
+        Check (($pickSupertip -match '可纵向多选') -and ($pickSupertip -match '多列只算第一列') -and ($pickSupertip -match '最多 200 格')) '「拾取单元格」正文：可纵向多选、多列只算第一列、一次最多 200 格'
+        Check (($pickScreen -match '"结束拾取"') -and ($pickScreen -match '"拾取单元格"')) '拾取开关的加粗首行只用按钮名（拾取单元格 / 结束拾取）'
         $openTip = [string]$tipById['AttachLink.CellRef.OpenSource']
-        Check (($openTip -match '只读') -and ($openTip -match '没改动过的副本（仍只读且已保存）在结束拾取时自动关闭、不保存') -and ($openTip -match '改过或另存过的、以及打开时就带未保存状态') -and ($openTip -match '直接切换到已经打开的源工作簿')) '「打开源工作簿」悬停提示：只读打开、没改过的副本结束拾取时自动关闭不保存、改过或打开即带未保存状态的保留、也可直接切到已打开的源工作簿（D2-04）'
+        Check (($openTip -match '只读') -and ($openTip -match '没改过的副本在结束拾取时自动关闭、不保存') -and ($openTip -match '改过的保留') -and ($openTip -match '直接切到已打开的源工作簿')) '「打开源工作簿」悬停提示：只读打开、没改过的副本结束拾取时自动关闭不保存、改过的保留、也可直接切到已打开的源工作簿（D2-04）'
         $insTip = [string]$tipById['AttachLink.CellRef.Insert']
-        Check (($insTip -match '每点一次写下一格') -and ($insTip -match '写完自动结束') -and ($insTip -match '内容快照') -and ($insTip -match '跳回源格子')) '「插入引用」悬停提示：多目标逐格写入、写完自动结束、内容快照不随源更新、点写好的单元格跳回源格子'
+        Check (($insTip -match '先开始拾取') -and ($insTip -match '每点一次写下一格') -and ($insTip -match '写完自动结束') -and ($insTip -match '内容快照') -and ($insTip -match '跳回源格')) '「插入引用」悬停提示：没拾取时先开始拾取、多目标逐格写入、写完自动结束、内容快照不随源更新、点写好的单元格跳回源格'
         # 按钮自己的名字不必出现在自己的提示里；提示里点到的别的按钮，名字要与界面文字一字不差
-        Check ($pickTip.Contains('「插入引用」')) '「拾取单元格」悬停提示提到的下一步按钮「插入引用」与界面文字一字不差'
-        Check ($insTip.Contains('先把选中的格子作为目标开始拾取')) '「插入引用」悬停提示：还没拾取时点它，先开始拾取'
+        Check ($pickSupertip.Contains('「插入引用」')) '「拾取单元格」正文提到的下一步按钮「插入引用」与界面文字一字不差'
+        $crossTip = [string]$tipById['AttachLink.InsertCrossRef']
+        Check (($crossTip -match '底稿') -and ($crossTip -match '工作表')) '「底稿引用」悬停提示：选另一份底稿和工作表'
         # ---- 第三块「更新」（2026-12-08 第八轮，用户要求）：两个小按钮；检查更新不占着 Excel，归档工具更新只打开发布页 ----
         $updateBas = Join-Path $repo 'src\AttachLinkUpdate.bas'
         Check (Test-Path $updateBas) '更新入口模块存在：src\AttachLinkUpdate.bas'
@@ -329,7 +360,7 @@ if ($null -ne $srcText) {
         Check ($updGroup.Count -eq 1) '有且只有一个「更新」组（id = AttachLink.Group.Update）'
         if ($updGroup.Count -eq 1) {
             Check ([string]$updGroup[0].GetAttribute('label') -eq '更新') '「更新」组的标题就是「更新」'
-            Check ([object]::ReferenceEquals($groups[2], $updGroup[0])) '「更新」组排在最后（链接 → 引用单元格 → 更新）'
+            Check ([object]::ReferenceEquals($groups[2], $updGroup[0])) '「更新」组排在最后（附件链接 → 引用 → 更新）'
             # 逐个收集（不套一层：@(函数返回 ,数组) 在 PS 5.1 下会把两个元素包成一个，见 r8\psarr8.ps1 实测）
             $ub = New-Object System.Collections.Generic.List[object]
             foreach ($c in $updGroup[0].ChildNodes) { if ([string]$c.NodeType -eq 'Element') { $ub.Add($c) } }
@@ -451,7 +482,7 @@ if ($null -ne $srcText) {
             Check (Test-PublicProc $basText $entry) "入口 $entry 仍是 src\AttachLink.bas 里的 Public 过程"
             Check ($onAction -match ([regex]::Escape($entry) + '\b')) "OnAction 调用入口 $entry"
         }
-        Check (($onAction -match 'AttachLinkCellRef_Insert\b') -and ($onAction -match 'AttachLinkCellRef_OpenSource\b')) '引用单元格的两个动作（插入引用 / 打开源工作簿）接在功能区上'
+        Check (($onAction -match 'AttachLinkCellRef_Insert\b') -and ($onAction -match 'AttachLinkCellRef_OpenSource\b')) '「引用」组的两个动作（插入引用 / 打开源工作簿）接在功能区上'
         Check ($onAction -notmatch 'AttachLink_ArchiveWithReFiling') 'OnAction 不再转调归档'
         Check ($basText -notmatch '(?m)^\s*(Public |Private )?(Sub|Function) (AttachLink_ArchiveWithReFiling|AttachLink_ReFilingExe|AttachLink_ReFilingLaunchCmd)\b') '源码不再有归档启动过程（归档由 Re-Filing 独立完成）'
         Check (($onAction -match 'AttachLink_Insert\b') -and ($onAction -match 'AttachLink_InsertFolder\b') -and ($onAction -match 'AttachLink_InsertCrossRef\b')) '三个插入入口都接在功能区上'

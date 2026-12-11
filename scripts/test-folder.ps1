@@ -7,6 +7,7 @@
 #   2. 路径守卫：根目录拒绝；工作簿文件夹内的自引用拒绝；文件夹名含 # 拒绝
 #   3. 单元格右键菜单已取消（2.0）：Cell 命令栏上没有 AttachLink 菜单项，只有看门狗用的不可见在位标记；
 #      「插入文件夹引用」的入口只在功能区
+#   4. 汇总弹窗只在第一次成功插入时出现（2026-12-10 用户反馈）：之后静默插入；失败与「失败 」提醒照弹
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-folder.ps1
 # 期望末行 RESULT: PASS；退出码 0 = 通过，1 = 有失败
 # 红线：只结束自己拉起的实例；不触碰已安装加载项；不启动 Re-Filing*.exe。
@@ -109,6 +110,15 @@ try {
     Check ($caps.Count -eq 1 -and -not $caps[0][3] -and $caps[0][1] -eq '' -and $caps[0][0] -eq '') ('在位标记不可见、没有 OnAction、没有标题（实际：Visible={0} OnAction=[{1}] Caption=[{2}]）' -f $caps[0][3], $caps[0][1], $caps[0][0])
     $folderItem = @($caps | Where-Object { [string]$_[1] -like '*AttachLink_InsertFolder*' })
     Check ($folderItem.Count -eq 0) 'Cell 命令栏上不再有「插入文件夹引用」菜单项（入口只在功能区）'
+
+    '=== 4. 汇总弹窗只在第一次成功插入时出现（2026-12-10 用户反馈：第一次弹窗就行了）==='
+    $basText = [IO.File]::ReadAllText((Join-Path $repo 'src\AttachLink.bas'), [Text.Encoding]::UTF8)
+    Check ($basText -match 'If InStr\(summary, "失败 "\) > 0 Or Not HintSeen\("FolderRefInsert"\)') '汇总弹窗有「第一次」闸门：已看过就静默插入，带「失败 」的照弹'
+    Check ($basText -match 'ElseIf Not HintSeen\("InsertLinks"\)') '附件链接的汇总同样只在第一次弹出（2026-12-11：切换工作簿后仍会弹框提示）'
+    Check ($basText -match 'MarkHintSeen "InsertLinks"') '附件链接的「已看过」也记在 HKCU 的 AttachLink\Hints 下'
+    Check ($basText -match 'SaveSetting "AttachLink", "Hints", hintName, "1"') '「已看过」记在 HKCU 的 AttachLink\Hints 下（跨 Excel 会话有效）'
+    Check ($basText -match 'Left\$\(summary, 3\) = "失败："') '真正的失败每次弹（vbCritical），不被闸门吞掉'
+    Check ($basText -match 'Private Function HintSeen\(' -and $basText -match 'Private Sub MarkHintSeen\(') '两个标记过程是 Private（不增加公开入口）'
 
     try { $wb.Saved = $true; $wb.Close($false) } catch {}
     Release-Com $wb; $wb = $null

@@ -8,19 +8,21 @@
        · tab 里分组之间放 separator；同一加载项里两个控件 id 相同。
      标签长度约定：大按钮宽度固定，标签分两行（第一行 2～3 个汉字），大按钮标签用 2、4 或 6 个字；小按钮标签单行不限。
      组内按钮间距：2006/01 命名空间没有间距属性，box / buttonGroup / 空白标签都撑不开；用户 2026-12-07 看过样张后定「保持原样」，
-       所以两块里不加分隔线、不用留白标签，按钮排法与 2026-12-04 定稿一致。
-     布局（2026-12-04 用户定稿两块；2026-12-07 第七轮去掉「源」「目标」两行，实时预览改为两行；2026-12-08 第八轮在最右加第三块「更新」）：
-       链接 = 附件链接 + 文件夹引用 / 底稿引用 / 重命名，组内不加分隔；
-       引用单元格 = 拾取单元格 → 打开源工作簿 → 插入引用（从左到右三步），一条分隔线右侧是实时预览：
+       所以组内不加分隔线、不用留白标签。
+     布局（2026-12-04 定稿两块，2026-12-08 第八轮加第三块「更新」，2026-12-10 按用户反馈重排）：
+       附件链接 = 附件链接（大，多选文件）+ 附件（文件夹）链接（小）+ 重命名（小）：都是往底稿里写链接，放一块；
+         文件夹引用 2026-12-10 改名「附件（文件夹）链接」，紧挨「附件链接」，组名随之改为「附件链接」。
+       引用 = 底稿引用（大）→ 拾取单元格 → 打开源工作簿 → 插入引用（大字，从左到右），一条分隔线右侧是实时预览：
          两行文字（内容 / 提示），随点选实时刷新。内容行 = 源格内容 + 「← 取自哪里　→ 写到哪格」；提示行 = 下一步怎么做，
          有结果或提醒（√ / ！ 开头）时换成那一条。每行最宽 56 个全角字，显示不下的以 … 结尾、全文在该行的屏幕提示里。
          功能区文字大小由 Office 决定（没有字号属性，一行一个 labelControl，一个竖向 box 最多三行）。
-         怎么操作不另设文字块，写在按钮的悬停提示里（拾取单元格 / 打开源工作簿 / 插入引用三个按钮的 supertip）。
-       组名「引用单元格」与写入按钮不同名：按钮叫「插入引用」，与「插入附件链接」等入口的说法一致；屏幕提示里是完整名称。
-        更新 = 检查更新 / 归档工具更新（上下两个小按钮，低频操作不抢分量）。两个按钮不占用 Excel：检查在单独的安装器窗口里进行
-          （本机没有安装器副本时改为打开发布页），归档工具只打开发布页；没有工作簿时也可用。回调在 AttachLinkUpdate.bas。
-     KeyTip：选项卡 K；页内 A 附件链接、F 文件夹引用、R 底稿引用、N 重命名、P 拾取单元格、O 打开源工作簿、I 插入引用、
-        U 检查更新、G 归档工具更新。
+         怎么操作不另设文字块，写在按钮的悬停提示里（底稿引用 / 拾取单元格 / 打开源工作簿 / 插入引用四个按钮）：2026-12-10
+         按用户反馈一律压缩——悬停提示的加粗首行（screentip）只说按钮名，详细说明（supertip）一句话讲完最关键的一条。
+       组名「引用」与写入按钮不同名：按钮叫「插入引用」，与「插入附件链接」等入口的说法一致；屏幕提示里是完整名称。
+       更新 = 检查更新 / 归档工具更新（上下两个小按钮，低频操作不抢分量）。两个按钮不占用 Excel：检查在单独的安装器窗口里进行
+         （本机没有安装器副本时改为打开发布页），归档工具只打开发布页；没有工作簿时也可用。回调在 AttachLinkUpdate.bas。
+     KeyTip：选项卡 K；页内 A 附件链接、F 附件（文件夹）链接、R 底稿引用、N 重命名、P 拾取单元格、O 打开源工作簿、I 插入引用、
+       U 检查更新、G 归档工具更新。
        预览的文字标签没有 KeyTip（labelControl 不支持），不占按键。
      选项卡位置：不写任何定位属性，装载时追加到标签行末尾。原因（2026-12-04 实测）：Office 只对「用 idQ 声明」的选项卡解析
      insertAfterQ / insertBeforeQ，鼎信诺的选项卡用的是普通 id，从 xlam 这一侧无法锚定到它的「底稿」之后；不写定位属性时，
@@ -30,38 +32,38 @@
   <ribbon>
     <tabs>
       <tab id="AttachLink.Tab" label="AttachLink" keytip="K">
-        <!-- 链接：往底稿里写链接的四项，组内不分隔 -->
-        <group id="AttachLink.Group.Link" label="链接">
+        <!-- 附件链接：附件链接 / 附件（文件夹）链接 / 重命名，都是文件层链接，组内不分隔。id 沿用旧名以免改动回调与测试 -->
+        <group id="AttachLink.Group.Link" label="附件链接">
           <button id="AttachLink.InsertFiles" label="附件链接" size="large" imageMso="AttachFile" keytip="A"
                   screentip="插入附件链接（可多选）"
-                  supertip="选择一个或多个文件，把链接写进选中的单元格，一格一链。只写链接、不复制文件；选区不够时自动向下扩展。快捷键 Ctrl+Shift+K。"
+                  supertip="选文件，一格一链；只写链接、不复制文件，选区不够时向下扩展。Ctrl+Shift+K。"
                   getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
-          <button id="AttachLink.InsertFolder" label="文件夹引用" imageMso="Folder" keytip="F"
+          <button id="AttachLink.InsertFolder" label="附件（文件夹）链接" imageMso="Folder" keytip="F"
                   screentip="插入文件夹引用"
-                  supertip="选择一个文件夹，在当前单元格写入指向它的链接。只写链接、不复制文件夹。"
-                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
-          <button id="AttachLink.InsertCrossRef" label="底稿引用" imageMso="CrossReferenceInsert" keytip="R"
-                  screentip="插入底稿引用"
-                  supertip="选择另一份底稿和工作表，在当前单元格写入指向它的链接。点击链接会打开那份底稿并跳到该工作表。"
+                  supertip="选文件夹，在当前格写链接；只写链接、不复制文件夹。"
                   getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
           <button id="AttachLink.RenameLink" label="重命名" imageMso="Rename" keytip="N"
                   screentip="重命名链接显示名"
-                  supertip="修改选区里文件链接显示出来的文字，链接指向的目标不变。"
+                  supertip="改选区里文件链接的显示文字，链接指向不变。"
                   getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
         </group>
-        <!-- 引用单元格：三步从左到右，分隔线右侧是实时预览（内容 / 提示 两行） -->
-        <group id="AttachLink.Group.CellRef" label="引用单元格">
+        <!-- 引用：底稿引用 + 拾取三步（拾取单元格 → 打开源工作簿 → 插入引用），分隔线右侧是实时预览（内容 / 提示 两行） -->
+        <group id="AttachLink.Group.CellRef" label="引用">
+          <button id="AttachLink.InsertCrossRef" label="底稿引用" size="large" imageMso="CrossReferenceInsert" keytip="R"
+                  screentip="插入底稿引用"
+                  supertip="选另一份底稿和工作表，在当前格写链接；点击会打开那份底稿并跳到该表。"
+                  getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
           <toggleButton id="AttachLink.CellRef.Pick" size="large" imageMso="GoTo" keytip="P"
                         getLabel="AttachLinkRibbon_GetLabel"
-                        supertip="把选中的格子（可纵向多选；选了多列只算第一列，一次最多 200 格）作为目标开始拾取，按钮随之变为「结束拾取」。然后到源工作簿里点选要引用的格子——右侧实时显示内容，点「插入引用」写入。再点一次结束拾取。"
+                        getSupertip="AttachLinkRibbon_GetSupertip"
                         getEnabled="AttachLinkRibbon_GetEnabled" getScreentip="AttachLinkRibbon_GetScreentip" getPressed="AttachLinkRibbon_GetPressed" onAction="AttachLinkRibbon_OnToggle" />
           <button id="AttachLink.CellRef.OpenSource" label="打开源工作簿" size="large" imageMso="FileOpen" keytip="O"
                   screentip="打开源工作簿"
-                  supertip="选择要引用的工作簿，以只读方式打开。没改动过的副本（仍只读且已保存）在结束拾取时自动关闭、不保存；改过或另存过的、以及打开时就带未保存状态（例如公式重算）的会保留打开，提示行里会说明。也可以不点它，直接切换到已经打开的源工作簿。"
+                  supertip="以只读方式打开；没改过的副本在结束拾取时自动关闭、不保存，改过的保留。也可直接切到已打开的源工作簿。"
                   getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
           <button id="AttachLink.CellRef.Insert" label="插入引用" size="large" imageMso="SelectCell" keytip="I"
                   screentip="引用选定单元格"
-                  supertip="把右侧实时预览里显示的源格写进当前目标格。选了多个目标格时，每点一次写下一格，写完自动结束。还没拾取时点它，先把选中的格子作为目标开始拾取。写入的是内容快照：源表以后改了，这里不会跟着变；点写好的单元格可跳回源格子。"
+                  supertip="把预览里的源格写进目标格；没拾取时先开始拾取，每点一次写下一格，写完自动结束。写入的是内容快照，点单元格可跳回源格。"
                   getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
           <separator id="AttachLink.Sep.Preview" />
           <box id="AttachLink.Box.Preview" boxStyle="vertical">
