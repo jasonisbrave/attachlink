@@ -344,6 +344,22 @@ try {
         Check ($hs.Range('B4').Hyperlinks.Count -eq 0) 'C9 H 的 B4 没有新增链接'
         Check ($null -ne (Find-Wb $xl $hPath)) 'C9 H 仍开着'
     }
+    '--- C9b：云占位符（按需文件未下载）→ 不打开、不触发下载，只提示 ---'
+    $st9b = Get-AppState $xl
+    $cnt9b = $xl.Workbooks.Count
+    [void]$xl.Run($q + 'AttachLink_TestSetCloudAttrs', 0x400000)
+    try {
+        [void]$h.Activate(); [void]$hs.Activate(); [void]$hs.Range('B5').Select()
+        $r = [string]$xl.Run($q + 'AttachLink_TestCrossRefFlow', $cPath, 'Sheet1', $hs.Range('B5'))
+    } finally {
+        [void]$xl.Run($q + 'AttachLink_TestSetCloudAttrs', -1)
+    }
+    Check ($r -match 'ok=0') ('C9b 云占位目标被拒绝（' + $r + '）')
+    Check ($r -like '*没有打开它*') ('C9b 说明「为了避免触发自动下载，这次没有打开它」（' + $r + '）')
+    Check ($xl.Workbooks.Count -eq $cnt9b) 'C9b 没有打开任何工作簿（不触发下载）'
+    Check ($hs.Range('B5').Hyperlinks.Count -eq 0) 'C9b 目标格没有写入链接'
+    Check ((Get-AppState $xl) -eq $st9b) 'C9b 应用状态前后相同'
+
     '--- C10：注入「快照取不到」→ 一个文件都不打开、给「无法确认」提示、不接管 ---'
     $st10 = Get-AppState $xl
     $cnt10 = $xl.Workbooks.Count

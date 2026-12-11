@@ -535,6 +535,13 @@ Public Function AttachLinkCellRef_OpenSourceByPath(ByVal path As String) As Bool
         Exit Function
     End If
     If Len(path) = 0 Then Exit Function
+    ' 云占位符（按需文件未下载 / 离线）：不 Open——Workbooks.Open 会触发透明下载。
+    ' 2026-12-11 用户要求：引用入口只做提示，下载由用户自己在资源管理器里决定。
+    lastOpenNote = AttachLink_CloudRefusalNote(path)
+    If Len(lastOpenNote) > 0 Then
+        SayUser lastOpenNote, vbInformation, "AttachLink"
+        Exit Function
+    End If
     Set wb = FindOpenWorkbook(path)
     ' 完整路径认不出时按别名同一性（8.3 短文件名 / 映射盘 / UNC）再找一次：找到了就直接用，
     ' 不 Open——别名写法下 Open 未必交回别名所指的那一本（实测：B、A 都开着而 A 活动时，

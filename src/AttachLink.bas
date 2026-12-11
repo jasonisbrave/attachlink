@@ -1183,6 +1183,11 @@ Public Sub AttachLink_OpenTargetReadOnly(ByVal targetPath As String, ByRef targe
         Exit Sub
     End If
 
+    ' 云占位符（按需文件未下载 / 离线）：不打开——Workbooks.Open 会触发透明下载。
+    ' 2026-12-11 用户要求：引用入口只做提示，下载由用户自己在资源管理器里决定。
+    note = AttachLink_CloudRefusalNote(targetPath)
+    If Len(note) > 0 Then Exit Sub
+
     ' 没打开：只读打开（四重防护防卡死/防宏，与改版前一致）
     ' oracle 二轮：EnableEvents=False 不等于禁宏——宏经 AutomationSecurity 才真正
     ' 关闭（msoAutomationSecurityForceDisable=3）；出错路径必须 stateCaptured 门控，
@@ -1970,6 +1975,20 @@ Public Function AttachLink_CloudHintForPath(ByVal path As String) As String
        (attrs And ATTACHLINK_FILE_ATTRIBUTE_OFFLINE) <> 0 Then
         AttachLink_CloudHintForPath = "这个文件还没下载到本机（OneDrive / SharePoint 的按需文件，或当前处于离线状态）：请联网后在资源管理器里右键它选「始终保留在此设备上」，等同步完成后再试。"
     End If
+End Function
+
+' 云占位符 / 离线文件的「拒绝打开」说明（"" = 可以先打开）。
+' 2026-12-11 用户要求：引用入口不得因为 Workbooks.Open 触发透明下载——没下载到本机的文件一律不打开，
+' 只提示用户先自己下载。放在 Open 之前判断，命中即返回说明、调用方直接退出。
+Public Function AttachLink_CloudRefusalNote(ByVal path As String) As String
+    Dim hint As String
+    On Error Resume Next
+    AttachLink_CloudRefusalNote = ""
+    If Len(path) = 0 Then Exit Function
+    hint = AttachLink_CloudHintForPath(path)
+    If Len(hint) = 0 Then Exit Function
+    AttachLink_CloudRefusalNote = "这个文件还没下载到本机（OneDrive / SharePoint 的按需文件，或当前处于离线状态）。" & _
+        "为了避免触发自动下载，这次没有打开它：请联网后在资源管理器里右键它选「始终保留在此设备上」，等同步完成后再操作。"
 End Function
 
 ' 展开选区为单元格列表（行优先，合并格只保留左上角格）

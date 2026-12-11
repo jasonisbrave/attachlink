@@ -960,11 +960,14 @@ function Sel($ws, $addr) {
     Set-Content -LiteralPath $fakeCloud -Value 'not a real workbook' -Encoding ASCII
     Sel $wsT 'M16'
     $null = RunX 'AttachLinkCellRef_StartPick'
+    $cnt4h = $xl.Workbooks.Count
     $null = RunX 'AttachLink_TestSetCloudAttrs' 0x400000
     try {
         $r = [string](RunX 'AttachLinkCellRef_TestOpenSource' $fakeCloud)
         Check ($r -match 'ok=0') ("4h 云占位文件打不开（$r）")
         Check (($r -like '*还没下载到本机*') -and ($r -like '*始终保留在此设备上*')) ("4h 提示指出按需文件 / 离线并给出处置（$r）")
+        Check ($r -like '*没有打开它*') ("4h 说明「为了避免触发自动下载，这次没有打开它」（$r）")
+        Check ($xl.Workbooks.Count -eq $cnt4h) '4h 没有打开任何工作簿（不触发下载）'
     } finally {
         $null = RunX 'AttachLink_TestSetCloudAttrs' -1
     }
