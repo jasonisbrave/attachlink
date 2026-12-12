@@ -309,12 +309,8 @@ Public Sub AttachLink_Insert()
         MsgBox "选区单元格过多，请选中具体的单元格区域后再插入。", vbInformation, "AttachLink"
         Exit Sub
     End If
-    If InStr(1, wb.Path, "://", vbTextCompare) > 0 Then
-        MsgBox "底稿保存在网页路径（SharePoint/OneDrive 网页版），相对路径附件链接不可用。" & vbCrLf & _
-               "请先把底稿另存到本地磁盘或局域网共享盘（\\服务器\共享文件夹）后再插入。", vbExclamation, "AttachLink"
-        Exit Sub
-    End If
-
+    ' OneDrive / SharePoint 网页路径底稿（wb.Path 以 https:// 开头）也允许插入：
+    ' 链接一律写本地绝对路径（Excel 没有本地基准，保存后仍是绝对地址）。
     Dim fso As Object
     Set fso = CreateObject("Scripting.FileSystemObject")
 
@@ -327,10 +323,11 @@ Public Sub AttachLink_Insert()
         .AllowMultiSelect = True
         .Filters.Clear
         .Filters.Add "所有文件", "*.*"
-        ' 优先定位到上次选取附件的源目录（会话级记忆），避免每次翻找
+        ' 优先定位到上次选取附件的源目录（会话级记忆），避免每次翻找；
+        ' 网页路径底稿的 wb.Path 不是本地目录，不能拿来当起始目录。
         If Len(lastSourceDir) > 0 Then
             .InitialFileName = lastSourceDir & "\"
-        Else
+        ElseIf Not IsWebPathWorkbook(wb) Then
             .InitialFileName = wb.Path & "\"
         End If
         If .Show <> -1 Then Exit Sub
@@ -541,6 +538,8 @@ Public Function NormalizeAttachmentLinks(ByVal wb As Object) As Long
     On Error Resume Next
     If wb Is Nothing Then Exit Function
     If Len(wb.Path) = 0 Then Exit Function
+    ' OneDrive / SharePoint 网页路径底稿没有本地基准：链接必须保持绝对地址，不做相对化。
+    If InStr(1, wb.Path, "://", vbTextCompare) > 0 Then Exit Function
     ' N-02：先清理已关闭工作簿的归一化失败记录（否则死记录让 OnTime 被反复调度）
     PruneNormFailRecords
     Dim fso As Object
@@ -643,15 +642,11 @@ Public Sub AttachLink_InsertFolder()
         MsgBox "请先选中要放置文件夹链接的单元格。", vbInformation, "AttachLink"
         Exit Sub
     End If
-    If InStr(1, wb.Path, "://", vbTextCompare) > 0 Then
-        MsgBox "底稿保存在网页路径（SharePoint/OneDrive 网页版），相对路径附件链接不可用。", vbExclamation, "AttachLink"
-        Exit Sub
-    End If
-
+    ' OneDrive / SharePoint 网页路径底稿也允许插入，链接写本地绝对路径。
     Dim fso As Object
     Set fso = CreateObject("Scripting.FileSystemObject")
     Dim attachDir As String
-    attachDir = wb.Path & "\" & ATTACH_FOLDER_NAME
+    If Not IsWebPathWorkbook(wb) Then attachDir = wb.Path & "\" & ATTACH_FOLDER_NAME
     ' 引用模型（2.0）：不再前置建附件夹；attachDir 仅用于「源在附件夹内」防护
 
     Dim fd As Object
@@ -660,7 +655,7 @@ Public Sub AttachLink_InsertFolder()
         .Title = "选择要引用的文件夹（链接直指原文件夹，不复制；归档时 Re-Filing 统一复制）"
         If Len(lastSourceDir) > 0 Then
             .InitialFileName = lastSourceDir & "\"
-        Else
+        ElseIf Not IsWebPathWorkbook(wb) Then
             .InitialFileName = wb.Path & "\"
         End If
         If .Show <> -1 Then Exit Sub
@@ -681,7 +676,7 @@ Public Sub AttachLink_InsertFolder()
     Dim fName As String
     fName = fso.GetFileName(srcDir)
 
-    If IsSubPathOf(srcDir, attachDir) Then
+    If Len(attachDir) > 0 And IsSubPathOf(srcDir, attachDir) Then
         MsgBox "源文件夹已位于本底稿附件夹内，无需引用。", vbExclamation, "AttachLink"
         Exit Sub
     End If
@@ -772,11 +767,7 @@ Private Function InsertFolderCoreInner(ByVal srcDir As String) As String
         InsertFolderCoreInner = "失败：活动工作簿尚未保存。"
         Exit Function
     End If
-    ' V10：网页路径底稿（SharePoint/OneDrive）下相对链接不可用
-    If IsWebPathWorkbook(wbHost) Then
-        InsertFolderCoreInner = "失败：底稿保存在网页路径（SharePoint/OneDrive 网页版），无法插入文件夹引用。请先把底稿另存到本地磁盘或局域网共享盘。"
-        Exit Function
-    End If
+    ' OneDrive / SharePoint 网页路径底稿也允许插入，链接写本地绝对路径。
     Dim fso As Object
     Set fso = CreateObject("Scripting.FileSystemObject")
     If Not fso.FolderExists(srcDir) Then
@@ -788,13 +779,13 @@ Private Function InsertFolderCoreInner(ByVal srcDir As String) As String
     Dim fName As String
     fName = fso.GetFileName(srcDir)
     Dim attachDir As String
-    attachDir = wbHost.Path & "\" & ATTACH_FOLDER_NAME
+    If Not IsWebPathWorkbook(wbHost) Then attachDir = wbHost.Path & "\" & ATTACH_FOLDER_NAME
     ' 路径防护（oracle #4，Core 直调同样校验）
     If Len(fso.GetParentFolderName(srcDir)) = 0 Then
         InsertFolderCoreInner = "失败：不能引用磁盘根目录。"
         Exit Function
     End If
-    If IsSubPathOf(srcDir, attachDir) Then
+    If Len(attachDir) > 0 And IsSubPathOf(srcDir, attachDir) Then
         InsertFolderCoreInner = "失败：源文件夹已位于本底稿附件夹内，无需引用。"
         Exit Function
     End If
@@ -1426,12 +1417,7 @@ Public Sub AttachLink_InsertCrossRef()
         MsgBox "当前底稿尚未保存。请先保存底稿（Ctrl+S）。", vbExclamation, "AttachLink"
         Exit Sub
     End If
-    ' V10：网页路径底稿无法创建本地附件文件夹
-    If IsWebPathWorkbook(wb) Then
-        MsgBox "底稿保存在网页路径（SharePoint/OneDrive 网页版），无法创建本地附件文件夹。" & vbCrLf & _
-               "请先把底稿另存到本地磁盘或局域网共享盘后再插入。", vbExclamation, "AttachLink"
-        Exit Sub
-    End If
+    ' OneDrive / SharePoint 网页路径底稿也允许插入，链接写本地绝对路径。
     If TypeName(Selection) <> "Range" Then
         MsgBox "请先选中要放置底稿引用的单元格。", vbInformation, "AttachLink"
         Exit Sub
@@ -1460,7 +1446,7 @@ Public Sub AttachLink_InsertCrossRef()
         .Filters.Add "Excel 底稿", "*.xlsx;*.xls;*.xlsm"
         If Len(lastSourceDir) > 0 Then
             .InitialFileName = lastSourceDir & "\"
-        Else
+        ElseIf Not IsWebPathWorkbook(wb) Then
             .InitialFileName = wb.Path & "\"
         End If
         If .Show <> -1 Then Exit Sub
@@ -1694,11 +1680,7 @@ Private Function InsertCrossRefCoreInner(ByVal targetPath As String, ByVal targe
         InsertCrossRefCoreInner = "失败：活动工作簿尚未保存。"
         Exit Function
     End If
-    ' V10：网页路径底稿（SharePoint/OneDrive）下无法插入底稿引用
-    If IsWebPathWorkbook(wb) Then
-        InsertCrossRefCoreInner = "失败：底稿保存在网页路径（SharePoint/OneDrive 网页版），无法插入底稿引用。请先把底稿另存到本地磁盘或局域网共享盘。"
-        Exit Function
-    End If
+    ' OneDrive / SharePoint 网页路径底稿也允许插入：Address 取目标底稿的本地绝对路径。
     If targetCell Is Nothing Then
         InsertCrossRefCoreInner = "失败：未提供目标单元格。"
         Exit Function
@@ -1839,7 +1821,8 @@ Public Sub AttachLink_TestSetSkipAlias(ByVal onoff As Boolean)
 End Sub
 
 ' 测试钩子（仅测试脚本使用）：V10 网页路径闸的可测入口——对给定路径文本返回
-' 闸文案（"" = 可通过）。四个 Core 的闸都经 WebPathGateText/IsWebPathWorkbook。
+' 闸文案（"" = 可通过）。引用单元格入口仍经 WebPathGateText/IsWebPath；插入
+' 附件 / 文件夹 / 底稿引用已改为写本地绝对路径，不再走这个闸。
 Public Function AttachLink_TestWebPathGate(ByVal pathText As String) As String
     AttachLink_TestWebPathGate = WebPathGateText(pathText)
 End Function
@@ -1929,8 +1912,8 @@ Private Function ResolveLinkPath(ByVal fso As Object, ByVal wbPath As String, By
 End Function
 
 ' V10：网页路径底稿（SharePoint/OneDrive「在桌面应用中打开」，wb.Path 以
-' https:// 开头）下相对路径附件链接不可用。返回闸文案（"" = 可通过）；
-' 各入口界面宏弹框、Core 返回「失败：…」，文案统一出自本函数。
+' https:// 开头）下返回闸文案（"" = 可通过）。插入附件 / 文件夹 / 底稿引用
+' 已改为写本地绝对路径，不再走这里；引用单元格入口仍用它拦截。
 Private Function WebPathGateText(ByVal pathText As String) As String
     If InStr(1, pathText, "://", vbTextCompare) > 0 Then
         WebPathGateText = "底稿保存在网页路径（SharePoint/OneDrive 网页版），相对路径附件链接不可用。" & vbCrLf & _

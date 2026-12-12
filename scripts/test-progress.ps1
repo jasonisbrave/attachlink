@@ -10,7 +10,7 @@
 #   4. 重入守卫：TestReentryProbe → Core 拒绝并记录；TestReentrySeen 一次性可读
 #   5. 忙标志复位：TestThrowAtInsert 注入错误后，重试插入成功（忙标志已清）
 #   6. 受保护工作表插入：明确拒绝、未复制任何文件；解除保护后重试成功
-#   7. Web 路径闸门：TestWebPathGate 对 http(s) 拒绝；源码里 InsertCrossRefCoreInner 仍接线
+#   7. Web 路径闸门：TestWebPathGate 对 http(s) 拒绝；插入三个 Core 不再走该闸、仍写绝对地址
 #   8. 批量排列：选中多少格写多少格（行优先）；不够时默认向下续排——多列连续选区按其列宽逐行，
 #      单格 / 单列 / 不连续选区按末格所在列；续排跳过非空格
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-progress.ps1
@@ -186,7 +186,12 @@ try {
     Check ($gateLocal -eq '') ("本地路径不受闸门限制（实际：[{0}]）" -f $gateLocal)
     $srcText = ''
     if (Test-Path -LiteralPath $bas) { $srcText = [IO.File]::ReadAllText($bas, [Text.Encoding]::UTF8) }
-    Check ($srcText -match '(?s)Function InsertCrossRefCoreInner.*?IsWebPathWorkbook') ('源码接线：InsertCrossRefCoreInner 仍经过 IsWebPathWorkbook 闸门')
+    $crossCore = ''
+    $m = [regex]::Match($srcText, '(?s)Function InsertCrossRefCoreInner.*?End Function')
+    if ($m.Success) { $crossCore = $m.Value }
+    Check ($crossCore.Length -gt 0) '源码：能定位 InsertCrossRefCoreInner'
+    Check ($crossCore -notmatch 'IsWebPathWorkbook') ('源码：底稿引用 Core 不再走网页路径闸门（{0}）' -f $crossCore.Length)
+    Check ($crossCore -match 'GetAbsolutePathName\(targetPath\)') '源码：底稿引用仍写目标底稿的绝对地址'
 
     '=== 8. 批量排列：选中多少格写多少格；不够时默认向下续排 ==='
     function Link-Addrs($sheet) {
