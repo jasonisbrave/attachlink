@@ -23,7 +23,9 @@ AttachLink 安装器 —— 动作层（v1.6.0）
     testkit_stop       桌面并自动开始记录 / 卸载时停止记录；正式发布包里这两个函数不做任何事
  - 附带工具：第三方 Re-Filing 不随本安装器分发（2026-12-14 改）：界面「下载 Re-Filing 最新版」把它下到用户
    自选的文件夹（setup_refiling_fetch.py：取官方清单、核 SHA-256、写 .part 后原子替换），此后由 Re-Filing 自己
-   在原地更新；安装器不安装、不建快捷方式、卸载也不碰那个文件夹。
+   在原地更新；安装器不安装、不建快捷方式、不碰那个用户文件夹。旧版安装器留下的固定目录
+   %LOCALAPPDATA%\Programs\AttachLink\Re-Filing 与开始菜单「AttachLink 归档（Re-Filing）」快捷方式，会在升级 /
+   卸载时清掉（只认这两个固定位置；remove_legacy_refiling）。
   - 安装器副本（2.0 第八轮，2026-12-08 加；整段可单独撤掉）：安装成功后（首次安装、覆盖安装、一键更新交接后的
     那次安装）把正在运行的安装器自己复制到 %LOCALAPPDATA%\Programs\AttachLink\AttachLinkSetup.exe，功能区
     「检查更新」异步启动这份副本（参数 /ribbon-check-update），不占用 Excel。卸载时删除副本（仅当它在预期位置）。
@@ -503,6 +505,13 @@ def install_all(outq) -> ActionResult:
         pre_lines = preinstall_cleanup(outq, pre) or []
     except Exception as e:  # noqa: BLE001
         outq.put(f"\n[安装检查] 清理旧版内容时出错（不影响安装结果）：{e}\n")
+    # 旧安装器固定安装的 Re-Filing 目录 / 开始菜单快捷方式：新安装器不再随包、也不建快捷方式，
+    # 升级时顺手清掉，免得快捷方式继续指向旧版。只认固定位置，用户自选的文件夹不动。
+    legacy_lines = []
+    try:
+        legacy_lines = remove_legacy_refiling(outq) or []
+    except Exception as e:  # noqa: BLE001
+        outq.put(f"\n[旧版 Re-Filing] 清理时出错（不影响安装结果）：{e}\n")
     second = deploy_elevated(outq, _STEP2_LABEL)
     if second.kind == OK:
         result = ActionResult(
@@ -545,8 +554,11 @@ def install_all(outq) -> ActionResult:
         note = _machine_pending_note(second.code)
         outq.put("\n[安装检查] " + note + "\n")   # 这句说明同时进日志
         result.body += "\n■ 安装检查：" + note
-    # 旧版清理的结果只并入正文（例如「旧的测试记录已停止并打包」），不改变结论与退出码
+    # 旧版清理的结果只并入正文（例如「旧的测试记录已停止并打包」「旧版 Re-Filing 已清除」），
+    # 不改变结论与退出码
     for ln in pre_lines:
+        result.body += "\n" + ln
+    for ln in legacy_lines:
         result.body += "\n" + ln
     # 安装后自动健康检查：等 15 秒心跳让看门狗完成首轮记录；自身出错只记一行，不影响安装结论与退出码
     try:
@@ -618,6 +630,12 @@ def uninstall(outq) -> ActionResult:
                 body += "\n\n" + copy_res["message"] + "。"
         except Exception as e:  # noqa: BLE001
             outq.put(f"\n[安装器副本] 删除时出错（不影响卸载结果）：{e}\n")
+        # 旧安装器固定安装的 Re-Filing 目录 / 快捷方式：卸载时清掉；用户自选的文件夹不碰。
+        try:
+            for ln in remove_legacy_refiling(outq):
+                body += "\n" + ln
+        except Exception as e:  # noqa: BLE001
+            outq.put(f"\n[旧版 Re-Filing] 清理时出错（不影响卸载结果）：{e}\n")
         # 测试包配套：停止后台记录（只带 TESTKIT_ON 标记的测试包才有）；出错只记一行，不影响卸载结论
         try:
             note = testkit_stop(outq)
@@ -1427,13 +1445,78 @@ def _local_appdata() -> str:
             or os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")), "AppData", "Local"))
 
 
+# ---------------- 旧版 Re-Filing 固定目录 / 快捷方式清理（2026-12-14 改按需下载后补回） ----------------
+# 旧安装器把 Re-Filing 装到 %LOCALAPPDATA%\Programs\AttachLink\Re-Filing\ 并建开始菜单快捷方式。
+# 新安装器不再随包、也不建快捷方式；升级 / 卸载时清掉这两个旧固定位置，避免快捷方式继续指向旧版。
+# 只认这两个固定位置：用户通过「下载 Re-Filing 最新版」自选的文件夹不在这里，绝不触碰。
+LEGACY_REFILING_DIR_NAME = "Re-Filing"
+LEGACY_REFILING_SHORTCUT_NAME = "AttachLink 归档（Re-Filing）.lnk"
+
+
+def _start_menu_programs_dir() -> str:
+    """当前用户「开始菜单-程序」目录（尊重 APPDATA 重定向；读不到时退回用户 AppData\\Roaming）"""
+    appdata = (os.environ.get("APPDATA")
+               or os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")), "AppData", "Roaming"))
+    return os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs")
+
+
+def legacy_refiling_dir() -> str:
+    return os.path.join(_local_appdata(), "Programs", "AttachLink", LEGACY_REFILING_DIR_NAME)
+
+
+def legacy_refiling_shortcut() -> str:
+    return os.path.join(_start_menu_programs_dir(), LEGACY_REFILING_SHORTCUT_NAME)
+
+
+def remove_legacy_refiling(outq=None) -> list:
+    """清掉旧安装器留下的固定 Re-Filing 目录和开始菜单快捷方式（非致命）。
+
+    只处理 %LOCALAPPDATA%\\Programs\\AttachLink\\Re-Filing 这一个固定路径和同名 .lnk；
+    用户自选的下载文件夹不在管理范围内。目录被占用 / 是链接 / 权限不足时只记一行，不抛异常、
+    不影响安装或卸载结论。返回并入结果正文的行。"""
+    lines = []
+
+    def emit(text: str) -> None:
+        lines.append(text)
+        if outq is not None:
+            try:
+                outq.put(text + "\n")
+            except Exception:  # noqa: BLE001  日志队列出错不影响清理
+                pass
+
+    shortcut = legacy_refiling_shortcut()
+    try:
+        if os.path.lexists(shortcut):
+            os.remove(shortcut)
+            emit("旧版 Re-Filing：已删除开始菜单快捷方式")
+    except OSError as e:
+        emit(f"■ 旧版 Re-Filing：快捷方式未能删除（不影响安装/卸载）：{e}")
+
+    parent = os.path.abspath(os.path.join(_local_appdata(), "Programs", "AttachLink"))
+    expected = os.path.normcase(os.path.join(parent, LEGACY_REFILING_DIR_NAME))
+    target = os.path.normcase(os.path.abspath(legacy_refiling_dir()))
+    if target != expected:
+        emit(f"■ 旧版 Re-Filing：目录不在预期位置（{legacy_refiling_dir()}），未删除")
+        return lines
+    try:
+        if os.path.islink(legacy_refiling_dir()) or getattr(os.path, "isjunction", lambda _p: False)(legacy_refiling_dir()):
+            emit(f"■ 旧版 Re-Filing：目录是链接，未删除：{legacy_refiling_dir()}")
+        elif os.path.isdir(legacy_refiling_dir()):
+            shutil.rmtree(legacy_refiling_dir())
+            emit("旧版 Re-Filing：已清除旧安装器留下的固定目录")
+    except OSError as e:
+        emit(f"■ 旧版 Re-Filing：目录未能删除（可能正在运行；关掉 Re-Filing 后重新运行即可，不影响安装/卸载）：{e}")
+    return lines
+
+
 # ---------------- 安装前检查 + 旧版清理（2.0 第九轮，2026-12-08 加；整段可单独撤掉） ----------------
 # 用户要求（2026-12-08）：两条产品线的一键安装前都要触发安装检查；不论机器上原来装的是哪个版本（包括另一条
 # 产品线），一律视为旧版——先清掉旧版留下的内容再安装，装完等于全新安装。
 # 做法：保留「覆盖安装、只弹一次 UAC」的主体不变（用户级与机器级的同名组件本来就会被本包覆盖），在主体前面加一步
-# 只在用户权限下做的检测——不读版本号、不做版本比较，查到就按旧版处理；再清掉覆盖安装清不掉的两样旧版残留
-# （正在记录的测试记录、Re-Filing 目录里别的版本的可执行文件）；装完后核对「安装前查到的每一项现在都是本包的
-# 版本或已清除」，结论并进结果正文。检测、清理、核对自身出错都只记一行日志，绝不影响安装结论与退出码。
+# 只在用户权限下做的检测——不读版本号、不做版本比较，查到就按旧版处理；再清掉覆盖安装清不掉的旧版残留
+# （正在记录的测试记录，以及旧安装器留下的固定 Re-Filing 目录 / 开始菜单快捷方式）；装完后核对「安装前查到的
+# 每一项现在都是本包的版本或已清除」，结论并进结果正文。检测、清理、核对自身出错都只记一行日志，绝不影响
+# 安装结论与退出码。
 # 对外只有三个入口（install_all 里三处调用）：preinstall_check / preinstall_cleanup / postinstall_verify。
 # =====================================================================
 PRE_USER_XLAM = "user_xlam"             # 用户级加载项 %APPDATA%\Microsoft\AddIns\AttachLink.xlam

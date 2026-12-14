@@ -52,6 +52,10 @@ _real_pre_check, _real_pre_clean, _real_post_verify = sa.preinstall_check, sa.pr
 sa.preinstall_check = lambda outq, *a, **k: None
 sa.preinstall_cleanup = lambda outq, pre, *a, **k: []
 sa.postinstall_verify = lambda outq, pre, *a, **k: {"lines": [], "core": 0, "soft": 0}
+# 全局打桩「旧版 Re-Filing 固定目录 / 快捷方式清理」：既有 install_all / uninstall 用例不碰本机真实目录；
+# 文件末尾的专用用例把真函数换回来，用临时 LOCALAPPDATA / APPDATA 验证。
+_real_remove_legacy_refiling = sa.remove_legacy_refiling
+sa.remove_legacy_refiling = lambda outq=None: []
 
 class Q:
     def __init__(self): self.lines = []
@@ -2844,6 +2848,52 @@ finally:
     else:
         os.environ["TEMP"] = saved_temp
 
+
+# ---------------- 旧版 Re-Filing 固定目录 / 快捷方式清理（2026-12-14 补丁） ----------------
+with tempfile.TemporaryDirectory(prefix="AttachLink-legacy-rf-") as _rf_td:
+    _rf_local = os.path.join(_rf_td, "Local")
+    _rf_roaming = os.path.join(_rf_td, "Roaming")
+    _rf_legacy = os.path.join(_rf_local, "Programs", "AttachLink", "Re-Filing")
+    _rf_shortcut = os.path.join(_rf_roaming, "Microsoft", "Windows", "Start Menu", "Programs",
+                                "AttachLink 归档（Re-Filing）.lnk")
+    _rf_foreign = os.path.join(_rf_local, "Programs", "AttachLink", "Re-Filing-keep")
+    os.makedirs(_rf_legacy)
+    os.makedirs(_rf_foreign)
+    with open(os.path.join(_rf_legacy, "Re-Filing_v0.9.1.exe"), "wb") as _fh:
+        _fh.write(b"MZ")
+    os.makedirs(os.path.dirname(_rf_shortcut))
+    with open(_rf_shortcut, "w", encoding="utf-8") as _fh:
+        _fh.write("legacy")
+    with mock.patch.dict(os.environ, {"LOCALAPPDATA": _rf_local, "APPDATA": _rf_roaming}):
+        _rf_lines = _real_remove_legacy_refiling(None)
+    check(not os.path.exists(_rf_legacy) and not os.path.exists(_rf_shortcut),
+          "旧版 Re-Filing：固定目录与开始菜单快捷方式被清掉")
+    check(any("固定目录" in ln for ln in _rf_lines) and any("快捷方式" in ln for ln in _rf_lines),
+          f"旧版 Re-Filing：清理结果有可读说明（实际 {_rf_lines}）")
+    check(os.path.isdir(_rf_foreign), "旧版 Re-Filing：预期位置之外的同层目录不动")
+
+    # 目录被占用 / 删不掉：只记一行，不抛异常，也不影响安装或卸载
+    os.makedirs(_rf_legacy)
+    with open(os.path.join(_rf_legacy, "Re-Filing_v0.9.1.exe"), "wb") as _fh:
+        _fh.write(b"MZ")
+    with mock.patch.dict(os.environ, {"LOCALAPPDATA": _rf_local, "APPDATA": _rf_roaming}):
+        with mock.patch.object(sa.shutil, "rmtree", side_effect=OSError("busy")):
+            _rf_busy = _real_remove_legacy_refiling(None)
+    check(os.path.isdir(_rf_legacy) and any("未能删除" in ln for ln in _rf_busy),
+          f"旧版 Re-Filing：目录删不掉时只记警告、不抛异常（实际 {_rf_busy}）")
+
+    # 接线：一键安装与一键卸载都要调用清理
+    _rf_calls = []
+    _rf_recorder = lambda outq=None: (_rf_calls.append(1), [])[1]
+    with mock.patch.object(sa, "remove_legacy_refiling", _rf_recorder):
+        _rf_result, _rf_q = run(sa.install_all, [("S", 0), ("E", 0)])
+    check(_rf_result.kind == sa.OK and _rf_calls == [1],
+          f"旧版 Re-Filing：一键安装调用一次固定目录/快捷方式清理（实际 {_rf_calls}）")
+    _rf_calls.clear()
+    with mock.patch.object(sa, "remove_legacy_refiling", _rf_recorder):
+        _rf_uninstall, _rf_q2 = run(sa.uninstall, [("S", 0)])
+    check(_rf_uninstall.kind == sa.OK and _rf_calls == [1],
+          f"旧版 Re-Filing：一键卸载调用一次固定目录/快捷方式清理（实际 {_rf_calls}）")
 
 # 守卫（2026-12-08 oracle S3）：全套用例跑完，真实安装器日志必须与开跑前完全一致（大小与 mtime 都不变）
 check(_log_state() == _LOG_GUARD_BEFORE, "守卫：真实安装器日志全程未被改动（大小与 mtime 不变）")
