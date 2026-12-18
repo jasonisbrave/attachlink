@@ -33,8 +33,8 @@ $ErrorActionPreference = 'Stop'
 $attach = [string]([char]0x9644 + [char]0x4EF6)   # 附件
 $xlam = (Resolve-Path (Join-Path $PSScriptRoot '..\dist\AttachLink.xlam')).Path
 $basSrc = Join-Path $PSScriptRoot '..\src\AttachLink.bas'
-# 2.0 新增的标准模块（功能区回调、引用选定单元格、第八轮的更新入口），公开过程同样必须登记
-$moreSrc = @('AttachLinkRibbon.bas', 'AttachLinkCellRef.bas', 'AttachLinkUpdate.bas') | ForEach-Object { Join-Path $PSScriptRoot "..\src\$_" }
+# 2.0 新增的标准模块（功能区回调、引用选定单元格、关于入口、帮助弹框数据），公开过程同样必须登记
+$moreSrc = @('AttachLinkRibbon.bas', 'AttachLinkCellRef.bas', 'AttachLinkUpdate.bas', 'AttachLinkHelp.bas') | ForEach-Object { Join-Path $PSScriptRoot "..\src\$_" }
 foreach ($s in @($basSrc) + $moreSrc) { if (-not (Test-Path $s)) { throw "未找到源码 $s" } }
 
 Add-Type -Namespace WP -Name U32 -MemberDefinition '[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint p);'
@@ -169,7 +169,7 @@ $entryTable = [ordered]@{
     'AttachLinkCellRef_TestSetCloseFail' = @{ mode = 'compile-only' }   # 测试钩子：注入 Close 失败，由 test-cellref.ps1 调用
     'AttachLinkCellRef_TestSetHalfOpen' = @{ mode = 'compile-only' }   # 测试钩子：让 Open 交回对象但报错（半开错误分支），由 test-cellref.ps1 调用
     'AttachLinkCellRef_TestKeptNote'     = @{ mode = 'phase1' }   # 测试钩子：读「没收掉」的说明还说不说得出来（只读）
-    # ---- 2.0 第八轮「更新」组（src\AttachLinkUpdate.bas）：两个按钮都不占着 Excel ----
+    # ---- 2.0「关于」组（src\AttachLinkUpdate.bas）：两个按钮都不占着 Excel ----
     'AttachLinkUpdate_BaseDir'        = @{ mode = 'phase1' }
     'AttachLinkUpdate_InstallerPath'  = @{ mode = 'phase1' }
     'AttachLinkUpdate_HasInstaller'   = @{ mode = 'phase1' }   # 结果取决于本机有没有安装器副本：只求编译通过，不核对返回值
@@ -178,8 +178,9 @@ $entryTable = [ordered]@{
     'AttachLinkUpdate_IsExcelElevated' = @{ mode = 'phase1' }   # 只读：查 IsUserAnAdmin（查不出按非提权）
     'AttachLinkUpdate_CopyToClipboard' = @{ mode = 'compile-only' }   # 会改剪贴板：不在探针里调用
     'AttachLinkUpdate_HasPendingTimer' = @{ mode = 'phase1' }   # 只读：还有没有没到点的清除定时
+    'AttachLinkUpdate_HelpPath'       = @{ mode = 'phase1' }   # 离线帮助手册路径：优先 xlam 同目录，其次用户级 / 机器级部署目录
+    'AttachLinkUpdate_OpenHelp'       = @{ mode = 'compile-only' }   # 弹框显示帮助：不在探针里调用（会打开模态窗体）
     'AttachLinkUpdate_CheckUpdate'    = @{ mode = 'compile-only' }   # 会启动安装器窗口（或打开发布页）：不在探针里调用
-    'AttachLinkUpdate_OpenRefiling'   = @{ mode = 'compile-only' }   # 会打开浏览器：不在探针里调用
     'AttachLinkUpdate_OpenUrl'        = @{ mode = 'compile-only' }
     'AttachLinkUpdate_Note'           = @{ mode = 'phase2'; args = @('STR:probe') }   # 写状态栏并定下 OnTime
     'AttachLinkUpdate_ClearStatus'    = @{ mode = 'phase2' }
@@ -189,6 +190,13 @@ $entryTable = [ordered]@{
     'AttachLinkUpdate_TestWebNotice'   = @{ mode = 'compile-only' }   # 代答 0 / 7（vbNo）时不碰剪贴板；由 test-ribbon 调
     'AttachLinkUpdate_TestWebNoticeClipWrites' = @{ mode = 'phase1' }   # 只读计数器：清零后应为 0
     'AttachLinkUpdate_TestResetWebNoticeClipWrites' = @{ mode = 'phase2' }   # 清零：放最后，别影响前面的只读断言
+    # ---- 2026-12-15 离线帮助弹框（src\AttachLinkHelp.bas + frmAttachLinkHelp） ----
+    'AttachLinkHelp_Count'            = @{ mode = 'phase1' }
+    'AttachLinkHelp_Title'            = @{ mode = 'phase2'; args = @('NUM:0') }
+    'AttachLinkHelp_Text'             = @{ mode = 'phase2'; args = @('NUM:0') }
+    'AttachLinkHelp_Load'             = @{ mode = 'compile-only' }   # 需要帮助文件路径：由 test-ribbon / 构建自检调用
+    'AttachLinkHelp_ParseSelfTest'    = @{ mode = 'compile-only' }   # 同上
+    'AttachLinkHelp_Show'             = @{ mode = 'compile-only' }   # 会打开模态弹框：不在探针里调用
     'Auto_Close'                      = @{ mode = 'phase2' }   # 最后：撤掉在位标记、解绑快捷键、撤掉「检查更新」的定时（2026-12-08）
 }
 

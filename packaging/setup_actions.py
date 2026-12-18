@@ -21,9 +21,11 @@ AttachLink 安装器 —— 动作层（v1.6.0）
     显示失败并给出发布页——属预期现象，不是安装器坏了。
  - testkit_start /    测试包配套（仅带 payload\testkit\TESTKIT_ON 标记的测试包）：一键安装结束后把记录工具放到
     testkit_stop       桌面并自动开始记录 / 卸载时停止记录；正式发布包里这两个函数不做任何事
- - 附带工具：一键安装把内嵌的第三方 Re-Filing 工具装到 %LOCALAPPDATA%\Programs\AttachLink\Re-Filing\
-   （用户级，工具会自我更新故刻意不进 Program Files）并建开始菜单快捷方式；失败只记一行、不影响退出码；
-   一键卸载时随用户级一并移除快捷方式与目录（仅限确在预期位置之下才动手）。
+ - 附带工具：第三方 Re-Filing 不随本安装器分发（2026-12-14 改）：界面「下载 Re-Filing 最新版」把它下到用户
+   自选的文件夹（setup_refiling_fetch.py：取官方清单、核 SHA-256、写 .part 后原子替换），此后由 Re-Filing 自己
+   在原地更新；安装器不安装、不建快捷方式、不碰那个用户文件夹。旧版安装器留下的固定目录
+   %LOCALAPPDATA%\Programs\AttachLink\Re-Filing 与开始菜单「AttachLink 归档（Re-Filing）」快捷方式，会在升级 /
+   卸载时清掉（只认这两个固定位置；remove_legacy_refiling）。
   - 安装器副本（2.0 第八轮，2026-12-08 加；整段可单独撤掉）：安装成功后（首次安装、覆盖安装、一键更新交接后的
     那次安装）把正在运行的安装器自己复制到 %LOCALAPPDATA%\Programs\AttachLink\AttachLinkSetup.exe，功能区
     「检查更新」异步启动这份副本（参数 /ribbon-check-update），不占用 Excel。卸载时删除副本（仅当它在预期位置）。
@@ -33,13 +35,13 @@ AttachLink 安装器 —— 动作层（v1.6.0）
     standard_install、uninstall、run_cli 里的三处调用（都带「安装器副本」或「功能区」字样的注释）。
   - 安装前检查 + 旧版清理（2.0 第九轮，2026-12-08 加；整段可单独撤掉）：一键安装开始前，只在用户权限下检测旧版可能
     留下的内容（用户级加载项 / 指向其它路径的加载项登记 / 用户级与机器级受信任位置 / 机器级部署目录 / 计划任务 /
-    安装器副本 / Re-Filing / 正在记录的测试记录器），不读版本号、不比较版本——查到就一律按旧版处理；清掉覆盖安装
-    清不掉的旧版残留（正在记录的测试记录、Re-Filing 目录里别的版本的可执行文件），装完后再核对一遍，结论并进结果正文、
+    安装器副本 / 正在记录的测试记录器），不读版本号、不比较版本——查到就一律按旧版处理；清掉覆盖安装清不掉的旧版
+    残留（正在记录的测试记录），装完后再核对一遍，结论并进结果正文、
     同时写进安装器日志（测试包带回的日志快照在核对之后重新复制，也带上了）。
     用户级与机器级的同名组件仍由原来的覆盖安装处理（只弹一次 UAC），这部分没有改。
     这一段的全部代码：常量 PRE_* / MACHINE_TASK_NAME / PRE_PROBE_TASK_ENV / PRE_TESTKIT_REINSTALL_PACKS、_Probe /
     scan_installed / preinstall_check / preinstall_cleanup / stop_testkit_recorder / postinstall_verify /
-    testkit_resnapshot_log，install_refiling 里「旧版清理」的几行，以及 install_all 里标了「2.0 第九轮」的几处调用。
+    testkit_resnapshot_log，以及 install_all 里标了「2.0 第九轮」的几处调用。
 - 静默参数（供自动化验证 / 高级用户）：
     AttachLinkSetup.exe /install-all        一键安装（= /install 成功后接着 /deploy-elevated，成功后自动健康检查）
     AttachLinkSetup.exe /install            仅安装加载项（标准安装）
@@ -51,11 +53,11 @@ AttachLink 安装器 —— 动作层（v1.6.0）
     AttachLinkSetup.exe /check-update       检查更新（0=已是最新，20=有新版本，21=检查失败）
     AttachLinkSetup.exe /update             一键更新（0=已交接或已是最新/试运行，22=失败）
       /check-update 与 /update 的附加参数：--update-dry-run（只下载校验不安装）、
-      --mirror <加速前缀>、--manifest-url <清单地址>（指向回环地址时允许 http，供本地测试）
+      --manifest-url <清单地址>（指向回环地址时允许 http，供本地测试）
     AttachLinkSetup.exe /ribbon-check-update  功能区「检查更新」用的窗口模式（见下文「安装器副本」）：
       打开安装器窗口并自动开始检查，关闭窗口时的退出码同 /check-update（0=已是最新，20=有新版本，21=检查失败）；
       不需要管理员权限。附加 --silent 时不开窗口，按静默方式检查并返回同样的退出码（自动化验证用），
-      并接受 /check-update 的 --mirror、--manifest-url；窗口模式不读这两个参数，清单地址只认环境变量
+      并接受 /check-update 的 --manifest-url；窗口模式不读这个参数，清单地址只认环境变量
       ATTACHLINK_UPDATE_MANIFEST_URL（仅回环地址，供本地验证）
 - 更新交接参数（由新安装器在交接时自动携带，勿手工构造）：
     --updated-from <旧exe路径> [--wait-pid <旧进程pid>]
@@ -78,15 +80,18 @@ AttachLink 安装器 —— 动作层（v1.6.0）
   结果为「部分完成」而非全失败）。健康检查不改变 /install-all 的退出码，只把结论合并进标题与正文。
 """
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import uuid
 import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import setup_update  # 同目录模块：更新的网络与文件逻辑（清单/下载/校验/解压/交接）都在那里，本模块只做编排与文案
@@ -99,7 +104,25 @@ _LOOPBACK_HOSTS = {"127.0.0.1", "localhost"}
 # 结果类别：成功 / 部分完成（用户级已装好，机器级未完成）/ 失败
 OK, PARTIAL, FAIL = "ok", "partial", "fail"
 UAC_CANCELLED = 1223
+ELEVATION_START_FAILED = 4  # run-elevated.ps1：提权进程没能启动（非用户取消 UAC）
 TASK_REGISTER_FAILED = 13   # install-elevated.ps1：计划任务登记后核对不符（安全软件拦截 / 更新不了旧任务）
+WATCHDOG_START_FAILED = 14  # install-elevated.ps1：计划任务登记成功但启动器/看门狗未能运行
+ELEVATION_REQ_PREFIX = "AttachLinkReq-"
+OPERATION_INSTALL_MACHINE = "InstallMachine"
+OPERATION_UNINSTALL_MACHINE = "UninstallMachine"
+ELEVATION_OPERATIONS = (OPERATION_INSTALL_MACHINE, OPERATION_UNINSTALL_MACHINE)
+ELEVATION_REQUEST_SCHEMA = 1
+
+# 安装器阶段日志沿用的固定阶段名（与建议书 P0 对应；不改安装行为，只增加可关联的日志行）
+STAGE_PREFLIGHT = "PREFLIGHT"
+STAGE_USER_INSTALL = "USER_INSTALL"
+STAGE_REFILING = "REFILING"
+STAGE_MACHINE_ELEVATION = "MACHINE_ELEVATION"
+STAGE_MACHINE_DEPLOY = "MACHINE_DEPLOY"
+STAGE_POST_VERIFY = "POST_VERIFY"
+STAGE_UNINSTALL = "UNINSTALL"
+OP_LOG_TAG = "[阶段]"
+PROC_LOG_TAG = "[进程]"
 
 _HINTS = {
     1: "常见原因：Excel 或 WPS 表格仍开着、占用了加载项文件；或本机 PowerShell 执行策略是 AllSigned / Restricted、"
@@ -114,13 +137,15 @@ _HINTS = {
         "请把本安装器和 C:\\Program Files\\AttachLink 加入安全软件的信任区（或先暂时退出安全软件）后重新「一键安装」；仍不行请把日志发给维护者",
     21: "未能获取最新版本信息，可稍后重试，或手动到 https://github.com/jasonisbrave/attachlink/releases 下载",
     22: "自动更新未完成，可重试一次，或手动到 https://github.com/jasonisbrave/attachlink/releases 下载",
+    4: "管理员提权程序没能启动（并非用户取消 UAC）；请重新运行一次，仍失败请把日志发给维护者",
+    14: "计划任务已登记但看门狗未能启动；请运行健康检查或重新「一键安装」",
 }
 
 # 卸载分支 setup.ps1 打印残留清单的标记行（「卸载未完全成功，以下项目未能清除：」），
 # 其后以「- 」开头的行即残留项——据此从子进程输出里把清单截进结果正文。
 _RESIDUE_MARKER = "以下项目未能清除"
 # 卸载没走到最后（退出码 8 / 9 / 10）时如实说明：这些收尾只在完全成功（退出码 0）时才做（2026-12-09 council DS-R2）
-_UNINSTALL_LEFTOVER_NOTE = ("\n\n注：安装器副本（功能区「检查更新」用的那份）、Re-Filing 与测试记录器这次没有清理；"
+_UNINSTALL_LEFTOVER_NOTE = ("\n\n注：安装器副本（功能区「检查更新」用的那份）与测试记录器这次没有清理；"
                             "重新运行一次卸载、完全成功后才会一并清掉。")
 
 # 测试包配套的「测试记录」工具（只有 build\make-exe.ps1 -TestKit 构建的测试包携带，正式发布包没有）。
@@ -177,6 +202,179 @@ def _extract_residue_lines(lines) -> list:
             elif s:
                 break
     return out
+
+
+# ---------------- 操作日志 / 提权请求 ----------------
+
+_CURRENT_SID_CACHE = None
+_CURRENT_OP_ID = __import__("contextvars").ContextVar("attachlink_operation_id", default="")
+
+
+def _current_user_sid() -> str:
+    """当前进程用户 SID（失败返回空串；只用于安装日志关联，不参与权限判断）。"""
+    global _CURRENT_SID_CACHE
+    if _CURRENT_SID_CACHE is not None:
+        return _CURRENT_SID_CACHE
+    sid = ""
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+            advapi32.OpenProcessToken.restype = wintypes.BOOL
+            advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                     wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+            advapi32.GetTokenInformation.restype = wintypes.BOOL
+            advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+            advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+            kernel32.LocalFree.restype = ctypes.c_void_p
+            h_token = wintypes.HANDLE()
+            if advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(h_token)):
+                try:
+                    size = wintypes.DWORD(0)
+                    advapi32.GetTokenInformation(h_token, 1, None, 0, ctypes.byref(size))
+                    if size.value:
+                        buf = ctypes.create_string_buffer(size.value)
+                        if advapi32.GetTokenInformation(h_token, 1, buf, size, ctypes.byref(size)):
+                            sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+                            str_sid = wintypes.LPWSTR()
+                            if advapi32.ConvertSidToStringSidW(ctypes.c_void_p(sid_ptr), ctypes.byref(str_sid)):
+                                try:
+                                    sid = str_sid.value or ""
+                                finally:
+                                    kernel32.LocalFree(str_sid)
+                finally:
+                    kernel32.CloseHandle(h_token)
+    except Exception:  # noqa: BLE001
+        sid = ""
+    _CURRENT_SID_CACHE = sid
+    return sid
+
+
+def new_operation_id(prefix: str = "op") -> str:
+    return f"{prefix}-{time.strftime('%Y%m%d%H%M%S')}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
+def _kv(value) -> str:
+    s = "" if value is None else str(value)
+    s = s.replace("\r", " ").replace("\n", " ").replace('"', "'")
+    return '"' + s + '"'
+
+
+def _log_stage(outq, op_id: str, stage: str, event: str, **fields) -> None:
+    base = {
+        "op_id": op_id or "none",
+        "stage": stage,
+        "event": event,
+        "sid": _current_user_sid() or "unknown",
+        "elevated": str(is_elevated()).lower(),
+    }
+    base.update(fields)
+    outq.put(OP_LOG_TAG + " " + " ".join(f"{k}={_kv(v)}" for k, v in base.items()) + "\n")
+
+
+@contextmanager
+def _operation_scope(prefix: str = "op", force_new: bool = False):
+    current = _CURRENT_OP_ID.get()
+    op_id = new_operation_id(prefix) if (force_new or not current) else current
+    token = _CURRENT_OP_ID.set(op_id)
+    try:
+        yield op_id
+    finally:
+        _CURRENT_OP_ID.reset(token)
+
+
+@contextmanager
+def _op_stage(outq, stage: str, **fields):
+    """在已有 operation_id 时输出成对的 START/END 阶段日志；没有 op_id 时不输出。"""
+    op_id = _CURRENT_OP_ID.get()
+    if not op_id:
+        yield {}
+        return
+    start = time.monotonic()
+    _log_stage(outq, op_id, stage, "START", **fields)
+    extra = {}
+    result = "succeeded"
+    try:
+        yield extra
+        result = str(extra.pop("result", "succeeded"))
+    except BaseException:
+        result = "failed"
+        raise
+    finally:
+        extra.setdefault("duration_ms", int((time.monotonic() - start) * 1000))
+        _log_stage(outq, op_id, stage, "END", result=result, **extra)
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _elevation_payload_files():
+    """提权请求中声明、机器级部署要核验的载荷（相对 payload 根目录，键固定）。"""
+    return [
+        ("dist\\AttachLink.xlam", os.path.join("dist", "AttachLink.xlam")),
+        ("dist\\AttachLinkHelp.html", os.path.join("dist", "AttachLinkHelp.html")),
+        ("scripts\\watchdog.ps1", os.path.join("scripts", "watchdog.ps1")),
+        ("dist\\AttachLink.WatchdogLauncher.exe", os.path.join("dist", "AttachLink.WatchdogLauncher.exe")),
+        ("dist\\AttachLink.Watchdog.exe", os.path.join("dist", "AttachLink.Watchdog.exe")),
+    ]
+
+
+def _write_elevation_request(operation: str, operation_id: str):
+    """写结构化提权请求。返回 (请求临时目录, request.json 路径)。
+
+    请求只是传输格式，不是可信输入：管理员端 install-elevated.ps1 会重新校验操作白名单、
+    payload 根目录、版本与每个载荷的 SHA-256。目录建在当前用户 %TEMP% 下（按用户隔离）。"""
+    if operation not in ELEVATION_OPERATIONS:
+        raise ValueError(f"不允许的提权操作：{operation}")
+    pdir = payload_dir()
+    files = []
+    if operation == OPERATION_INSTALL_MACHINE:
+        for rel, rel_os in _elevation_payload_files():
+            full = os.path.join(pdir, rel_os)
+            if not os.path.isfile(full):
+                raise FileNotFoundError(f"提权载荷缺失：{rel}")
+            files.append({"path": rel, "sha256": _sha256_file(full)})
+    req_dir = tempfile.mkdtemp(prefix=ELEVATION_REQ_PREFIX, dir=os.environ.get("TEMP") or None)
+    req = {
+        "schema": ELEVATION_REQUEST_SCHEMA,
+        "operation": operation,
+        "operation_id": operation_id,
+        "package_version": read_version(),
+        "payload_dir": os.path.abspath(pdir),
+        "requesting_user_sid": _current_user_sid(),
+        "files": files,
+        "created_at": int(time.time()),
+    }
+    req_path = os.path.join(req_dir, "request.json")
+    with open(req_path, "w", encoding="utf-8") as fh:
+        json.dump(req, fh, ensure_ascii=False, indent=2)
+    return req_dir, req_path
+
+
+def _cleanup_elevation_request(req_dir: str) -> None:
+    try:
+        shutil.rmtree(req_dir, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def _ps_exe() -> str:
+    """固定使用系统 Windows PowerShell 5.1，不依赖 PATH 中的第一个同名程序。"""
+    root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    candidate = os.path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    return candidate if os.path.isfile(candidate) else "powershell.exe"
 
 
 # ---------------- 路径与日志文件 ----------------
@@ -347,40 +545,88 @@ def safe(action, outq) -> ActionResult:
 # ---------------- PowerShell 调用 ----------------
 
 class Runner:
-    """运行 PowerShell 子进程，stdout 逐行送入队列"""
+    """运行 PowerShell 子进程，stdout 逐行送入队列；有 operation_id 时记录进程起止日志。"""
 
     def __init__(self, outq) -> None:
         self.outq = outq
+        self.operation_id = _CURRENT_OP_ID.get()
+
+    @staticmethod
+    def _process_fields(args: list, cwd: str) -> dict:
+        fields = {"exe": args[0] if args else ""}
+        script = ""
+        try:
+            if "-File" in args:
+                script = args[args.index("-File") + 1]
+        except Exception:  # noqa: BLE001
+            script = ""
+        if script:
+            try:
+                fields["script"] = os.path.relpath(script, cwd)
+            except ValueError:
+                fields["script"] = script
+            try:
+                fields["script_sha256"] = _sha256_file(script)
+            except OSError:
+                fields["script_sha256"] = "missing"
+        return fields
+
+    def _log_process(self, event: str, args: list, cwd: str, **extra) -> None:
+        if not self.operation_id:
+            return
+        fields = self._process_fields(args, cwd)
+        fields.update(extra)
+        _log_stage(self.outq, self.operation_id, "PROCESS", event, **fields)
 
     def run(self, args: list, cwd: str) -> int:
         self.outq.put("$ " + " ".join(args[:4]) + " ...\n")
-        proc = subprocess.Popen(
-            args,
-            cwd=cwd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        start = time.monotonic()
+        try:
+            proc = subprocess.Popen(
+                args,
+                cwd=cwd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as e:  # noqa: BLE001
+            self._log_process("END", args, cwd, pid="", result="failed", error=str(e),
+                              duration_ms=int((time.monotonic() - start) * 1000))
+            raise
+        self._log_process("START", args, cwd, pid=proc.pid, result="started")
         assert proc.stdout is not None
         for line in proc.stdout:
             self.outq.put(line)
         proc.stdout.close()
-        return proc.wait()
+        code = proc.wait()
+        self._log_process("END", args, cwd, pid=proc.pid, result=("succeeded" if code == 0 else "failed"),
+                          exit=code, duration_ms=int((time.monotonic() - start) * 1000))
+        return code
 
-    def run_elevated(self, target: str) -> int:
-        """经 run-elevated.ps1 提权运行目标脚本：UAC 由系统弹出，日志回传临时文件"""
-        return self.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-             os.path.join(payload_dir(), "run-elevated.ps1"), target],
-            payload_dir(),
-        )
+    def run_elevated(self, operation: str) -> int:
+        """经固定操作 + 结构化请求经 run-elevated.ps1 提权；UAC 由系统弹出。"""
+        if operation not in ELEVATION_OPERATIONS:
+            raise ValueError(f"不允许的提权操作：{operation}")
+        op_id = self.operation_id or new_operation_id("elevated")
+        req_dir = ""
+        try:
+            req_dir, req_path = _write_elevation_request(operation, op_id)
+            return self.run(
+                [_ps_exe(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                 os.path.join(payload_dir(), "run-elevated.ps1"),
+                 "-Operation", operation, "-RequestPath", req_path, "-OperationId", op_id],
+                payload_dir(),
+            )
+        finally:
+            if req_dir:
+                _cleanup_elevation_request(req_dir)
 
 
 def _ps(script_rel: str, extra: list | None = None) -> list:
-    args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+    args = [_ps_exe(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
             os.path.join(payload_dir(), script_rel)]
     return args + (extra or [])
 
@@ -426,28 +672,43 @@ def standard_install(outq, label: str = "") -> ActionResult:
 
 def deploy_elevated(outq, label: str = "") -> ActionResult:
     """机器级：Program Files 部署 xlam + 看门狗、HKLM 受信任位置、登录计划任务（弹一次 UAC）"""
-    if label:
-        outq.put("\n" + label + "\n")
-    code = Runner(outq).run_elevated("build\\install-elevated.ps1")
-    if code == 0:
-        return ActionResult(
-            OK, 0, "鼎信诺环境已部署",
-            "机器级看门狗已部署并请求启动（15 秒后的健康检查会核对其心跳）。\n\n"
-            "请完全退出并重新打开鼎信诺和 Excel：在鼎信诺里打开底稿约 2~4 秒后，功能区「AttachLink」选项卡自动出现（排在标签行最后）。")
-    if code == UAC_CANCELLED:
-        return ActionResult(FAIL, code, "鼎信诺环境未部署（授权被取消）",
-                            "管理员授权被取消，鼎信诺环境未部署。\n需要时请重新运行并允许授权。")
-    if code == 12:
-        return ActionResult(FAIL, code, "鼎信诺环境未部署（使用了其他管理员账户授权）",
-                            "安装时使用了另一个管理员账户授权：看门狗计划任务只能登记在该管理员名下，"
-                            "当前登录的用户登录时不会启动，鼎信诺环境对当前用户无效。\n\n"
-                            "请用当前登录账户的管理员身份重新授权；如果当前账户不是管理员，请联系维护者。",
-                            _HINTS[12])
-    if code == TASK_REGISTER_FAILED:
-        return ActionResult(FAIL, code, "鼎信诺环境未部署（计划任务没能登记成预期的样子）",
-                            "计划任务登记后与预期不符，看门狗没有在运行。\n\n" + _HINTS[13] + "。",
-                            _HINTS[13])
-    return _failed(code, f"鼎信诺环境部署失败（退出码 {code}）", "机器级看门狗未能部署。")
+    with _operation_scope("install", force_new=False):
+        if label:
+            outq.put("\n" + label + "\n")
+        with _op_stage(outq, STAGE_MACHINE_ELEVATION, operation=OPERATION_INSTALL_MACHINE) as _auth:
+            with _op_stage(outq, STAGE_MACHINE_DEPLOY, operation=OPERATION_INSTALL_MACHINE) as _deploy:
+                code = Runner(outq).run_elevated(OPERATION_INSTALL_MACHINE)
+                _deploy["exit"] = code
+                _deploy["result"] = ("succeeded" if code == 0 else "failed")
+            _auth["exit"] = code
+            _auth["result"] = ("succeeded" if code == 0 else "failed")
+        if code == 0:
+            return ActionResult(
+                OK, 0, "鼎信诺环境已部署",
+                "机器级看门狗已部署并请求启动（15 秒后的健康检查会核对其心跳）。\n\n"
+                "请完全退出并重新打开鼎信诺和 Excel：在鼎信诺里打开底稿约 2~4 秒后，功能区「AttachLink」选项卡自动出现（排在标签行最后）。")
+        if code == UAC_CANCELLED:
+            return ActionResult(FAIL, code, "鼎信诺环境未部署（授权被取消）",
+                                "管理员授权被取消，鼎信诺环境未部署。\n需要时请重新运行并允许授权。")
+        if code == 12:
+            return ActionResult(FAIL, code, "鼎信诺环境未部署（使用了其他管理员账户授权）",
+                                "安装时使用了另一个管理员账户授权：看门狗计划任务只能登记在该管理员名下，"
+                                "当前登录的用户登录时不会启动，鼎信诺环境对当前用户无效。\n\n"
+                                "请用当前登录账户的管理员身份重新授权；如果当前账户不是管理员，请联系维护者。",
+                                _HINTS[12])
+        if code == TASK_REGISTER_FAILED:
+            return ActionResult(FAIL, code, "鼎信诺环境未部署（计划任务没能登记成预期的样子）",
+                                "计划任务登记后与预期不符，看门狗没有在运行。\n\n" + _HINTS[13] + "。",
+                                _HINTS[13])
+        if code == ELEVATION_START_FAILED:
+            return ActionResult(FAIL, code, "鼎信诺环境未部署（提权程序没能启动）",
+                                "管理员授权进程没能启动（这不是用户取消 UAC，可能是系统 PowerShell 无法启动或提权请求文件缺失）。",
+                                _HINTS[4])
+        if code == WATCHDOG_START_FAILED:
+            return ActionResult(FAIL, code, "鼎信诺环境未部署（看门狗未能启动）",
+                                "计划任务已经登记，但看门狗启动器没有按预期运行。请运行健康检查或重新「一键安装」。",
+                                _HINTS[14])
+        return _failed(code, f"鼎信诺环境部署失败（退出码 {code}）", "机器级看门狗未能部署。")
 
 
 _STEP2_LABEL = "［2/2］部署鼎信诺环境（将弹出管理员授权，请点「是」）"
@@ -455,8 +716,9 @@ _STEP2_LABEL = "［2/2］部署鼎信诺环境（将弹出管理员授权，请�
 
 def _machine_install_stale() -> bool:
     """一键安装中途状态判定：机器级部署目录里已有加载项（AttachLink.xlam），但与包内不一致——
-    xlam 与包内 payload\\dist 的 SHA-256 不同，或看门狗文件缺失 / 不一致（以 postinstall_verify 的比较逻辑为准：
-    watchdog.ps1 缺失即不一致；.NET 引擎 AttachLink.Watchdog.exe 缺失属 -LegacyPowerShell 形态，不算不一致）。
+    xlam 与包内 payload\\dist 的 SHA-256 不同，或看门狗文件 / 帮助手册缺失、不一致（以 postinstall_verify 的比较逻辑为准：
+    watchdog.ps1 缺失即不一致；.NET 引擎 AttachLink.Watchdog.exe 缺失属 -LegacyPowerShell 形态，不算不一致；
+    帮助手册必须一致）。
     供 install_all 在用户级步骤成功后、机器级部署前提示「上面带 ⚠ 的那段是一键安装的中途状态」。
     判定自身出错按 False 处理（不提示）；全新安装（机器级没有 xlam）与同版本覆盖（全部一致）也返回 False。"""
     try:
@@ -472,22 +734,48 @@ def _machine_install_stale() -> bool:
         pkg_launcher = os.path.join(pdir, "dist", "AttachLink.WatchdogLauncher.exe")
         if os.path.isfile(pkg_launcher) and not _same_file_content(pkg_launcher, os.path.join(mdir, "AttachLink.WatchdogLauncher.exe")):
             return True
+        if not _same_file_content(os.path.join(pdir, "dist", "AttachLinkHelp.html"), os.path.join(mdir, "AttachLinkHelp.html")):
+            return True
         return False
     except Exception:  # noqa: BLE001  判定出错不提示，也不影响安装
         return False
 
 
 def install_all(outq) -> ActionResult:
+    """一键安装：外层分配 operation_id，整体记录 INSTALL_ALL 起止；各阶段由内层写 START/END。"""
+    with _operation_scope("install", force_new=True) as op_id:
+        start = time.monotonic()
+        _log_stage(outq, op_id, "INSTALL_ALL", "START", version=read_version())
+        result = None
+        try:
+            result = _install_all_impl(outq)
+            return result
+        finally:
+            outcome = "failed"
+            if result is not None and result.kind == OK:
+                outcome = "succeeded"
+            elif result is not None and result.kind == PARTIAL:
+                outcome = "partial"
+            _log_stage(outq, op_id, "INSTALL_ALL", "END", result=outcome,
+                       exit=(result.code if result is not None else 1),
+                       duration_ms=int((time.monotonic() - start) * 1000))
+
+
+def _install_all_impl(outq) -> ActionResult:
     """一键安装：先用户级（失败即停），再机器级（UAC 取消 / 失败 = 部分完成），成功后自动健康检查"""
     # 安装前检查（2.0 第九轮，可单独撤掉）：只在用户权限下检测旧版留下的内容（不读版本号、不比较版本），如实写进日志。
-    # 检测自身出错只记一行，不影响安装。动手前先在窗口里写一行：查询计划任务要起一个 PowerShell，可能要几秒。
+    # 检测自身出错只记一行，不影响安装。计划任务等机器级状态改由管理员阶段的 install-elevated.ps1 核验，预检不再起 PowerShell。
     pre = None
     try:
-        outq.put("\n安装前检查（只读，不改任何东西，可能要几秒）…\n")
-        pre = preinstall_check(outq)
+        outq.put("\n安装前检查（只读，不改任何东西；用户级状态在此核验，机器级状态等管理员授权后核验）…\n")
+        with _op_stage(outq, STAGE_PREFLIGHT):
+            pre = preinstall_check(outq)
     except Exception as e:  # noqa: BLE001
         outq.put(f"\n[安装检查] 自身出错（不影响安装结果）：{e}\n")
-    first = standard_install(outq, "［1/2］安装加载项（用户级）")
+    with _op_stage(outq, STAGE_USER_INSTALL) as _stage:
+        first = standard_install(outq, "［1/2］安装加载项（用户级）")
+        _stage["result"] = ("succeeded" if first.kind == OK else "failed")
+        _stage["exit"] = first.code
     if first.kind != OK:
         return first
     # 一键安装中途状态说明（2026-12-08）：用户级刚换成新版本时，若机器级还是旧版 / 不完整，上面 build\install.ps1
@@ -503,14 +791,14 @@ def install_all(outq) -> ActionResult:
         pre_lines = preinstall_cleanup(outq, pre) or []
     except Exception as e:  # noqa: BLE001
         outq.put(f"\n[安装检查] 清理旧版内容时出错（不影响安装结果）：{e}\n")
-    # Re-Filing 第三方工具：随一键安装附带安装（非致命：结果只并进正文，绝不影响退出码，
-    # 也不打断后面的机器级部署——UAC 被取消时工具也已经装好）
-    rf_lines, rf_res = [], None
+    # 旧安装器固定安装的 Re-Filing 目录 / 开始菜单快捷方式：新安装器不再随包、也不建快捷方式，
+    # 升级时顺手清掉，免得快捷方式继续指向旧版。只认固定位置，用户自选的文件夹不动。
+    legacy_lines = []
     try:
-        rf_res = install_refiling(outq)
-        rf_lines = rf_res.get("lines", [])
+        with _op_stage(outq, STAGE_REFILING, action="legacy_cleanup"):
+            legacy_lines = remove_legacy_refiling(outq) or []
     except Exception as e:  # noqa: BLE001
-        outq.put(f"\n[Re-Filing] 自身出错（不影响安装结果）：{e}\n")
+        outq.put(f"\n[旧版 Re-Filing] 清理时出错（不影响安装结果）：{e}\n")
     second = deploy_elevated(outq, _STEP2_LABEL)
     if second.kind == OK:
         result = ActionResult(
@@ -540,6 +828,18 @@ def install_all(outq) -> ActionResult:
             "计划任务登记后与预期不符，看门狗没有在运行——多半是安全软件拦截了对计划任务的修改或创建。\n\n"
             "· 日常使用 Excel 里的加载项功能不受影响，重新打开 Excel 即可。\n"
             "· 需要在鼎信诺里编制底稿的同事：" + _HINTS[13] + "。")
+    elif second.code == ELEVATION_START_FAILED:
+        result = ActionResult(
+            PARTIAL, ELEVATION_START_FAILED, "加载项已安装，鼎信诺环境未部署（提权程序没能启动）",
+            "管理员授权进程没能启动（这不是用户取消 UAC，可能是系统 PowerShell 无法启动或提权请求文件缺失）。\n\n"
+            "· 日常使用 Excel 里的加载项功能不受影响，重新打开 Excel 即可。\n"
+            "· 需要在鼎信诺里编制底稿的同事：请重新运行「一键安装」重试；仍失败请把日志反馈给分发人。")
+    elif second.code == WATCHDOG_START_FAILED:
+        result = ActionResult(
+            PARTIAL, WATCHDOG_START_FAILED, "加载项已安装，鼎信诺环境未部署（看门狗未能启动）",
+            "计划任务已经登记，但看门狗启动器没有按预期运行。\n\n"
+            "· 日常使用 Excel 里的加载项功能不受影响，重新打开 Excel 即可。\n"
+            "· 需要在鼎信诺里编制底稿的同事：请运行健康检查查看「machine.task」，或重新运行「一键安装」。")
     else:
         result = ActionResult(
             PARTIAL, second.code, "加载项已安装，鼎信诺环境部署失败",
@@ -553,11 +853,11 @@ def install_all(outq) -> ActionResult:
         note = _machine_pending_note(second.code)
         outq.put("\n[安装检查] " + note + "\n")   # 这句说明同时进日志
         result.body += "\n■ 安装检查：" + note
-    # 旧版清理的结果只并入正文（例如「旧的测试记录已停止并打包」），不改变结论与退出码
+    # 旧版清理的结果只并入正文（例如「旧的测试记录已停止并打包」「旧版 Re-Filing 已清除」），
+    # 不改变结论与退出码
     for ln in pre_lines:
         result.body += "\n" + ln
-    # Re-Filing 的安装结果只并入正文（成功一行 / 失败一行说明），不改变结论与退出码
-    for ln in rf_lines:
+    for ln in legacy_lines:
         result.body += "\n" + ln
     # 安装后自动健康检查：等 15 秒心跳让看门狗完成首轮记录；自身出错只记一行，不影响安装结论与退出码
     try:
@@ -589,7 +889,7 @@ def install_all(outq) -> ActionResult:
     # 可选组件（Re-Filing 旧版被占用等）只加说明行。
     vres = {}
     try:
-        vres = postinstall_verify(outq, pre, machine_deployed=(second.kind == OK), refiling=rf_res)
+        vres = postinstall_verify(outq, pre, machine_deployed=(second.kind == OK))
         for ln in vres.get("lines", []):
             result.body += "\n" + ln
         if vres.get("core") and result.kind == OK:
@@ -612,10 +912,34 @@ def install_all(outq) -> ActionResult:
 
 
 def uninstall(outq) -> ActionResult:
+    """一键卸载：外层分配 operation_id，整体记录 UNINSTALL 起止。"""
+    with _operation_scope("uninstall", force_new=True) as op_id:
+        start = time.monotonic()
+        _log_stage(outq, op_id, STAGE_UNINSTALL, "START")
+        result = None
+        try:
+            result = _uninstall_impl(outq)
+            return result
+        finally:
+            outcome = "failed"
+            if result is not None and result.kind == OK:
+                outcome = "succeeded"
+            elif result is not None and result.kind == PARTIAL:
+                outcome = "partial"
+            _log_stage(outq, op_id, STAGE_UNINSTALL, "END", result=outcome,
+                       exit=(result.code if result is not None else 1),
+                       duration_ms=int((time.monotonic() - start) * 1000))
+
+
+def _uninstall_impl(outq) -> ActionResult:
     """一键卸载：用户级 + 机器级看门狗（setup.ps1 -Uninstall 自动检测并弹一次 UAC）"""
     outq.put("\n一键卸载（用户级加载项 + 鼎信诺看门狗）…\n")
     tee = _TeeQueue(outq)
-    code = Runner(tee).run(_ps("scripts\\setup.ps1", ["-Uninstall", "-NonInteractive"]), payload_dir())
+    _op_id = _CURRENT_OP_ID.get()
+    _un_args = ["-Uninstall", "-NonInteractive"]
+    if _op_id:
+        _un_args += ["-OperationId", _op_id]
+    code = Runner(tee).run(_ps("scripts\\setup.ps1", _un_args), payload_dir())
     if code == 0:
         _uninstall_cleanup_tmp()
         body = ("用户级加载项与机器级看门狗均已卸载（按事实核验无残留）。\n\n"
@@ -629,14 +953,12 @@ def uninstall(outq) -> ActionResult:
                 body += "\n\n" + copy_res["message"] + "。"
         except Exception as e:  # noqa: BLE001
             outq.put(f"\n[安装器副本] 删除时出错（不影响卸载结果）：{e}\n")
-        # Re-Filing 第三方工具随卸载移除（非致命：失败只记警告行，不影响卸载结论与退出码）
-        refiling_lines = []
+        # 旧安装器固定安装的 Re-Filing 目录 / 快捷方式：卸载时清掉；用户自选的文件夹不碰。
         try:
-            for ln in uninstall_refiling(outq):
-                refiling_lines.append(ln)
+            for ln in remove_legacy_refiling(outq):
                 body += "\n" + ln
         except Exception as e:  # noqa: BLE001
-            outq.put(f"\n[Re-Filing] 清理时出错（不影响卸载结果）：{e}\n")
+            outq.put(f"\n[旧版 Re-Filing] 清理时出错（不影响卸载结果）：{e}\n")
         # 测试包配套：停止后台记录（只带 TESTKIT_ON 标记的测试包才有）；出错只记一行，不影响卸载结论
         try:
             note = testkit_stop(outq)
@@ -646,9 +968,6 @@ def uninstall(outq) -> ActionResult:
         if note:
             body += "\n" + note
         title = "卸载完成"
-        if any(ln.startswith("■ Re-Filing：目录未能完全删除") for ln in refiling_lines):
-            # 2026-12-08 oracle T5：Re-Filing 正开着、目录删不掉时，结论里要带出来（状态与退出码不变）
-            title = "卸载完成（Re-Filing 目录未能删除）"
         # 卸载第 1 步的辅助 Excel 实例超时没退出、由卸载程序结束时，正文里说明一句（不影响卸载结论）
         if any(_FORCED_STOP_MARK in ln for ln in tee.lines):
             body += "\n\n注：卸载时用于注销加载项的 Excel 实例没有按时退出，已由卸载程序结束；不影响卸载结果。"
@@ -702,21 +1021,26 @@ def _uninstall_cleanup_tmp() -> None:
 
 
 def uninstall_elevated_only(outq) -> ActionResult:
-    """兼容保留：仅卸载机器级
+    """兼容保留：仅卸载机器级（固定操作 UninstallMachine + 结构化请求）。
 
-    参数传递路径（2026-12-08 修复后）：run_elevated 把 "build\\install-elevated.ps1 -Uninstall"
-    交给 run-elevated.ps1（按第一个空格拆成脚本与参数行），提权侧 elevated-capture.ps1 再把
-    参数行按空白拆成记号、以数组展开传给目标脚本——「-Uninstall」按参数名绑到 [switch]$Uninstall。
-    （修复前整串被当成一个位置参数，误绑到 $WatchdogParentFilter 并写进 watchdog.conf。）
     成功结论「按事实核验无残留」的依据：install-elevated.ps1 卸载分支末尾对计划任务 / 部署目录 /
     HKLM 信任位置 / 看门狗进程逐一核对，有残留时 exit 8，不会走到这里。"""
-    outq.put("\n仅卸载机器级看门狗…\n")
-    code = Runner(outq).run_elevated("build\\install-elevated.ps1 -Uninstall")
-    if code == 0:
-        return ActionResult(OK, 0, "机器级看门狗已卸载", "机器级看门狗已卸载（按事实核验无残留）。用户级加载项未改动。")
-    if code == 8:
-        return _failed(code, "机器级卸载未完全成功", "机器级卸载已执行，但仍有残留（计划任务 / 部署目录 / HKLM 信任位置 / 看门狗进程），详见日志里的残留清单。")
-    return _failed(code, f"机器级卸载失败（退出码 {code}）", "机器级看门狗未能卸载。")
+    with _operation_scope("uninstall", force_new=False):
+        outq.put("\n仅卸载机器级看门狗…\n")
+        with _op_stage(outq, STAGE_MACHINE_ELEVATION, operation=OPERATION_UNINSTALL_MACHINE) as _stage:
+            code = Runner(outq).run_elevated(OPERATION_UNINSTALL_MACHINE)
+            _stage["exit"] = code
+            _stage["result"] = ("succeeded" if code == 0 else "failed")
+        if code == 0:
+            return ActionResult(OK, 0, "机器级看门狗已卸载", "机器级看门狗已卸载（按事实核验无残留）。用户级加载项未改动。")
+        if code == 8:
+            return _failed(code, "机器级卸载未完全成功", "机器级卸载已执行，但仍有残留（计划任务 / 部署目录 / HKLM 信任位置 / 看门狗进程），详见日志里的残留清单。")
+        if code == UAC_CANCELLED:
+            return ActionResult(FAIL, code, "机器级卸载未执行（授权被取消）", "管理员授权被取消，机器级看门狗未卸载。")
+        if code == ELEVATION_START_FAILED:
+            return _failed(code, "机器级卸载未执行（提权程序没能启动）",
+                           "管理员授权进程没能启动（这不是用户取消 UAC），机器级看门狗未卸载。")
+        return _failed(code, f"机器级卸载失败（退出码 {code}）", "机器级看门狗未能卸载。")
 
 
 # ---------------- 健康检查（纯只读） ----------------
@@ -776,7 +1100,15 @@ def health_check(outq, heartbeat_wait_s: int = 0) -> ActionResult:
     cap = _ListQueue()
     args = _ps("scripts\\healthcheck.ps1",
                ["-PayloadDir", payload_dir(), "-HeartbeatWaitSeconds", str(int(heartbeat_wait_s))])
+    op_id = _CURRENT_OP_ID.get()
+    _hc_start = time.monotonic()
+    if op_id:
+        _log_stage(outq, op_id, STAGE_POST_VERIFY, "START", wait_seconds=int(heartbeat_wait_s))
     code = Runner(cap).run(args, payload_dir())
+    if op_id:
+        _log_stage(outq, op_id, STAGE_POST_VERIFY, "END",
+                   result=("succeeded" if code == 0 else "failed"), exit=code,
+                   duration_ms=int((time.monotonic() - _hc_start) * 1000))
     items, summary = _parse_hc_lines(cap.lines)
     if not items or summary is None:
         # 脚本没跑起来 / 输出不可解析：原始输出透传进日志便于排查
@@ -837,7 +1169,7 @@ def _env_manifest_url(outq=None):
 def _not_published_note() -> str:
     """【频道分离】清单尚未发布时给用户的一句解释（2.0 线在正式版发布前、只发测试包的阶段点「检查更新」时出现）。"""
     su = setup_update
-    where = f"GitHub 的「{su.CHANNEL_TAG}」版本里" if su.CHANNEL_TAG else "GitHub「最新版」里"
+    where = f"GitCode / GitHub 的「{su.CHANNEL_TAG}」版本里" if su.CHANNEL_TAG else "GitCode / GitHub「最新版」里"
     return (f"说明：{su.PRODUCT_LINE} 线的更新清单要等这条产品线的正式版发布后才会出现在 {where}；"
             f"在那之前「检查更新」只能显示失败，不代表安装器有问题。"
             f"现在请到发布页查看和下载：{RELEASES_URL}")
@@ -910,7 +1242,7 @@ def installed_addin_line():
     return None
 
 
-def check_update(outq, mirror=None, manifest_url=None) -> ActionResult:
+def check_update(outq, manifest_url=None) -> ActionResult:
     """检查更新：拉发布清单并与当前版本比较（失败转成失败结果，不抛异常）。
     manifest_url 未显式传入时读环境变量 ATTACHLINK_UPDATE_MANIFEST_URL（仅回环地址，界面层本地演示用）。
     取的是本安装器这条产品线的清单（2.0 线 = 固定标签 latest-2.0 的通道版本）；别的产品线的清单一律不采用。"""
@@ -925,8 +1257,8 @@ def check_update(outq, mirror=None, manifest_url=None) -> ActionResult:
     if manifest_url is None:
         manifest_url = _env_manifest_url(outq)
     try:
-        manifest, worked = setup_update.fetch_manifest(
-            mirror=mirror, manifest_url=manifest_url, current_version=current,
+        manifest, _source = setup_update.fetch_manifest(
+            manifest_url=manifest_url, current_version=current,
             log=lambda s: outq.put(s + "\n"))
     except setup_update.UpdateError as e:
         outq.put(f"\n{e.message}\n")
@@ -1010,11 +1342,7 @@ def check_update(outq, mirror=None, manifest_url=None) -> ActionResult:
         outq.put("\n" + msg + "\n")
         return ActionResult(PARTIAL, 20, "本机装的不是本安装器的版本", msg,
                             "点「一键安装」即可把本机换成本安装器的版本；若本机装的本来就比本安装器新，则不需要更新")
-    mirror_note = ""
-    if worked:
-        # 经加速镜像取得（直连不可达/未用）且镜像说没有新版：注明可能有缓存延迟（B4 复核只在「说没有新版」时发生）
-        mirror_note = ("（据加速镜像，新版本发布后可能有缓存延迟；如刚发布新版，可稍后再查或到 Releases 页面手动下载）")
-    return ActionResult(OK, 0, "已是最新版本", f"当前版本 v{current} 已是最新。{mirror_note}")
+    return ActionResult(OK, 0, "已是最新版本", f"当前版本 v{current} 已是最新。")
 
 
 def apply_update(outq, action="/install-all") -> ActionResult:
@@ -1022,8 +1350,8 @@ def apply_update(outq, action="/install-all") -> ActionResult:
     return _apply_update(outq, action=action)
 
 
-def _apply_update(outq, action="/install-all", dry_run=False, mirror=None, manifest_url=None) -> ActionResult:
-    """apply_update 的实现体（/update 命令行会额外传 dry_run / mirror / manifest_url）。
+def _apply_update(outq, action="/install-all", dry_run=False, manifest_url=None) -> ActionResult:
+    """apply_update 的实现体（/update 命令行会额外传 dry_run / manifest_url）。
     manifest_url 未显式传入时读环境变量 ATTACHLINK_UPDATE_MANIFEST_URL（仅回环地址，界面层本地演示用）。"""
     if manifest_url is None:
         manifest_url = _env_manifest_url(outq)
@@ -1035,7 +1363,7 @@ def _apply_update(outq, action="/install-all", dry_run=False, mirror=None, manif
         pct = f"{done * 100 // total}" if total and total > 0 else "-"
         outq.put(f"【进度】{done}\t{total}\t{pct}%\n")
 
-    summary = setup_update.run_update(dry_run=dry_run, mirror=mirror, manifest_url=manifest_url,
+    summary = setup_update.run_update(dry_run=dry_run, manifest_url=manifest_url,
                                       action=action, out=_out, progress=_progress)
     outq.put("\n" + summary + "\n")
     if summary.startswith("已启动新版本安装器"):
@@ -1261,14 +1589,14 @@ def elevated_note() -> str:
         "      （或下载目录里的 AttachLinkSetup.exe）。\n")
 
 
-def ribbon_check_update(outq, mirror=None, manifest_url=None) -> ActionResult:
+def ribbon_check_update(outq, manifest_url=None) -> ActionResult:
     """功能区「检查更新」入口（/ribbon-check-update）：同 check_update，只在日志里多几行说明——
     这是从功能区打开的窗口；Excel 以管理员身份运行时提醒到普通桌面运行安装器做更新；失败时给出发布页地址。
     退出码约定同 /check-update：0 已是最新 / 20 有新版本 / 21 失败。"""
     outq.put("这是从 Excel 功能区「检查更新」打开的窗口：检查期间 Excel 可以继续使用，关闭本窗口即可回到 Excel。\n")
     if is_elevated():
         outq.put("\n" + elevated_note())
-    result = check_update(outq, mirror, manifest_url)
+    result = check_update(outq, manifest_url)
     if result.kind == FAIL:
         outq.put(f"\n可手动到发布页查看和下载：{RELEASES_URL}\n")
     return result
@@ -1334,7 +1662,7 @@ def _run_ps_file(script: str, *extra: str, timeout: int = 90):
     """静默运行一个 PowerShell 脚本文件，返回 (退出码, 输出文本)；不弹窗口"""
     try:
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, *extra],
+            [_ps_exe(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, *extra],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace", timeout=timeout,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -1442,235 +1770,108 @@ class _FileQueue:
         append_log_file(line.rstrip("\n"))
 
 
-# ---------------- Re-Filing 第三方工具（一键安装附带安装 / 卸载时移除；非致命步骤） ----------------
-# Re-Filing 是随包分发的第三方 PyInstaller 单文件 exe（无自己的安装器）：一键安装把它复制到
-# 用户级目录 %LOCALAPPDATA%\Programs\AttachLink\Re-Filing\（工具会自我更新——在自身旁边写新 exe，
-# 放 Program Files 会因权限失败，故刻意不进机器级部署），并建当前用户「开始菜单-程序」快捷方式。
-# 安装 / 卸载任何一步失败都只变成一行说明（绝不抛异常、绝不影响退出码），参照 testkit 钩子的模式。
-REFILING_PAYLOAD_SUBDIR = "refiling"
-REFILING_SHORTCUT_NAME = "AttachLink 归档（Re-Filing）.lnk"
-
-
+# ---------------- 用户级 Local 目录 ----------------
 def _local_appdata() -> str:
     """当前用户的 Local 目录；LOCALAPPDATA 读不到时退回 %USERPROFILE%\\AppData\\Local"""
     return (os.environ.get("LOCALAPPDATA")
             or os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")), "AppData", "Local"))
 
 
-def refiling_target_dir() -> str:
-    return os.path.join(_local_appdata(), "Programs", "AttachLink", "Re-Filing")
+# ---------------- 旧版 Re-Filing 固定目录 / 快捷方式清理（2026-12-14 改按需下载后补回） ----------------
+# 旧安装器把 Re-Filing 装到 %LOCALAPPDATA%\Programs\AttachLink\Re-Filing\ 并建开始菜单快捷方式。
+# 新安装器不再随包、也不建快捷方式；升级 / 卸载时清掉这两个旧固定位置，避免快捷方式继续指向旧版。
+# 只认这两个固定位置：用户通过「下载 Re-Filing 最新版」自选的文件夹不在这里，绝不触碰。
+LEGACY_REFILING_DIR_NAME = "Re-Filing"
+LEGACY_REFILING_SHORTCUT_NAME = "AttachLink 归档（Re-Filing）.lnk"
 
 
-def refiling_programs_dir() -> str:
-    """当前用户「开始菜单-程序」目录（尊重 APPDATA 重定向；读不到时退回 %USERPROFILE%\\AppData\\Roaming）"""
+def _start_menu_programs_dir() -> str:
+    """当前用户「开始菜单-程序」目录（尊重 APPDATA 重定向；读不到时退回用户 AppData\\Roaming）"""
     appdata = (os.environ.get("APPDATA")
                or os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")), "AppData", "Roaming"))
     return os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs")
 
 
-def _refiling_version_nums(name: str) -> tuple:
-    """文件名里的版本号组（逐组比较，缺位补 0）：Re-Filing_v0.1.0.exe < Re-Filing_v0.1.10.exe"""
-    nums = tuple(int(x) for x in re.findall(r"\d+", name))
-    return nums if nums else (0,)
+def legacy_refiling_dir() -> str:
+    return os.path.join(_local_appdata(), "Programs", "AttachLink", LEGACY_REFILING_DIR_NAME)
 
 
-def _newest_refiling_name(names, mtimes=None) -> str:
-    """按文件名版本号组挑最新；版本并列时取修改时间较新的。names 为空返回空串。"""
-    best, best_key = "", None
-    for n in names:
-        m = 0.0
-        if mtimes is not None:
-            m = mtimes.get(n, 0.0)
-        key = (_refiling_version_nums(n), m)
-        if best_key is None or key[0] > best_key[0] or (key[0] == best_key[0] and key[1] > best_key[1]):
-            best, best_key = n, key
-    return best
+def legacy_refiling_shortcut() -> str:
+    return os.path.join(_start_menu_programs_dir(), LEGACY_REFILING_SHORTCUT_NAME)
 
 
-def _refiling_payload_exes(pdir: str) -> list:
-    """payload refiling\\ 目录下的 Re-Filing*.exe 文件名列表；目录不存在 / 不可读返回空表"""
-    d = os.path.join(pdir, REFILING_PAYLOAD_SUBDIR)
-    try:
-        return [f for f in os.listdir(d) if f.lower().startswith("re-filing") and f.lower().endswith(".exe")]
-    except OSError:
-        return []
+def remove_legacy_refiling(outq=None) -> list:
+    """清掉旧安装器留下的固定 Re-Filing 目录和开始菜单快捷方式（非致命）。
 
-
-def _create_shortcut(lnk_path: str, target: str, workdir: str) -> bool:
-    """用 WScript.Shell 创建 .lnk 快捷方式（尽力而为）：成功 True；任何失败 False，不抛异常"""
-    esc = lambda s: str(s).replace("'", "''")
-    script = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut('" + esc(lnk_path) + "'); "
-              "$s.TargetPath = '" + esc(target) + "'; "
-              "$s.WorkingDirectory = '" + esc(workdir) + "'; "
-              "$s.Save()")
-    try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            text=True, encoding="utf-8", errors="replace", timeout=30,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return proc.returncode == 0 and os.path.isfile(lnk_path)
-
-
-def _is_refiling_exe(name: str) -> bool:
-    return name.lower().startswith("re-filing") and name.lower().endswith(".exe")
-
-
-def _refiling_dir_is_expected(tdir) -> bool:
-    """Re-Filing 目标目录是否在预期位置（%LOCALAPPDATA%\\Programs\\AttachLink\\ 之下）——旧版清理只认这个位置，别处一律不动
-    （与 uninstall_refiling 同一个判断；测试里把 _local_appdata 打桩到临时目录）。"""
-    expected_parent = os.path.abspath(os.path.join(_local_appdata(), "Programs", "AttachLink"))
-    real = os.path.normcase(os.path.abspath(tdir))
-    parent = os.path.normcase(expected_parent + os.sep)
-    return real.startswith(parent)
-
-
-def _stale_refiling_exes(tdir, keep) -> list:
-    """目标目录里不属于随包名单（keep）的 Re-Filing_*.exe —— 旧版留下的别的版本；目录读不了返回空表"""
-    keep_l = {str(n).lower() for n in keep}
-    try:
-        return sorted(f for f in os.listdir(tdir) if _is_refiling_exe(f) and f.lower() not in keep_l)
-    except OSError:
-        return []
-
-
-def install_refiling(outq, payload=None, target_dir=None, programs_dir=None, shortcut_creator=None) -> dict:
-    """一键安装附带步骤：把内嵌的 Re-Filing 工具复制到用户级目录，并按最新版本建开始菜单快捷方式。
-    返回 {"ok", "version", "exe", "dir", "lines"}：ok=False 或快捷方式失败都只是 lines 里的说明行，
-    绝不抛异常、绝不影响安装结论与退出码（调用方只把 lines 并进正文）。"""
+    只处理 %LOCALAPPDATA%\\Programs\\AttachLink\\Re-Filing 这一个固定路径和同名 .lnk；
+    用户自选的下载文件夹不在管理范围内。目录被占用 / 是链接 / 权限不足时只记一行，不抛异常、
+    不影响安装或卸载结论。返回并入结果正文的行。"""
     lines = []
-    pdir = payload_dir() if payload is None else payload
-    names = _refiling_payload_exes(pdir)
-    tdir = refiling_target_dir() if target_dir is None else target_dir
-    exe, ver = "", ""
-    if not names:
-        lines.append("■ Re-Filing 未能安装：安装包内没有 Re-Filing 工具（不影响加载项本身）")
-    else:
-        try:
-            os.makedirs(tdir, exist_ok=True)
-            # 旧版清理（2.0 第九轮，可单独撤掉）：复制之前，先删掉目标目录里不属于本包的 Re-Filing_*.exe（旧版留下的别的
-            # 版本）。只在预期位置（%LOCALAPPDATA%\Programs\AttachLink\ 之下）才动手；正在运行删不掉的只记一行，不中断安装。
-            for n in _stale_refiling_exes(tdir, names) if _refiling_dir_is_expected(tdir) else []:
-                try:
-                    os.remove(os.path.join(tdir, n))
-                except OSError as e:
-                    lines.append(f"■ Re-Filing：旧版 {n} 正在使用、现在删不掉（不影响加载项本身；关掉 Re-Filing 后重新「一键安装」即可清掉）：{e}")
-                else:
-                    outq.put(f"Re-Filing：已清除旧版 {n}\n")
-            mtimes = {}
-            for n in names:
-                src = os.path.join(pdir, REFILING_PAYLOAD_SUBDIR, n)
-                dest = os.path.join(tdir, n)
-                try:
-                    shutil.copyfile(src, dest)
-                    mtimes[n] = os.path.getmtime(dest)
-                except OSError as e:
-                    # 文件被占用（工具正在运行）等复制失败：只报一行，继续处理其余文件
-                    # 2026-12-09 council DS-R5：同名覆盖失败时 postinstall_verify 查不出旧版（同名），这里说清怎么补
-                    lines.append(f"■ Re-Filing：{n} 复制失败（可能正被占用，不影响加载项本身；"
-                                 f"关掉 Re-Filing 后重新「一键安装」即可更新）：{e}")
-            installed = [f for f in os.listdir(tdir)
-                         if f.lower().startswith("re-filing") and f.lower().endswith(".exe")]
-            # 快捷方式指向本包的版本（2.0 第九轮，可单独撤掉）：随包名单里已在目录中的（多个取最新）；
-            # 本包的都没能复制成功时，才退回目录里现有的最新版
-            bundled = [f for f in installed if f.lower() in {n.lower() for n in names}]
-            newest = _newest_refiling_name(bundled or installed,
-                                           {f: os.path.getmtime(os.path.join(tdir, f)) for f in installed})
-            if newest:
-                exe = os.path.join(tdir, newest)
-                m = re.search(r"(\d+(?:\.\d+)*)", newest)
-                ver = m.group(1) if m else ""
-        except OSError as e:
-            exe = ""
-            lines.append(f"■ Re-Filing 未能安装：目标目录不可用（{e}）（不影响加载项本身）")
-    if exe:
-        lnk = os.path.join(refiling_programs_dir() if programs_dir is None else programs_dir,
-                           REFILING_SHORTCUT_NAME)
-        creator = shortcut_creator if shortcut_creator is not None else _create_shortcut
-        try:
-            ok_sc = bool(creator(lnk, exe, tdir))
-        except Exception as e:  # noqa: BLE001  快捷方式是尽力而为：失败只记警告行
-            ok_sc = False
-            lines.append(f"■ Re-Filing：快捷方式创建失败（不影响使用，可手动发送到桌面）：{e}")
-        if not ok_sc:
-            lines.append("■ Re-Filing：快捷方式未能创建（不影响使用，可手动发送到桌面）")
-        lines.insert(0, f"Re-Filing：已安装 v{ver}（{tdir}）")
-    elif not any(ln.startswith("■ Re-Filing 未能安装：") for ln in lines):
-        lines.insert(0, "■ Re-Filing 未能安装：工具未能复制到目标目录（不影响加载项本身）")
-    for ln in lines:
-        outq.put(ln + "\n")
-    return {"ok": bool(exe), "version": ver, "exe": exe, "dir": tdir, "lines": lines, "bundled": list(names)}
 
+    def emit(text: str) -> None:
+        lines.append(text)
+        if outq is not None:
+            try:
+                outq.put(text + "\n")
+            except Exception:  # noqa: BLE001  日志队列出错不影响清理
+                pass
 
-def uninstall_refiling(outq, target_dir=None, programs_dir=None) -> list:
-    """卸载收尾：移除 Re-Filing 快捷方式与整个用户级目录（仅当目录确在
-    %LOCALAPPDATA%\\Programs\\AttachLink\\ 之下才动手，防环境变量被改坏后误删别处）。
-    失败只记警告行，绝不抛异常、不影响卸载结论与退出码。返回并入卸载正文的行。"""
-    lines = []
-    tdir = refiling_target_dir() if target_dir is None else target_dir
-    expected_parent = os.path.abspath(os.path.join(_local_appdata(), "Programs", "AttachLink"))
-    real = os.path.normcase(os.path.abspath(tdir))
-    parent = os.path.normcase(expected_parent + os.sep)
-    if not real.startswith(parent):
-        lines.append(f"■ Re-Filing：目录 {tdir} 不在预期位置（{expected_parent} 之下），未删除")
-        for ln in lines:
-            outq.put(ln + "\n")
+    shortcut = legacy_refiling_shortcut()
+    try:
+        if os.path.lexists(shortcut):
+            os.remove(shortcut)
+            emit("旧版 Re-Filing：已删除开始菜单快捷方式")
+    except OSError as e:
+        emit(f"■ 旧版 Re-Filing：快捷方式未能删除（不影响安装/卸载）：{e}")
+
+    parent = os.path.abspath(os.path.join(_local_appdata(), "Programs", "AttachLink"))
+    expected = os.path.normcase(os.path.join(parent, LEGACY_REFILING_DIR_NAME))
+    target = os.path.normcase(os.path.abspath(legacy_refiling_dir()))
+    if target != expected:
+        emit(f"■ 旧版 Re-Filing：目录不在预期位置（{legacy_refiling_dir()}），未删除")
         return lines
-    lnk = os.path.join(refiling_programs_dir() if programs_dir is None else programs_dir,
-                       REFILING_SHORTCUT_NAME)
     try:
-        if os.path.lexists(lnk):
-            os.remove(lnk)
+        if os.path.islink(legacy_refiling_dir()) or getattr(os.path, "isjunction", lambda _p: False)(legacy_refiling_dir()):
+            emit(f"■ 旧版 Re-Filing：目录是链接，未删除：{legacy_refiling_dir()}")
+        elif os.path.isdir(legacy_refiling_dir()):
+            shutil.rmtree(legacy_refiling_dir())
+            emit("旧版 Re-Filing：已清除旧安装器留下的固定目录")
     except OSError as e:
-        lines.append(f"■ Re-Filing：快捷方式未能删除（不影响卸载结果）：{e}")
-    try:
-        if os.path.isdir(tdir):
-            shutil.rmtree(tdir)
-            lines.append("Re-Filing：已移除（目录）")
-    except OSError as e:
-        lines.append(f"■ Re-Filing：目录未能完全删除（可能文件正被占用，不影响卸载结果）：{e}")
-    for ln in lines:
-        outq.put(ln + "\n")
+        emit(f"■ 旧版 Re-Filing：目录未能删除（可能正在运行；关掉 Re-Filing 后重新运行即可，不影响安装/卸载）：{e}")
     return lines
 
 
-# =====================================================================
 # ---------------- 安装前检查 + 旧版清理（2.0 第九轮，2026-12-08 加；整段可单独撤掉） ----------------
 # 用户要求（2026-12-08）：两条产品线的一键安装前都要触发安装检查；不论机器上原来装的是哪个版本（包括另一条
 # 产品线），一律视为旧版——先清掉旧版留下的内容再安装，装完等于全新安装。
 # 做法：保留「覆盖安装、只弹一次 UAC」的主体不变（用户级与机器级的同名组件本来就会被本包覆盖），在主体前面加一步
-# 只在用户权限下做的检测——不读版本号、不做版本比较，查到就按旧版处理；再清掉覆盖安装清不掉的两样旧版残留
-# （正在记录的测试记录、Re-Filing 目录里别的版本的可执行文件）；装完后核对「安装前查到的每一项现在都是本包的
-# 版本或已清除」，结论并进结果正文。检测、清理、核对自身出错都只记一行日志，绝不影响安装结论与退出码。
+# 只在用户权限下做的检测——不读版本号、不做版本比较，查到就按旧版处理；再清掉覆盖安装清不掉的旧版残留
+# （正在记录的测试记录，以及旧安装器留下的固定 Re-Filing 目录 / 开始菜单快捷方式）；装完后核对「安装前查到的
+# 每一项现在都是本包的版本或已清除」，结论并进结果正文。检测、清理、核对自身出错都只记一行日志，绝不影响
+# 安装结论与退出码。
 # 对外只有三个入口（install_all 里三处调用）：preinstall_check / preinstall_cleanup / postinstall_verify。
 # =====================================================================
 PRE_USER_XLAM = "user_xlam"             # 用户级加载项 %APPDATA%\Microsoft\AddIns\AttachLink.xlam
 PRE_USER_REG = "user_reg"               # 加载项登记里指向其它路径的 AttachLink.xlam
 PRE_USER_TRUST = "user_trust"           # 用户级受信任位置
 PRE_MACHINE_DIR = "machine_dir"         # 机器级部署目录 C:\Program Files\AttachLink\
-PRE_MACHINE_TASK = "machine_task"       # 计划任务
+PRE_MACHINE_TASK = "machine_task"       # 计划任务：已移到管理员阶段由 install-elevated 核验；预检不再查询（保留常量兼容旧引用）
 PRE_MACHINE_TRUST = "machine_trust"     # 机器级受信任位置
 PRE_INSTALLER_COPY = "installer_copy"   # 安装器副本
-PRE_REFILING = "refiling"               # Re-Filing 目录 / 开始菜单快捷方式
 PRE_TESTKIT = "testkit"                 # 测试记录器正在记录
-PRE_ORDER = (PRE_USER_XLAM, PRE_USER_REG, PRE_USER_TRUST, PRE_MACHINE_DIR, PRE_MACHINE_TASK, PRE_MACHINE_TRUST,
-             PRE_INSTALLER_COPY, PRE_REFILING, PRE_TESTKIT)
+PRE_ORDER = (PRE_USER_XLAM, PRE_USER_REG, PRE_USER_TRUST, PRE_MACHINE_DIR, PRE_MACHINE_TRUST,
+             PRE_INSTALLER_COPY, PRE_TESTKIT)
 PRE_LABELS = {
     PRE_USER_XLAM: "用户级加载项",
     PRE_USER_REG: "指向其它路径的加载项登记",
     PRE_USER_TRUST: "用户级受信任位置",
     PRE_MACHINE_DIR: "机器级部署目录",
-    PRE_MACHINE_TASK: "计划任务",
     PRE_MACHINE_TRUST: "机器级受信任位置",
     PRE_INSTALLER_COPY: "安装器副本",
-    PRE_REFILING: "Re-Filing",
     PRE_TESTKIT: "正在记录的测试记录器",
 }
-PRE_MACHINE_KEYS = (PRE_MACHINE_DIR, PRE_MACHINE_TASK, PRE_MACHINE_TRUST)
-PRE_MACHINE_FILES = ("AttachLink.xlam", "watchdog.ps1", "AttachLink.WatchdogLauncher.exe")   # 两种形态都部署的
+PRE_MACHINE_KEYS = (PRE_MACHINE_DIR, PRE_MACHINE_TRUST)
+PRE_MACHINE_FILES = ("AttachLink.xlam", "watchdog.ps1", "AttachLink.WatchdogLauncher.exe", "AttachLinkHelp.html")   # 两种形态都部署的
 PRE_MACHINE_FILES_DEFAULT = ("AttachLink.Watchdog.exe",)                                    # 默认形态才部署的
 MACHINE_TASK_NAME = "AttachLink Watchdog"        # 只经环境变量交给 PowerShell 查询，不写进命令行
 PRE_PROBE_TASK_ENV = "ATTACHLINK_PREINSTALL_TASK"
@@ -1861,7 +2062,7 @@ class _Probe:
             env = dict(os.environ)
             env[PRE_PROBE_TASK_ENV] = name
             proc = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+                [_ps_exe(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                 text=True, encoding="utf-8", errors="replace", timeout=60, env=env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -1912,13 +2113,6 @@ def scan_installed(probe=None) -> dict:
             have = [n for n in PRE_MACHINE_FILES + PRE_MACHINE_FILES_DEFAULT if p.is_file(os.path.join(mdir, n))]
             add(PRE_MACHINE_DIR, f"机器级部署目录：{mdir}" + ("（" + "、".join(have) + "）" if have else ""))
 
-    def machine_task():
-        t = p.task_exists(MACHINE_TASK_NAME)
-        if t is True:
-            add(PRE_MACHINE_TASK, "计划任务：" + MACHINE_TASK_NAME)
-        elif t is not False:
-            notes.append("计划任务：无法确认（" + str(t) + "）")
-
     def machine_trust():
         for path in _trusted_locations(p, "HKLM"):
             add(PRE_MACHINE_TRUST, "机器级受信任位置：" + path)
@@ -1927,15 +2121,6 @@ def scan_installed(probe=None) -> dict:
         cp = installer_copy_path()
         if p.is_file(cp):
             add(PRE_INSTALLER_COPY, f"安装器副本：{cp}")
-
-    def refiling():
-        rdir = refiling_target_dir()
-        if p.is_dir(rdir):
-            exes = [n for n in p.list_dir(rdir) if _is_refiling_exe(n)]
-            add(PRE_REFILING, f"Re-Filing 目录：{rdir}" + ("（" + "、".join(exes) + "）" if exes else ""))
-        lnk = os.path.join(refiling_programs_dir(), REFILING_SHORTCUT_NAME)
-        if p.is_file(lnk):
-            add(PRE_REFILING, "开始菜单快捷方式：" + REFILING_SHORTCUT_NAME)
 
     def testkit():
         nonlocal rec
@@ -1947,8 +2132,8 @@ def scan_installed(probe=None) -> dict:
             notes.append("测试记录器：无法确认是否在记录（" + str(rec[1]) + "）")
 
     for what, fn in (("用户级加载项", user_xlam), ("加载项登记", user_reg), ("用户级受信任位置", user_trust),
-                     ("机器级部署目录", machine_dir), ("计划任务", machine_task), ("机器级受信任位置", machine_trust),
-                     ("安装器副本", installer_copy), ("Re-Filing", refiling), ("测试记录器", testkit)):
+                     ("机器级部署目录", machine_dir), ("机器级受信任位置", machine_trust),
+                     ("安装器副本", installer_copy), ("测试记录器", testkit)):
         step(what, fn)
     return {"found": {k: found[k] for k in PRE_ORDER if k in found}, "notes": notes, "recorder": rec}
 
@@ -2066,7 +2251,7 @@ def _same_file_content(a, b) -> bool:
         return False
 
 
-def postinstall_verify(outq, info, machine_deployed: bool, refiling=None) -> dict:
+def postinstall_verify(outq, info, machine_deployed: bool) -> dict:
     """装完核对：安装前查到的每一项，现在都应是本包的版本或已清除。
     返回 {"lines": [并入正文的行], "core": 核心问题数, "soft": 可选问题数, "machine_pending": 机器级这次没换成,
     "log_last": 最后一条写进日志的结论行（调用方拿它等日志落盘后更新快照；没有则为空串）}：
@@ -2140,15 +2325,6 @@ def postinstall_verify(outq, info, machine_deployed: bool, refiling=None) -> dic
                 if bad:
                     core.append("机器级部署目录里还不是本包的版本：" + "、".join(sorted(bad)))
             check("机器级部署目录", c_machine_dir)
-        if PRE_MACHINE_TASK in found:
-            def c_machine_task():
-                t = _Probe.task_exists(MACHINE_TASK_NAME)
-                if t is False:
-                    core.append("计划任务 " + MACHINE_TASK_NAME + " 不在了")
-                elif t is not True:
-                    # 查询自身出错 ≠ 任务不在了：不能凭「没查成」就下「不在了」的结论
-                    soft.append("计划任务：装完后没能核对（" + str(t) + "）")
-            check("计划任务", c_machine_task)
         if PRE_MACHINE_TRUST in found:
             def c_machine_trust():
                 paths = [x for x in _trusted_locations(_Probe, "HKLM") if x]
@@ -2165,15 +2341,6 @@ def postinstall_verify(outq, info, machine_deployed: bool, refiling=None) -> dic
             if not _same_file_content(cp, _running_exe_for_copy()):
                 soft.append("安装器副本没有刷新成本包的版本：" + cp)
         check("安装器副本", c_copy)
-    if PRE_REFILING in found:
-        bundled = list((refiling or {}).get("bundled") or _refiling_payload_exes(pdir))
-        if bundled:
-            def c_refiling():
-                left = _stale_refiling_exes(refiling_target_dir(), bundled)
-                if left:
-                    soft.append("Re-Filing 目录里别的版本没能删除（正在使用）：" + "、".join(left))
-            check("Re-Filing", c_refiling)
-        # 本包里没有 Re-Filing（bundled 为空）时不核对：selfcheck 不允许这种包发出去，只可能是残缺的开发载荷
     if PRE_TESTKIT in found and not testkit_enabled():
         def c_testkit():
             if _recorder_status()[0] == "running":
@@ -2214,6 +2381,10 @@ def _machine_not_deployed_reason(code) -> str:
         return "使用了其他管理员账户授权"
     if code == TASK_REGISTER_FAILED:
         return "计划任务没能登记成预期的样子"
+    if code == ELEVATION_START_FAILED:
+        return "提权程序没能启动"
+    if code == WATCHDOG_START_FAILED:
+        return "看门狗未能启动"
     return f"部署失败，退出码 {code}"
 
 
@@ -2230,7 +2401,10 @@ def _machine_pending_note(code) -> str:
     if code == TASK_REGISTER_FAILED:
         return ("这次没有完成机器级部署（" + reason + "）——部署目录里的文件已换成本包的版本，"
                 "但计划任务不对、看门狗没有在运行；重新运行「一键安装」并允许管理员授权后才会恢复正常。")
-    if code in (UAC_CANCELLED, 12):
+    if code == WATCHDOG_START_FAILED:
+        return ("这次没有完成机器级部署（" + reason + "）——部署目录里的文件已换成本包的版本，"
+                "计划任务也已登记，但看门狗没有在运行；重新运行「一键安装」并允许管理员授权后才会恢复正常。")
+    if code in (UAC_CANCELLED, 12, ELEVATION_START_FAILED):
         return ("这次没有完成机器级部署（" + reason + "），C:\\Program Files\\AttachLink 和计划任务里"
                 "仍是原来装的版本；" + again)
     return ("这次没有完成机器级部署（" + reason + "）：部署一开始就停了旧的看门狗（计划任务与进程），"
@@ -2248,27 +2422,24 @@ def _log_check_concl(outq, concl: str) -> str:
 
 def selfcheck() -> int:
     pdir = payload_dir()
-    need = ["VERSION.txt", "dist\\AttachLink.xlam", "scripts\\setup.ps1", "scripts\\watchdog.ps1",
-            "dist\\AttachLink.WatchdogLauncher.exe", "dist\\AttachLink.Watchdog.exe", "scripts\\healthcheck.ps1", "build\\install.ps1",
+    need = ["VERSION.txt", "dist\\AttachLink.xlam", "dist\\AttachLinkHelp.html", "scripts\\setup.ps1",
+            "scripts\\watchdog.ps1", "dist\\AttachLink.WatchdogLauncher.exe", "dist\\AttachLink.Watchdog.exe",
+            "scripts\\healthcheck.ps1", "build\\install.ps1",
             "build\\install-elevated.ps1", "run-elevated.ps1", "elevated-capture.ps1"]
     if testkit_enabled():
         # 测试包：带测试记录工具（安装后自动开始记录），这几个文件缺了同样算安装包不完整
         need = need + testkit_payload_files()
         print("  （测试包：带测试记录工具，安装后自动开始记录）")
     missing = [n for n in need if not os.path.exists(os.path.join(pdir, n))]
-    # Re-Filing 工具按前缀核对（构建脚本带入的 exe 文件名带版本号，可能变化）：至少要有一个 Re-Filing*.exe
-    refiling_names = _refiling_payload_exes(pdir)
     ver = read_version()
     print(f"AttachLink v{ver}  payload={pdir}")
     for n in need:
         print(("  OK  " if n not in missing else "  缺失 ") + n)
-    print(("  OK  " if refiling_names else "  缺失 ") + "refiling\\Re-Filing*.exe"
-          + (f"（{refiling_names[0]}）" if refiling_names else ""))
     # 版本号读不到（文件在但内容为空 / 路径拼接错误）同样算自检失败——安装器标题、GUI 标题都依赖它
     if not ver or ver == "未知版本":
         print("  失败  版本号不可读（VERSION.txt 存在但读不到内容）")
         return 3
-    return 0 if (not missing and refiling_names) else 3
+    return 0 if not missing else 3
 
 
 CLI_ACTIONS = {
@@ -2362,16 +2533,13 @@ def _log_beside_dir(argv=None):
 
 
 def _cli_extras() -> dict:
-    """解析 /check-update 与 /update 的附加参数（--update-dry-run / --mirror / --manifest-url）"""
-    extras = {"mirror": None, "manifest_url": None, "dry_run": False, "action": "/install-all"}
+    """解析 /check-update 与 /update 的附加参数（--update-dry-run / --manifest-url）"""
+    extras = {"manifest_url": None, "dry_run": False, "action": "/install-all"}
     argv = sys.argv[1:]
     i = 0
     while i < len(argv):
         low = argv[i].lower()
-        if low == "--mirror" and i + 1 < len(argv):
-            extras["mirror"] = argv[i + 1]
-            i += 2
-        elif low == "--manifest-url" and i + 1 < len(argv):
+        if low == "--manifest-url" and i + 1 < len(argv):
             extras["manifest_url"] = argv[i + 1]
             i += 2
         elif low == "--update-dry-run":
@@ -2390,13 +2558,13 @@ def run_cli(mode: str) -> int:
         return selfcheck()
     extras = _cli_extras()
     if mode == "/check-update":
-        result = safe(lambda q: check_update(q, extras["mirror"], extras["manifest_url"]), _FileQueue())
+        result = safe(lambda q: check_update(q, extras["manifest_url"]), _FileQueue())
     elif mode == RIBBON_CHECK_MODE:
         # 功能区入口的静默形态（/ribbon-check-update --silent）：不开窗口，退出码同 /check-update
-        result = safe(lambda q: ribbon_check_update(q, extras["mirror"], extras["manifest_url"]), _FileQueue())
+        result = safe(lambda q: ribbon_check_update(q, extras["manifest_url"]), _FileQueue())
     elif mode == "/update":
         result = safe(lambda q: _apply_update(q, action=extras["action"], dry_run=extras["dry_run"],
-                                              mirror=extras["mirror"], manifest_url=extras["manifest_url"]),
+                                              manifest_url=extras["manifest_url"]),
                       _FileQueue())
     else:
         action = CLI_ACTIONS.get(mode)

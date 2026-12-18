@@ -1,7 +1,8 @@
 ﻿# =====================================================================
 # AttachLink.xlam 一键构建脚本
 # 用法: powershell -ExecutionPolicy Bypass -File build.ps1
-# 产物: ..\dist\AttachLink.xlam，以及 ..\dist\AttachLink.WatchdogLauncher.exe（看门狗的无窗口启动器，由 make-launcher.ps1 产出）
+# 产物: ..\dist\AttachLink.xlam、..\dist\AttachLink.WatchdogLauncher.exe（看门狗的无窗口启动器，由 make-launcher.ps1 产出）
+#       与 ..\dist\AttachLink.Watchdog.exe（.NET 看门狗，由 make-watchdog.ps1 产出）、dist\AttachLinkHelp.html
 # 说明:
 #   - 临时开启「信任访问 VBA 工程对象模型」(AccessVBOM)：在 try 内进行，
 #     任何异常都会走 finally 还原；支持 Office 2010(14.0)~2016+(16.0)
@@ -9,7 +10,8 @@
 #     ThisWorkbook 代码经 AddFromString 以 COM BSTR(UTF-16) 直传 VBE，无需转码
 #   - 2.0 顶部功能区：标准模块 AttachLinkRibbon.bas、AttachLinkCellRef.bas 与主模块一起导入；
 #     保存后由 inject-ribbon.ps1 把 src\ribbon\customUI.xml 注入产物（幂等，已注入会先换掉）
-#   - 2.0 第八轮（2026-12-08）新增标准模块 AttachLinkUpdate.bas（「更新」组：检查更新 / 归档工具更新），与上面两个一起导入
+#   - 2.0 第八轮（2026-12-08）新增标准模块 AttachLinkUpdate.bas（最右「更新」/「关于」组：检查更新 / 使用帮助），与上面一起导入
+#   - 2026-12-15 新增标准模块 AttachLinkHelp.bas 与帮助弹框窗体 frmAttachLinkHelp（build\add-help-form.ps1 创建）
 #   - 导入前先过静态语法闸门 build\assert-vba.ps1：逐个逻辑行核对括号 / 方括号 / 双引号是否配对
 #   - 构建完成后重新打开产物：核对模块都在，再调用自检函数。注意 VBA 按需编译——自检只覆盖被调用的
 #     过程及其调用链，别的过程里有语法错误要靠 scripts\ 下的测试套件（隐藏实例）发现；开可见实例取证前先跑测试
@@ -24,8 +26,12 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 $srcBas = Join-Path $PSScriptRoot '..\src\AttachLink.bas'
 $srcTw  = Join-Path $PSScriptRoot '..\src\AttachLink.ThisWorkbook.vba'
 $srcRibbonXml = Join-Path $PSScriptRoot '..\src\ribbon\customUI.xml'
-# 2.0 新增的标准模块（功能区回调、引用选定单元格、更新入口）；顺序即导入顺序
-$srcRibbonModules = @('AttachLinkRibbon.bas', 'AttachLinkCellRef.bas', 'AttachLinkUpdate.bas') | ForEach-Object { Join-Path $PSScriptRoot "..\src\$_" }
+$srcHelp = Join-Path $PSScriptRoot '..\help\AttachLinkHelp.html'
+if (-not (Test-Path $srcHelp)) { throw "找不到离线帮助手册: $srcHelp" }
+$srcHelpFormCode = Join-Path $PSScriptRoot '..\src\AttachLinkHelpForm.vba'
+if (-not (Test-Path $srcHelpFormCode)) { throw "找不到帮助窗体代码: $srcHelpFormCode" }
+# 2.0 新增的标准模块（功能区回调、引用选定单元格、更新/关于入口、帮助弹框数据）；顺序即导入顺序
+$srcRibbonModules = @('AttachLinkRibbon.bas', 'AttachLinkCellRef.bas', 'AttachLinkUpdate.bas', 'AttachLinkHelp.bas') | ForEach-Object { Join-Path $PSScriptRoot "..\src\$_" }
 # 2.0 第四轮新增的类模块（拾取中的 SelectionChange 监听）。VBE 的 Import 只有在文件带导出头
 # （VERSION 1.0 CLASS / BEGIN / MultiUse / END）且换行为 CRLF 时才把它认成类模块，否则会静默导入成标准模块，
 # 类里的 WithEvents 随即变成编译错误——下面转换时按此处理并核对
@@ -40,7 +46,8 @@ foreach ($c in $srcClasses) { if (-not (Test-Path $c)) { throw "找不到源码:
 # VBA 按需编译，下面的冒烟自检只调用几个自检函数，别的过程里的语法错误要到测试或用户点到时才暴露；
 # 这一步挡不住所有语法错误，但挡得住脚本改写最常见的「括号多打 / 少打」（说明见 assert-vba.ps1）
 . (Join-Path $PSScriptRoot 'assert-vba.ps1')
-$vbaSources = @($srcBas, $srcTw) + @($srcRibbonModules) + @($srcClasses)
+. (Join-Path $PSScriptRoot 'add-help-form.ps1')
+$vbaSources = @($srcBas, $srcTw) + @($srcRibbonModules) + @($srcClasses) + @($srcHelpFormCode)
 foreach ($vbaSrc in $vbaSources) {
     Assert-VbaDelimiters $vbaSrc ([System.IO.File]::ReadAllText($vbaSrc, [System.Text.Encoding]::UTF8))
 }
@@ -132,6 +139,8 @@ try {
     foreach ($tmp in $tempModules) { [void]$vbproj.VBComponents.Import($tmp) }
     $twComp = $vbproj.VBComponents.Item('ThisWorkbook')
     [void]$twComp.CodeModule.AddFromString($codeTw)
+    # 帮助弹框窗体（控件布局 + 事件代码）
+    [void](Add-AttachLinkHelpForm -VBProject $vbproj -Root (Split-Path -Parent $PSScriptRoot))
 
     if (Test-Path $outXlam) { Remove-Item $outXlam -Force }
     $wb.SaveAs($outXlam, 55)   # 55 = xlOpenXMLAddIn（.xlam 格式；18 才是老式 .xla 的 xlAddIn）
@@ -145,7 +154,7 @@ try {
     $comps = $wbTest.VBProject.VBComponents
     $names = @()
     for ($i = 1; $i -le $comps.Count; $i++) { $names += $comps.Item($i).Name }
-    foreach ($need in @('AttachLink', 'AttachLinkRibbon', 'AttachLinkCellRef', 'AttachLinkPickListener', 'AttachLinkUpdate')) {
+    foreach ($need in @('AttachLink', 'AttachLinkRibbon', 'AttachLinkCellRef', 'AttachLinkPickListener', 'AttachLinkUpdate', 'AttachLinkHelp', 'frmAttachLinkHelp')) {
         if ($names -notcontains $need) { throw "产物缺少模块: $need（实际模块：$($names -join ', ')）" }
     }
     # 类模块必须是「类模块」类型（2）——被导成标准模块时 WithEvents 会编译失败，且原因很不直观
@@ -161,15 +170,19 @@ try {
     if (-not $ok) { throw '自检失败: AttachLinkCellRef_ListenerWorks 返回 False（拾取监听类无法创建或绑定）' }
     $ok = $excel.Run('AttachLinkUpdate_SelfTest')
     if (-not $ok) { throw '自检失败: AttachLinkUpdate_SelfTest 返回 False' }
+    $parse = [string]$excel.Run('AttachLinkHelp_ParseSelfTest', [string]$srcHelp)
+    if ($parse -notlike 'OK*') { throw "自检失败: AttachLinkHelp_ParseSelfTest（帮助手册解析）未通过：$parse" }
     $wbTest.Close($false)
 
-    # ---- 看门狗启动器（v1.6.3）：与 xlam 一起产出，install-elevated.ps1 把它部署为计划任务的直接动作 ----
+    Copy-Item $srcHelp (Join-Path $OutputDir 'AttachLinkHelp.html') -Force
+
+    # ---- 看门狗启动器（v1.6.3）与 .NET 看门狗（2.0 新架构默认）：与 xlam / 帮助手册一起产出 ----
     & (Join-Path $PSScriptRoot 'make-launcher.ps1') -OutputDir $OutputDir
-    # ---- .NET 看门狗（预研基础第 5 步）：切片 A 只有只读诊断；常驻模式要到切片 C 才启用 ----
     & (Join-Path $PSScriptRoot 'make-watchdog.ps1') -OutputDir $OutputDir
 
     Write-Host "构建完成: $outXlam"
-    Write-Host '自检通过: 五个模块都在、自检函数可调用（AttachLink / AttachLinkRibbon / AttachLinkCellRef / AttachLinkPickListener / AttachLinkUpdate），功能区标记已注入。'
+    Write-Host "离线帮助手册: $(Join-Path $OutputDir 'AttachLinkHelp.html')"
+    Write-Host '自检通过: 七个模块都在、自检函数可调用（AttachLink / AttachLinkRibbon / AttachLinkCellRef / AttachLinkPickListener / AttachLinkUpdate / AttachLinkHelp / frmAttachLinkHelp），功能区标记已注入。'
     Write-Host '下一步安装: powershell -ExecutionPolicy Bypass -File install.ps1'
 }
 finally {

@@ -6,8 +6,8 @@ Attribute VB_Name = "AttachLinkRibbon"
 '   · getEnabled 只做结构判定（有没有可编辑的底稿）。选区是不是单元格、底稿有没有保存、是不是网页路径，
 '     一律留给各入口原有的提示去说，功能区层不重复判断；
 '   · 「引用单元格」组的拾取开关、两行实时预览文字（内容 / 提示），转调 AttachLinkCellRef 模块；
-'   · 「更新」组（检查更新 / 归档工具更新，2026-12-08 新增）转调 AttachLinkUpdate 模块：异步启动安装器副本或打开发布页，
-'     不占用 Excel，所以这两个按钮不看有没有可编辑的底稿，始终可用。
+'   · 「关于」组（检查更新 / 使用帮助，2026-12-08 新增，2026-12-15 改名并去掉归档工具更新）转调 AttachLinkUpdate 模块：异步启动安装器副本或打开发布页，
+'     使用帮助在 Excel 内弹框显示离线手册；不占用 Excel，所以这两个按钮不看有没有可编辑的底稿，始终可用。
 ' 刷新时机：按钮可用状态由 Excel 在每个工作簿窗口建立功能区时重新询问 getEnabled；拾取中的实时预览由
 '   AttachLinkCellRef 在状态变化后调用 AttachLinkRibbon_Refresh（实测一次 Invalidate 会刷新所有窗口）。
 '   本模块不监听「切换工作簿」这类应用程序级事件——那类事件的处理过程一执行，Excel 就会把宿主的
@@ -35,7 +35,7 @@ Private Const ID_CELLREF_PICK As String = "AttachLink.CellRef.Pick"
 Private Const ID_CELLREF_CONTENT As String = "AttachLink.CellRef.Content"
 Private Const ID_CELLREF_TIP As String = "AttachLink.CellRef.Tip"
 Private Const ID_UPDATE_CHECK As String = "AttachLink.Update.Check"
-Private Const ID_UPDATE_REFILING As String = "AttachLink.Update.Refiling"
+Private Const ID_UPDATE_HELP As String = "AttachLink.Update.Help"
 Private Const MSG_NO_BOOK As String = "当前没有可编辑的底稿。请先打开或新建一份工作簿。"
 
 ' onLoad 传进来的 IRibbonUI（晚绑定）。隐藏实例里功能区不加载，保持 Nothing，Refresh 自动变成空操作。
@@ -69,8 +69,8 @@ Public Sub AttachLinkRibbon_OnAction(ByVal control As Object)
             AttachLinkCellRef_OpenSource
         Case ID_UPDATE_CHECK
             AttachLinkUpdate_CheckUpdate
-        Case ID_UPDATE_REFILING
-            AttachLinkUpdate_OpenRefiling
+        Case ID_UPDATE_HELP
+            AttachLinkUpdate_OpenHelp
         Case Else
             ' 未知 id：忽略
     End Select
@@ -95,7 +95,7 @@ End Sub
 
 'getEnabled（ByRef 回填）。只做结构判定：有可编辑的底稿才可用。
 '「打开源工作簿」只在拾取进行中可用（状态变化时 AttachLinkCellRef 会主动 Refresh）。
-'「更新」组的两个按钮始终可用（不依赖工作簿：它们只启动安装器或打开发布页）。
+'「关于」组的两个按钮始终可用（不依赖工作簿：它们只启动安装器或弹出帮助手册）。
 Public Sub AttachLinkRibbon_GetEnabled(ByVal control As Object, ByRef enabled As Variant)
     Dim id As String, ok As Boolean
     On Error Resume Next
@@ -103,7 +103,7 @@ Public Sub AttachLinkRibbon_GetEnabled(ByVal control As Object, ByRef enabled As
     id = ""
     If Not control Is Nothing Then id = control.Id
     Select Case id
-        Case ID_UPDATE_CHECK, ID_UPDATE_REFILING
+        Case ID_UPDATE_CHECK, ID_UPDATE_HELP
             enabled = True
         Case ID_CELLREF_OPEN
             ok = AttachLinkRibbon_IsEditable(ActiveWorkbook)

@@ -1,37 +1,84 @@
-﻿# run-elevated.ps1 —— 提权桥：以管理员运行目标脚本，日志与退出码回传
-# 由 AttachLinkSetup.exe 调用：run-elevated.ps1 <target-script-relative-path> [args]
-# 机制：UAC 启动 powershell -File elevated-capture.ps1（参数经引号拼接的单一参数行
-#       传递，规避 Start-Process 多元素拼接对 -Command 管道/重定向的静默破坏）
-# 输出：UAC 取消返回 1223；成功返回目标退出码，并把目标输出原样转发
+﻿# run-elevated.ps1 —— 提权桥（固定操作 + 结构化请求，不是通用提权器）
+# 用法: powershell -File run-elevated.ps1 -Operation InstallMachine|UninstallMachine -RequestPath <request.json> -OperationId <id>
+# 只允许 InstallMachine / UninstallMachine 两个操作；请求文件由安装器写在当前用户 %TEMP%\AttachLinkReq-* 下。
+# 退出码：0 = 提权进程成功；1223 = 用户取消 UAC；4 = 请求/桥接失败或提权进程无法启动。
 param(
-    [Parameter(Mandatory = $true)][string]$Target
+    [Parameter(Mandatory = $true)][ValidateSet('InstallMachine', 'UninstallMachine')][string]$Operation,
+    [Parameter(Mandatory = $true)][string]$RequestPath,
+    [Parameter(Mandatory = $true)][string]$OperationId
 )
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
-$parts = $Target.Split(' ', 2)
-$scriptRel = $parts[0]
-$scriptArgs = if ($parts.Count -gt 1) { $parts[1] } else { '' }
-$scriptPath = Join-Path $PSScriptRoot $scriptRel
-if (-not (Test-Path $scriptPath)) { Write-Output "run-elevated: 找不到 $scriptPath"; exit 4 }
+function Quote-Arg([string]$Value) {
+    return '"' + ($Value -replace '"', '\"') + '"'
+}
+
+if ($OperationId -notmatch '^[A-Za-z0-9_-]{1,80}$') {
+    Write-Output 'run-elevated: OperationId 不合法'
+    exit 4
+}
+
+$tempRoot = ''
+try { $tempRoot = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') } catch { $tempRoot = '' }
+$reqFull = ''
+try { $reqFull = [IO.Path]::GetFullPath($RequestPath) } catch { $reqFull = '' }
+if (-not $tempRoot -or -not $reqFull -or
+    -not $reqFull.StartsWith($tempRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    Write-Output 'run-elevated: 请求文件不在当前用户的临时目录内'
+    exit 4
+}
+if (-not (Test-Path -LiteralPath $reqFull -PathType Leaf)) {
+    Write-Output "run-elevated: 找不到请求文件 $reqFull"
+    exit 4
+}
+if ((Split-Path -Leaf (Split-Path -Parent $reqFull)) -notlike 'AttachLinkReq-*') {
+    Write-Output 'run-elevated: 请求文件不在本次安装器创建的请求目录内'
+    exit 4
+}
+try {
+    $req = Get-Content -Raw -Encoding UTF8 -LiteralPath $reqFull | ConvertFrom-Json -ErrorAction Stop
+} catch {
+    Write-Output "run-elevated: 请求文件无法解析 - $($_.Exception.Message)"
+    exit 4
+}
+if ([string]$req.operation -ne $Operation -or [string]$req.operation_id -ne $OperationId) {
+    Write-Output 'run-elevated: 请求文件的操作或操作 ID 与命令行不一致'
+    exit 4
+}
 
 $capture = Join-Path $PSScriptRoot 'elevated-capture.ps1'
-if (-not (Test-Path $capture)) { Write-Output "run-elevated: 找不到 $capture"; exit 4 }
-
-$log = Join-Path $env:TEMP 'AttachLinkSetup_elevated.log'
-Remove-Item $log -Force -ErrorAction SilentlyContinue
-
-# 单一参数行 + 内嵌引号：完全掌控传给提权进程的命令行
-$argLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Target "{1}" -TargetArgs "{2}" -Log "{3}"' -f $capture, $scriptPath, $scriptArgs, $log
-try {
-    $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $argLine
-} catch {
-    Write-Output "run-elevated: UAC 被取消或启动失败 - $($_.Exception.Message)"
-    exit 1223
+if (-not (Test-Path -LiteralPath $capture)) {
+    Write-Output "run-elevated: 找不到 $capture"
+    exit 4
 }
-if (Test-Path $log) {
-    Get-Content $log -Encoding UTF8 | ForEach-Object { Write-Output $_ }
-    Remove-Item $log -Force -ErrorAction SilentlyContinue
+$psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+if (-not (Test-Path -LiteralPath $psExe)) {
+    Write-Output "run-elevated: 找不到系统 Windows PowerShell 5.1：$psExe"
+    exit 4
+}
+
+$log = Join-Path $tempRoot ("AttachLinkSetup_elevated_" + $OperationId + ".log")
+Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+$argLine = ('-NoProfile -ExecutionPolicy Bypass -File {0} -Operation {1} -RequestPath {2} -Log {3} -OperationId {4}' -f `
+        (Quote-Arg $capture), $Operation, (Quote-Arg $reqFull), (Quote-Arg $log), $OperationId)
+try {
+    $p = Start-Process -FilePath $psExe -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $argLine
+} catch {
+    $native = 0
+    try { $native = [int]$_.Exception.NativeErrorCode } catch {}
+    $msg = ''
+    try { $msg = [string]$_.Exception.Message } catch {}
+    if ($native -eq 1223 -or $msg -match 'canceled by the user|cancelled by the user|被用户取消') {
+        Write-Output 'run-elevated: UAC 被用户取消'
+        exit 1223
+    }
+    Write-Output ("run-elevated: 提权进程无法启动 - " + $msg)
+    exit 4
+}
+if (Test-Path -LiteralPath $log) {
+    Get-Content -LiteralPath $log -Encoding UTF8 | ForEach-Object { Write-Output $_ }
+    Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
 } else {
     Write-Output "run-elevated: 提权进程已运行（退出码 $($p.ExitCode)）但未产生日志"
 }

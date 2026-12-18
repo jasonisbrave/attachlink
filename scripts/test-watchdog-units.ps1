@@ -1034,6 +1034,10 @@ Check (-not (Test-WatchdogCommandLine 'powershell.exe' '')) 'F2-7 脚本宿主�
 Check (-not (Test-WatchdogCommandLine '' $wdPs)) 'F2-7 进程名为空 → 不是'
 Check (-not (Test-WatchdogCommandLine 'excel.exe' 'excel.exe "C:\Program Files\AttachLink\AttachLink.xlam"')) 'F2-7 脚本宿主判定：其它程序名（excel.exe）即使带着部署目录 → 不是'
 Check (-not (Test-WatchdogCommandLine 'cmd.exe' 'cmd.exe /c dir "C:\Program Files\AttachLink\watchdog.ps1"')) 'F2-7 脚本宿主判定：cmd.exe 不在脚本宿主之列 → 不是'
+Check (Test-WatchdogCommandLine 'AttachLink.Watchdog.exe' '' 'C:\Program Files\AttachLink\AttachLink.Watchdog.exe' 'C:\Program Files\AttachLink') 'F2-7 路径判定：部署目录下的看门狗完整路径 → 是'
+Check (-not (Test-WatchdogCommandLine 'AttachLink.Watchdog.exe' '' 'D:\Elsewhere\AttachLink.Watchdog.exe' 'C:\Program Files\AttachLink')) 'F2-7 路径判定：其它目录的同名看门狗 → 不是'
+Check (-not (Test-WatchdogCommandLine 'AttachLink.WatchdogLauncher.exe' '' '' 'C:\Program Files\AttachLink')) 'F2-7 路径判定：有 ExpectedDir 但读不到映像路径 → 不是'
+Check (Test-WatchdogCommandLine 'AttachLink.WatchdogLauncher.exe' '' 'c:\program files\ATTACHLINK\AttachLink.WatchdogLauncher.exe' 'C:\Program Files\AttachLink') 'F2-7 路径判定：大小写不敏感 → 是'
 # 2026-12-08 oracle T1：powershell.exe 分支要求脚本路径紧跟在 -File（含缩写、大小写不敏感）之后——
 # 只是「读脚本内容」的 powershell -Command 同名进程不再被当成看门狗强杀。
 Check (Test-WatchdogCommandLine 'powershell.exe' 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\PROGRA~1\AttachLink\watchdog.ps1 -XlamPath x') 'F2-7 -File 锚定：不带引号的 8.3 短路径 → 是'
@@ -1477,35 +1481,80 @@ if ($deployedDiffers) {
 #   的 ParentAllowlist=（/uninstall-elevated 实机复现：看门狗从此不附着任何 Excel）。
 '=== F2-8. 提权传参（elevated-capture.ps1）与 watchdog.conf 自愈（install-elevated.ps1）==='
 $f28 = Join-Path $env:TEMP ('opencode\wdunits-f28-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Force -Path $f28 | Out-Null
-$probe = Join-Path $f28 'probe.ps1'
-# 探针：与 install-elevated.ps1 相同形状的参数块；打印实际绑定到的值后 exit 7（顺带验证退出码透传）
+New-Item -ItemType Directory -Force -Path (Join-Path $f28 'build') | Out-Null
+$capPath = Join-Path $repo 'packaging\elevated-capture.ps1'
+$capCopy = Join-Path $f28 'elevated-capture.ps1'
+Copy-Item -LiteralPath $capPath -Destination $capCopy -Force
+$probe = Join-Path $f28 'build\install-elevated.ps1'
+# 固定目标探针：只接受结构化请求参数；打印实际收到的操作后 exit 7（验证退出码透传）
 Set-Content -Path $probe -Encoding UTF8 -Value @(
-    'param([switch]$Uninstall, [string]$WatchdogParentFilter = '''', [switch]$ClearWatchdogParentFilter)',
-    '"PROBE Uninstall=$Uninstall Filter=[$WatchdogParentFilter] Clear=$ClearWatchdogParentFilter"',
+    'param([string]$Operation = '''', [string]$RequestPath = '''', [string]$OperationId = '''')',
+    '"PROBE Operation=$Operation RequestPath=$RequestPath OperationId=$OperationId"',
     'exit 7'
 )
-$capPath = Join-Path $repo 'packaging\elevated-capture.ps1'
+$f28req = Join-Path $f28 'request.json'
+'{"schema":1,"operation":"InstallMachine","operation_id":"op-test"}' | Set-Content -Path $f28req -Encoding UTF8
 $f28log = Join-Path $f28 'cap1.log'
-& powershell -NoProfile -ExecutionPolicy Bypass -File $capPath -Target $probe -TargetArgs '-Uninstall' -Log $f28log | Out-Null
-Check ($LASTEXITCODE -eq 7) ('F2-8 传参：-TargetArgs "-Uninstall" → 探针 exit 7 透传；实际 ' + $LASTEXITCODE)
+& powershell -NoProfile -ExecutionPolicy Bypass -File $capCopy -Operation InstallMachine -RequestPath $f28req -Log $f28log -OperationId 'op-test' | Out-Null
+Check ($LASTEXITCODE -eq 7) ('F2-8 固定操作：InstallMachine → 固定探针 exit 7 透传；实际 ' + $LASTEXITCODE)
 $f28text = @(Get-Content $f28log -ErrorAction SilentlyContinue) -join "`n"
-Check ($f28text.Contains('PROBE Uninstall=True Filter=[] Clear=False')) ('F2-8 传参：-Uninstall 按开关绑定（不再落进 Filter）、另两个保持默认；日志=' + ($f28text -replace "`n", ' | '))
+Check ($f28text.Contains('PROBE Operation=InstallMachine') -and $f28text.Contains('op-test')) ('F2-8 固定操作：只把操作/请求/操作 ID 传给固定目标；日志=' + ($f28text -replace "`n", ' | '))
 $f28log2 = Join-Path $f28 'cap2.log'
-& powershell -NoProfile -ExecutionPolicy Bypass -File $capPath -Target $probe -Log $f28log2 | Out-Null
-Check ($LASTEXITCODE -eq 7) ('F2-8 传参：无参数 → 行为与以前一致，退出码仍透传；实际 ' + $LASTEXITCODE)
+& powershell -NoProfile -ExecutionPolicy Bypass -File $capCopy -Operation UninstallMachine -RequestPath $f28req -Log $f28log2 -OperationId 'op-test2' | Out-Null
 $f28text2 = @(Get-Content $f28log2 -ErrorAction SilentlyContinue) -join "`n"
-Check ($f28text2.Contains('PROBE Uninstall=False Filter=[] Clear=False')) 'F2-8 传参：无参数 → 三个值都是默认（原有行为不变）'
+Check ($LASTEXITCODE -eq 7 -and $f28text2.Contains('PROBE Operation=UninstallMachine') -and $f28text2.Contains('op-test2')) 'F2-8 固定操作：UninstallMachine 同样透传'
+$capSrc = Get-Content -Raw -Encoding UTF8 -LiteralPath $capPath
+Check ($capSrc -notmatch '\[string\]\$Target' -and $capSrc -notmatch 'param\([^\)]*TargetArgs' -and $capSrc -notmatch 'Start-Process') 'F2-8 固定操作：elevated-capture.ps1 不再有任意 Target / TargetArgs 参数'
+$runSrc = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $repo 'packaging\run-elevated.ps1')
+Check ($runSrc -notmatch '\[string\]\$Target' -and $runSrc -match "ValidateSet\('InstallMachine', 'UninstallMachine'\)") 'F2-8 固定操作：run-elevated.ps1 只允许白名单里的两个操作'
+Remove-Item -LiteralPath $probe -Force
 $f28log3 = Join-Path $f28 'cap3.log'
-& powershell -NoProfile -ExecutionPolicy Bypass -File $capPath -Target $probe -TargetArgs '-Uninstall -WatchdogParentFilter sjp7.exe -ClearWatchdogParentFilter' -Log $f28log3 | Out-Null
+& powershell -NoProfile -ExecutionPolicy Bypass -File $capCopy -Operation InstallMachine -RequestPath $f28req -Log $f28log3 -OperationId 'op-test3' | Out-Null
 $f28text3 = @(Get-Content $f28log3 -ErrorAction SilentlyContinue) -join "`n"
-Check ($f28text3.Contains('PROBE Uninstall=True Filter=[sjp7.exe] Clear=True')) ('F2-8 传参：开关 + 带值参数混用各归各位；日志=' + ($f28text3 -replace "`n", ' | '))
-$f28log4 = Join-Path $f28 'cap4.log'
-& powershell -NoProfile -ExecutionPolicy Bypass -File $capPath -Target $probe -TargetArgs '-WatchdogParentFilter \"a b.exe\"' -Log $f28log4 | Out-Null
-$f28text4 = @(Get-Content $f28log4 -ErrorAction SilentlyContinue) -join "`n"
-Check ($LASTEXITCODE -ne 0) ('F2-8 传参：带空格的引号值 → 报错退出非 0；实际 ' + $LASTEXITCODE)
-Check ($f28text4.Contains('[异常]') -and $f28text4.Contains('不支持这种写法')) ('F2-8 传参：带空格的引号值 → 日志有 [异常] 与说明；日志=' + ($f28text4 -replace "`n", ' | '))
-Check (-not $f28text4.Contains('PROBE')) 'F2-8 传参：带空格的引号值 → 探针没被调用（日志无 PROBE 行）'
+Check ($LASTEXITCODE -ne 0) ('F2-8 固定操作：固定目标缺失 → 退出非 0；实际 ' + $LASTEXITCODE)
+Check ($f28text3.Contains('未找到固定的机器级安装脚本')) ('F2-8 固定操作：固定目标缺失时日志有明确说明；日志=' + ($f28text3 -replace "`n", ' | '))
+
+# Test-InstallRequest：操作白名单、payload 根目录、文件哈希、版本都必须重新校验
+$f28reqText = Get-FunctionsText $elevPath @('Get-Sha256', 'Test-InstallRequest')
+Check ($f28reqText.Contains('function Test-InstallRequest')) 'F2-8 请求校验：取到 Test-InstallRequest'
+. ([scriptblock]::Create($f28reqText))
+$f28root = Join-Path $f28 'payload'
+$f28dist = Join-Path $f28root 'dist'
+$f28scripts = Join-Path $f28root 'scripts'
+New-Item -ItemType Directory -Force -Path $f28dist, $f28scripts | Out-Null
+foreach ($n in 'AttachLink.xlam', 'AttachLinkHelp.html', 'AttachLink.WatchdogLauncher.exe', 'AttachLink.Watchdog.exe') {
+    Set-Content -LiteralPath (Join-Path $f28dist $n) -Value ('payload-' + $n) -Encoding ASCII
+}
+Set-Content -LiteralPath (Join-Path $f28scripts 'watchdog.ps1') -Value 'payload-watchdog' -Encoding ASCII
+Set-Content -LiteralPath (Join-Path $f28root 'VERSION.txt') -Value '2.0.0' -Encoding ASCII
+$f28files = @()
+foreach ($rel in @('dist\AttachLink.xlam', 'dist\AttachLinkHelp.html', 'scripts\watchdog.ps1', 'dist\AttachLink.WatchdogLauncher.exe', 'dist\AttachLink.Watchdog.exe')) {
+    $full = Join-Path $f28root $rel
+    $f28files += [pscustomobject]@{ path = $rel; sha256 = (Get-Sha256 $full) }
+}
+$f28good = [pscustomobject]@{
+    schema = 1; operation = 'InstallMachine'; operation_id = 'op-test'; package_version = '2.0.0'
+    payload_dir = $f28root; files = $f28files
+}
+$r = Test-InstallRequest $f28good $f28root 'InstallMachine' 'op-test'
+Check ($r.Ok) ('F2-8 请求校验：合法请求通过；实际 ' + $r.Detail)
+$r = Test-InstallRequest $f28good $f28root 'UninstallMachine' 'op-test'
+Check (-not $r.Ok -and $r.Detail.Contains('操作不一致')) 'F2-8 请求校验：操作不匹配 → 拒绝'
+$badOp = [pscustomobject]@{ schema = 1; operation = 'RunAnything'; operation_id = 'op-test'; package_version = '2.0.0'; payload_dir = $f28root; files = $f28files }
+$r = Test-InstallRequest $badOp $f28root '' 'op-test'
+Check (-not $r.Ok -and $r.Detail.Contains('未知操作')) 'F2-8 请求校验：未知操作 → 拒绝'
+$badRoot = [pscustomobject]@{ schema = 1; operation = 'InstallMachine'; operation_id = 'op-test'; package_version = '2.0.0'; payload_dir = ($f28root + '-other'); files = $f28files }
+$r = Test-InstallRequest $badRoot $f28root 'InstallMachine' 'op-test'
+Check (-not $r.Ok -and $r.Detail.Contains('payload_dir')) 'F2-8 请求校验：payload 根目录不一致 → 拒绝'
+$badHash = [pscustomobject]@{ schema = 1; operation = 'InstallMachine'; operation_id = 'op-test'; package_version = '2.0.0'; payload_dir = $f28root; files = @($f28files | ForEach-Object { if ($_.path -eq 'dist\AttachLink.xlam') { [pscustomobject]@{ path = $_.path; sha256 = ('0' * 64) } } else { $_ } }) }
+$r = Test-InstallRequest $badHash $f28root 'InstallMachine' 'op-test'
+Check (-not $r.Ok -and $r.Detail.Contains('载荷哈希不符')) 'F2-8 请求校验：文件哈希不符 → 拒绝'
+$badVer = [pscustomobject]@{ schema = 1; operation = 'InstallMachine'; operation_id = 'op-test'; package_version = '9.9.9'; payload_dir = $f28root; files = $f28files }
+$r = Test-InstallRequest $badVer $f28root 'InstallMachine' 'op-test'
+Check (-not $r.Ok -and $r.Detail.Contains('版本不一致')) 'F2-8 请求校验：版本不一致 → 拒绝'
+$badPath = [pscustomobject]@{ schema = 1; operation = 'InstallMachine'; operation_id = 'op-test'; package_version = '2.0.0'; payload_dir = $f28root; files = @($f28files | Where-Object { $_.path -ne 'dist\AttachLink.xlam' } | ForEach-Object { $_ }) + @([pscustomobject]@{ path = '..\evil.exe'; sha256 = ('0' * 64) }) }
+$r = Test-InstallRequest $badPath $f28root 'InstallMachine' 'op-test'
+Check (-not $r.Ok -and ($r.Detail.Contains('不允许的文件') -or $r.Detail.Contains('非法相对路径'))) 'F2-8 请求校验：越界/未知文件路径 → 拒绝'
 
 # 自愈函数：从 install-elevated.ps1 取出 Repair-WatchdogParentFilter 文本，点源载入后用临时 conf 实测
 $f28repairText = Get-FunctionsText $elevPath @('Repair-WatchdogParentFilter')

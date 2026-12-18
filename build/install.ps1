@@ -98,6 +98,8 @@ if ($ProbeHost) {
 $addInsDir = Join-Path $env:APPDATA 'Microsoft\AddIns'
 $distXlam  = Join-Path $PSScriptRoot '..\dist\AttachLink.xlam'
 $destXlam  = Join-Path $addInsDir 'AttachLink.xlam'
+$distHelp  = Join-Path $PSScriptRoot '..\dist\AttachLinkHelp.html'
+$destHelp  = Join-Path $addInsDir 'AttachLinkHelp.html'
 $legacySub = Join-Path $addInsDir 'AttachLink'          # 早期实验遗留的子目录（存在则清理）
 
 # ---- 探测 Office 主版本 ----
@@ -594,6 +596,7 @@ function Get-DisabledItemsHint {
     return ''
 }
 function Get-UninstallResidue([bool]$ListCleaned, [string]$XlamPath = $destXlam, [string]$LegacyDir = $legacySub,
+    [string]$HelpPath = $destHelp,
     [string]$HiveRoot = 'HKCU:\Software\Microsoft\Office', [string[]]$OfficeVers = $officeVersions,
     [string[]]$ComShimKeys = @(
         'HKCU:\Software\Microsoft\Office\Excel\Addins\AttachLinkShim.Connect',
@@ -608,6 +611,9 @@ function Get-UninstallResidue([bool]$ListCleaned, [string]$XlamPath = $destXlam,
     $residue = @()
     if (Test-Path -LiteralPath $XlamPath) {
         $residue += "加载项副本：$XlamPath（文件未能删除，可能被 Excel / WPS 表格或其它程序占用；处置：关闭全部 Excel 后重新运行卸载）"
+    }
+    if ($HelpPath -and (Test-Path -LiteralPath $HelpPath)) {
+        $residue += "帮助手册：$HelpPath（文件未能删除；处置：关闭可能打开它的程序后重新运行卸载，或手动删除该文件）"
     }
     if (Test-Path -LiteralPath $LegacyDir) {
         $residue += "旧子目录：$LegacyDir（目录未能删除；处置：关闭全部 Excel 后重新运行卸载，仍失败请手动删除该目录）"
@@ -643,11 +649,14 @@ function Get-UninstallResidue([bool]$ListCleaned, [string]$XlamPath = $destXlam,
 
 if (-not $Uninstall) {
     if (-not (Test-Path $distXlam)) { throw "未找到 $distXlam ，请先运行 build.ps1 构建。" }
+    if (-not (Test-Path $distHelp)) { throw "未找到 $distHelp ，请先运行 build.ps1 构建。" }
 
     New-Item -ItemType Directory -Force -Path $addInsDir | Out-Null
     try {
         Copy-Item $distXlam $destXlam -Force
+        Copy-Item $distHelp $destHelp -Force
         Unblock-File $destXlam -ErrorAction SilentlyContinue   # 清除下载标记（MOTW），防止宏被静默拦截
+        Unblock-File $destHelp -ErrorAction SilentlyContinue
     } catch {
         # 占用方诊断：Excel 与 WPS 共存时，只有在 WPS 的加载项列表里启用过 AttachLink（或手动打开过）
         # 的电脑上，WPS 表格才会加载库目录副本并占用文件；WPS 启动本身不加载它
@@ -818,6 +827,9 @@ else {
             catch { Start-Sleep -Milliseconds 800; $n++ }
         }
     }
+    if (Test-Path -LiteralPath $destHelp) {
+        try { Remove-Item -LiteralPath $destHelp -Force -ErrorAction Stop } catch {}
+    }
     Remove-Item $legacySub -Recurse -Force -ErrorAction SilentlyContinue
     # 受信任位置：遍历全部 Office 版本、两处可能写过的路径，逐个删、逐个核验（核验见 Get-UninstallResidue）
     foreach ($v in $officeVersions) {
@@ -847,6 +859,6 @@ else {
         Write-Host '卸载完成（文件与注册表其余清理已执行且核验无残留），但加载项列表（OPEN / Add-in Manager）登记未能完全清理（见上方警告）。'
         exit 9
     }
-    Write-Host '卸载完成（含加载项列表 OPEN/OPENn 残留清理、序列重排与 Add-in Manager 登记清理，副本 / 受信任位置 / 旧引导器残留均已核验清除）。'
+    Write-Host '卸载完成（含加载项列表 OPEN/OPENn 残留清理、序列重排与 Add-in Manager 登记清理，副本 / 帮助手册 / 受信任位置 / 旧引导器残留均已核验清除）。'
     Write-Host '若曾在其他路径手动加载过本加载项副本，可在 Excel「选项-加载项-管理: Excel 加载项-转到」中手动移除。'
 }

@@ -119,8 +119,8 @@ function Wait-Exit([uint32]$ProcId, [int]$Seconds) {
 # 回调类属性：这些属性的值都是 VBA 过程名
 $callbackAttrs = @('onLoad', 'onAction', 'getEnabled', 'getVisible', 'getLabel', 'getScreentip', 'getSupertip', 'getKeytip', 'getDescription', 'getImage', 'getPressed', 'getText', 'getTextHeight', 'onChange', 'getItemCount', 'getItemID', 'getItemLabel', 'getItemImage', 'getSelectedItemID', 'getSelectedItemIndex')
 # 本机真实功能区里验证过能显示的内置图标（2026-12-04 实测，Excel 16.0.20625；Refresh / Archive 是 2026-12-07 第八轮探针实测；
-# 其余未验证的名字不要用：不存在的 imageMso 不报错，只是不显示图标）
-$imageMsoOk = @('AttachFile', 'AttachMenu', 'AttachItem', 'Archive', 'AutoSum', 'BookmarkInsert', 'BibliographyInsert', 'CaptionInsert', 'ChartInsert', 'ContactPictureMenu', 'CreateReport', 'CrossReferenceInsert', 'DataRefreshAll', 'Refresh', 'RefreshAll', 'DrawingCanvasInsert', 'ExcelSpreadsheetInsert', 'FieldInsert', 'FileNew', 'FileOpen', 'OpenFolder', 'Folder', 'NewFolder', 'FileProperties', 'FileSave', 'FileSaveAs', 'FileSendAsAttachment', 'FindNext', 'FilterBySelection', 'FormatPainter', 'FunctionWizard', 'GoTo', 'HyperlinkEdit', 'HyperlinkInsert', 'HyperlinkOpen', 'HyperlinkRemove', 'Import', 'ImportExcel', 'ExportExcel', 'ModuleInsert', 'MoveToFolder', 'NameCreateFromSelection', 'NameDefine', 'OrganizationChartInsert', 'Paste', 'PasteAsPicture', 'PasteFormulas', 'PasteValues', 'PasteValuesAndSourceFormatting', 'PivotTableInsert', 'PrintPreviewAndPrint', 'RefreshStatus', 'Rename', 'ReviewShareWorkbook', 'SelectCell', 'SheetInsert', 'SymbolInsert', 'TableInsert', 'TableInsertDialog', 'TableSelect', 'TableDeleteRows', 'TextBoxInsert', 'ZoomIn', 'AnimationCustom')
+# Help 是 2026-12-15 「使用帮助」新增图标；其余未验证的名字不要用：不存在的 imageMso 不报错，只是不显示图标）
+$imageMsoOk = @('AttachFile', 'AttachMenu', 'AttachItem', 'Archive', 'Help', 'AutoSum', 'BookmarkInsert', 'BibliographyInsert', 'CaptionInsert', 'ChartInsert', 'ContactPictureMenu', 'CreateReport', 'CrossReferenceInsert', 'DataRefreshAll', 'Refresh', 'RefreshAll', 'DrawingCanvasInsert', 'ExcelSpreadsheetInsert', 'FieldInsert', 'FileNew', 'FileOpen', 'OpenFolder', 'Folder', 'NewFolder', 'FileProperties', 'FileSave', 'FileSaveAs', 'FileSendAsAttachment', 'FindNext', 'FilterBySelection', 'FormatPainter', 'FunctionWizard', 'GoTo', 'HyperlinkEdit', 'HyperlinkInsert', 'HyperlinkOpen', 'HyperlinkRemove', 'Import', 'ImportExcel', 'ExportExcel', 'ModuleInsert', 'MoveToFolder', 'NameCreateFromSelection', 'NameDefine', 'OrganizationChartInsert', 'Paste', 'PasteAsPicture', 'PasteFormulas', 'PasteValues', 'PasteValuesAndSourceFormatting', 'PivotTableInsert', 'PrintPreviewAndPrint', 'RefreshStatus', 'Rename', 'ReviewShareWorkbook', 'SelectCell', 'SheetInsert', 'SymbolInsert', 'TableInsert', 'TableInsertDialog', 'TableSelect', 'TableDeleteRows', 'TextBoxInsert', 'ZoomIn', 'AnimationCustom')
 # 本机实测的内置选项卡 KeyTip（按 Alt 后的标签；自定义选项卡的 KeyTip 不能与之重复）
 $builtinTabKeytips = @('F', 'H', 'N', 'JI', 'P', 'M', 'A', 'R', 'W', 'U', 'X', 'Y1', 'Y2', 'Y3', 'Y4', 'ZC', 'ZS', 'ZR', 'B', 'Q')
 # 真机看过、折行不断词的大按钮文案（宽度 5 / 6 等；改大按钮文案 = 先看真机效果再更新这里）
@@ -129,7 +129,7 @@ $largeLabelOk = @('拾取单元格', '打开源工作簿')
 # 功能区（顺序即从左到右；用户 2026-12-04 定稿两块，2026-12-07 确认不再增减；2026-12-08 第八轮按用户要求在最右加第三块「更新」；
 # 2026-12-10 按用户反馈重排：文件夹引用改名「附件（文件夹）链接」并与「附件链接」同组，底稿引用并入「拾取」那组、组名改「引用」）：
 # 「引用」里底稿引用之后一条分隔线右侧是两行实时预览
-$groupLabels = @('附件链接', '引用', '更新')
+$groupLabels = @('附件链接', '引用', '关于')
 
 # ---------------------------------------------------------------------
 # 0. 静态断言
@@ -186,7 +186,7 @@ if ($null -ne $srcText) {
 
         # ---- 控件 ----
         $buttons = @($nodes | Where-Object { $_.LocalName -eq 'button' -or $_.LocalName -eq 'toggleButton' })
-        Check ($buttons.Count -eq 9) "按钮恰好 9 个：附件链接组 3 个（附件链接 / 附件（文件夹）链接 / 重命名）+ 引用组 4 个（底稿引用 / 拾取单元格 / 打开源工作簿 / 插入引用）+ 检查更新 / 归档工具更新（实际 $($buttons.Count)）"
+        Check ($buttons.Count -eq 9) "按钮恰好 9 个：附件链接组 3 个（附件链接 / 附件（文件夹）链接 / 重命名）+ 引用组 4 个（底稿引用 / 拾取单元格 / 打开源工作簿 / 插入引用）+ 检查更新 / 使用帮助（实际 $($buttons.Count)）"
         foreach ($b in $buttons) {
             $label = [string]$b.GetAttribute('label'); $bid = [string]$b.GetAttribute('id')
             $hasLabel = (-not [string]::IsNullOrWhiteSpace($label)) -or $b.HasAttribute('getLabel')
@@ -212,7 +212,7 @@ if ($null -ne $srcText) {
             Check ($cellText -match '再点本按钮结束拾取') '正文写明怎么结束拾取（再点本按钮）'
         }
         $groups = @($sx.customUI.ribbon.tabs.tab | ForEach-Object { $_.group })
-        Check ($groups.Count -eq 3) "恰好三块功能区（附件链接 / 引用 / 更新；实际 $($groups.Count)）"
+        Check ($groups.Count -eq 3) "恰好三块功能区（附件链接 / 引用 / 关于；实际 $($groups.Count)）"
         $gl2 = @($groups | ForEach-Object { [string]$_.GetAttribute('label') })
         Check (($gl2 -join '|') -eq ($groupLabels -join '|')) ("功能区名称与顺序：{0}" -f ($gl2 -join ' → '))
 
@@ -273,11 +273,10 @@ if ($null -ne $srcText) {
             Check ((Get-NextElement $boxes[0]) -eq $null) '实时预览是「引用」里的最后一样东西（后面没有文字说明块）'
         }
         Check ($srcText -notmatch 'AttachLink\.Group\.Help|AttachLink\.Box\.Help|AttachLink\.Help\.|使用说明') '标记里没有「使用说明」文字块（2026-12-07 用户定稿：操作说明写在按钮的悬停提示里）'
-        # 「归档」二字只允许出现在「归档工具更新」这一个入口上（用户 2026-12-07 要求 2.0 提供归档工具更新的入口；它只打开发布页）；
-        # 归档本身仍不在 AttachLink 里
+        # 「归档 / Re-Filing」只允许出现在「使用帮助」的提示里（帮助手册含 Re-Filing 说明）；归档本身仍不在 AttachLink 里
         $archiveNodes = @($nodes | Where-Object { ([string]$_.GetAttribute('label') + ' ' + [string]$_.GetAttribute('screentip') + ' ' + [string]$_.GetAttribute('supertip')) -match '归档|Re-Filing' })
         $archiveIds = @($archiveNodes | ForEach-Object { [string]$_.GetAttribute('id') })
-        Check (($archiveIds -join '|') -eq 'AttachLink.Update.Refiling') ("提到归档 / Re-Filing 的控件只有「归档工具更新」一个（实际：{0}）" -f ($archiveIds -join '、'))
+        Check (($archiveIds -join '|') -eq 'AttachLink.Update.Help') ("提到归档 / Re-Filing 的控件只有「使用帮助」（帮助手册介绍 Re-Filing；实际：{0}）" -f ($archiveIds -join '、'))
         $allNames = (@($nodes | ForEach-Object { [string]$_.GetAttribute('onAction') + ' ' + [string]$_.GetAttribute('label') + ' ' + [string]$_.GetAttribute('id') }) -join ' ')
         Check ($allNames -notmatch 'Archive|Re-Filing') '控件的 id / 标签 / 回调名里没有归档启动或 Re-Filing（归档不由 AttachLink 执行）'
         Check ($srcText -notmatch 'AttachLink\.CellRef\.(Preview|Refresh)') '没有单独的「预览 / 刷新预览」按钮'
@@ -352,27 +351,27 @@ if ($null -ne $srcText) {
         Check ($pickSupertip.Contains('「插入引用」')) '「拾取单元格」正文提到的下一步按钮「插入引用」与界面文字一字不差'
         $crossTip = [string]$tipById['AttachLink.InsertCrossRef']
         Check (($crossTip -match '底稿') -and ($crossTip -match '工作表')) '「底稿引用」悬停提示：选另一份底稿和工作表'
-        # ---- 第三块「更新」（2026-12-08 第八轮，用户要求）：两个小按钮；检查更新不占着 Excel，归档工具更新只打开发布页 ----
+        # ---- 第三块「关于」（原「更新」，2026-12-15 按要求改名并去掉归档工具更新）：两个小按钮；检查更新不占着 Excel，使用帮助弹框显示离线手册 ----
         $updateBas = Join-Path $repo 'src\AttachLinkUpdate.bas'
         Check (Test-Path $updateBas) '更新入口模块存在：src\AttachLinkUpdate.bas'
         $updText = ''; if (Test-Path $updateBas) { $updText = Read-Text $updateBas }
         $updGroup = @($groups | Where-Object { [string]$_.GetAttribute('id') -eq 'AttachLink.Group.Update' })
-        Check ($updGroup.Count -eq 1) '有且只有一个「更新」组（id = AttachLink.Group.Update）'
+        Check ($updGroup.Count -eq 1) '有且只有一个「关于」组（id = AttachLink.Group.Update）'
         if ($updGroup.Count -eq 1) {
-            Check ([string]$updGroup[0].GetAttribute('label') -eq '更新') '「更新」组的标题就是「更新」'
-            Check ([object]::ReferenceEquals($groups[2], $updGroup[0])) '「更新」组排在最后（附件链接 → 引用 → 更新）'
+            Check ([string]$updGroup[0].GetAttribute('label') -eq '关于') '「关于」组的标题就是「关于」'
+            Check ([object]::ReferenceEquals($groups[2], $updGroup[0])) '「关于」组排在最后（附件链接 → 引用 → 关于）'
             # 逐个收集（不套一层：@(函数返回 ,数组) 在 PS 5.1 下会把两个元素包成一个，见 r8\psarr8.ps1 实测）
             $ub = New-Object System.Collections.Generic.List[object]
             foreach ($c in $updGroup[0].ChildNodes) { if ([string]$c.NodeType -eq 'Element') { $ub.Add($c) } }
             $ubIds = @($ub | ForEach-Object { [string]$_.GetAttribute('id') })
-            Check ((($ubIds -join '|') -eq 'AttachLink.Update.Check|AttachLink.Update.Refiling') -and (@($ub | Where-Object { $_.LocalName -ne 'button' }).Count -eq 0)) ("「更新」组里恰好两个 button，从上到下：{0}" -f ($ubIds -join ' → '))
+            Check ((($ubIds -join '|') -eq 'AttachLink.Update.Check|AttachLink.Update.Help') -and (@($ub | Where-Object { $_.LocalName -ne 'button' }).Count -eq 0)) ("「关于」组里恰好两个 button，从上到下：{0}" -f ($ubIds -join ' → '))
             $ubLabels = @($ub | ForEach-Object { [string]$_.GetAttribute('label') })
-            Check (($ubLabels -join '|') -eq '检查更新|归档工具更新') ("「更新」组按钮文字：{0}" -f ($ubLabels -join ' → '))
-            Check (@($ub | Where-Object { $_.HasAttribute('size') }).Count -eq 0) '「更新」组两个都是小按钮（不写 size：低频操作不抢分量）'
+            Check (($ubLabels -join '|') -eq '检查更新|使用帮助') ("「关于」组按钮文字：{0}" -f ($ubLabels -join ' → '))
+            Check (@($ub | Where-Object { $_.HasAttribute('size') }).Count -eq 0) '「关于」组两个都是小按钮（不写 size：低频操作不抢分量）'
             $ubTips = @($ub | ForEach-Object { [string]$_.GetAttribute('keytip') })
-            Check (($ubTips -join '|') -eq 'U|G') ("「更新」组 KeyTip：{0}" -f ($ubTips -join ' / '))
+            Check (($ubTips -join '|') -eq 'U|H') ("「关于」组 KeyTip：{0}" -f ($ubTips -join ' / '))
             $ubImgs = @($ub | ForEach-Object { [string]$_.GetAttribute('imageMso') })
-            Check (($ubImgs -join '|') -eq 'Refresh|Archive') ("「更新」组图标：{0}" -f ($ubImgs -join ' / '))
+            Check (($ubImgs -join '|') -eq 'Refresh|Help') ("「关于」组图标：{0}" -f ($ubImgs -join ' / '))
             foreach ($u in $ub) {
                 $uid = [string]$u.GetAttribute('id')
                 Check ((-not [string]::IsNullOrWhiteSpace([string]$u.GetAttribute('screentip'))) -and (-not [string]::IsNullOrWhiteSpace([string]$u.GetAttribute('supertip')))) "$uid 的屏幕提示和超级提示都是非空的静态文字"
@@ -383,24 +382,24 @@ if ($null -ne $srcText) {
         $checkTip = [string]$tipById['AttachLink.Update.Check']
         Check (($checkTip -match '单独的安装器窗口') -and ($checkTip -match '继续用 Excel') -and ($checkTip -match '没有安装器副本') -and ($checkTip -match '发布页')) '「检查更新」超级提示：在单独的安装器窗口里进行、期间可以继续用 Excel、没有副本时改打开发布页'
         Check ($checkTip -match '保存并关闭 Excel') '「检查更新」超级提示：更新前先保存并关闭 Excel'
-        $refTip = [string]$tipById['AttachLink.Update.Refiling']
-        Check (($refTip -match '发布页') -and ($refTip -match '核对版本说明') -and ($refTip -match '不判断') -and ($refTip -match '不替你下载')) '「归档工具更新」超级提示：只打开发布页、先核对版本说明、不判断版本、不替你下载'
+        $helpTip = [string]$tipById['AttachLink.Update.Help']
+        Check (($helpTip -match '弹框') -and ($helpTip -match '离线帮助手册') -and ($helpTip -match 'AttachLink') -and ($helpTip -match 'Re-Filing') -and ($helpTip -match '不启动浏览器') -and ($helpTip -match '不联网')) '「使用帮助」超级提示：弹框打开离线帮助手册，涵盖 AttachLink 与 Re-Filing，不启动浏览器、不联网'
         # 接线：两个按钮 → OnAction → AttachLinkUpdate 模块；没有可编辑的底稿时也可用（它们不占着 Excel）
         # （$onAction 在后面的回调段才赋值，这里自己取 OnAction 的过程体）
         $oaUpd = [string](Get-ProcBody $ribbonText 'AttachLinkRibbon_OnAction')
         Check (($oaUpd -match 'Case\s+ID_UPDATE_CHECK\s*\r?\n\s*AttachLinkUpdate_CheckUpdate\b') -and ($ribbonText -match 'ID_UPDATE_CHECK\s+As String\s*=\s*"AttachLink\.Update\.Check"')) '检查更新 → Case ID_UPDATE_CHECK → AttachLinkUpdate_CheckUpdate'
-        Check (($oaUpd -match 'Case\s+ID_UPDATE_REFILING\s*\r?\n\s*AttachLinkUpdate_OpenRefiling\b') -and ($ribbonText -match 'ID_UPDATE_REFILING\s+As String\s*=\s*"AttachLink\.Update\.Refiling"')) '归档工具更新 → Case ID_UPDATE_REFILING → AttachLinkUpdate_OpenRefiling'
+        Check (-not ($ribbonText -match 'ID_UPDATE_REFILING|AttachLink\.Update\.Refiling|AttachLinkUpdate_OpenRefiling')) '加载项里已去掉归档工具更新入口（无 ID / 常量 / 回调）'
+        Check (($oaUpd -match 'Case\s+ID_UPDATE_HELP\s*\r?\n\s*AttachLinkUpdate_OpenHelp\b') -and ($ribbonText -match 'ID_UPDATE_HELP\s+As String\s*=\s*"AttachLink\.Update\.Help"')) '使用帮助 → Case ID_UPDATE_HELP → AttachLinkUpdate_OpenHelp'
         $enabledBody = [string](Get-ProcBody $ribbonText 'AttachLinkRibbon_GetEnabled')
-        Check ($enabledBody -match 'Case\s+ID_UPDATE_CHECK\s*,\s*ID_UPDATE_REFILING\s*\r?\n\s*enabled\s*=\s*True') 'GetEnabled：「更新」组两个按钮恒可用（没有工作簿时也能点）'
+        Check ($enabledBody -match 'Case\s+ID_UPDATE_CHECK\s*,\s*ID_UPDATE_HELP\s*\r?\n\s*enabled\s*=\s*True') 'GetEnabled：「关于」组两个按钮恒可用（没有工作簿时也能点）'
         if ($updText -ne '') {
             # 只看代码行（注释里会提到 FollowHyperlink 这类「不这么做」的名字）
             $updCode = (@(($updText -split "`r?`n") | Where-Object { $_.TrimStart() -notlike "'*" }) -join "`n")
             $checkBody = [string](Get-ProcBody $updCode 'AttachLinkUpdate_CheckUpdate')
-            $refBody = [string](Get-ProcBody $updCode 'AttachLinkUpdate_OpenRefiling')
-            Check ((Test-PublicProc $updCode 'AttachLinkUpdate_CheckUpdate') -and (Test-PublicProc $updCode 'AttachLinkUpdate_OpenRefiling') -and (Test-PublicProc $updCode 'AttachLinkUpdate_SelfTest')) 'AttachLinkUpdate：两个入口和自检都是 Public 过程'
+            Check ((Test-PublicProc $updCode 'AttachLinkUpdate_CheckUpdate') -and (Test-PublicProc $updCode 'AttachLinkUpdate_OpenHelp') -and (Test-PublicProc $updCode 'AttachLinkUpdate_HelpPath') -and (Test-PublicProc $updCode 'AttachLinkUpdate_SelfTest')) 'AttachLinkUpdate：检查更新 / 使用帮助 / 帮助路径 / 自检都是 Public 过程'
+            Check (-not (Test-PublicProc $updCode 'AttachLinkUpdate_OpenRefiling')) 'AttachLinkUpdate：归档工具更新过程已移除'
             Check (($updCode -match 'CHECK_ARG\s+As\s+String\s*=\s*"/ribbon-check-update"') -and ($checkBody -match 'CHECK_ARG\b')) '检查更新：启动安装器副本时带参数 /ribbon-check-update（安装器一打开就自动检查）'
             Check ($checkBody -match 'AttachLinkUpdate_Plan\b') '检查更新：经判定函数 AttachLinkUpdate_Plan 决定走哪条路'
-            Check (($refBody -match 'AttachLinkUpdate_DecidePlan\(False,') -and ($refBody -match 'ATTACHLINK_UPDATE_PLAN_NOTICE')) '归档工具更新：也经判定函数（提权 → notice）'
             $decBody = [string](Get-ProcBody $updCode 'AttachLinkUpdate_DecidePlan')
             Check (($null -ne $decBody) -and ($decBody -match 'hasInstaller') -and ($decBody -match 'elevated') -and ($decBody -match 'ATTACHLINK_UPDATE_PLAN_INSTALLER') -and ($decBody -match 'ATTACHLINK_UPDATE_PLAN_NOTICE') -and ($decBody -match 'ATTACHLINK_UPDATE_PLAN_WEB')) '判定函数 AttachLinkUpdate_DecidePlan：副本在 → installer；没有副本且提权 → notice；其余 → web'
             $noticeSeg = [regex]::Match($checkBody, '(?s)Case\s+ATTACHLINK_UPDATE_PLAN_NOTICE(.*?)(?=Case\s+ATTACHLINK_UPDATE_PLAN_WEB|Case\s+Else|\Z)')
@@ -424,8 +423,25 @@ if ($null -ne $srcText) {
             $urlBody = [string](Get-ProcBody $updCode 'AttachLinkUpdate_OpenUrl')
             Check ($urlBody -match 'rundll32\.exe url\.dll,FileProtocolHandler "\s*&\s*Quote\(url\),\s*1\)') '打开网页：rundll32 这一步窗口样式是 1（用隐藏样式启动，还没开着的浏览器可能不显示窗口）'
             Check ($urlBody -match 'cmd\.exe /c start """" "\s*&\s*Quote\(url\),\s*0\)') '打开网页：cmd start 退路保持 0（它自己会闪黑框；只在 rundll32 没能启动时才走）'
-            Check (($refBody -match 'AttachLinkUpdate_OpenUrl\b') -and ($refBody -match 'ATTACHLINK_REFILING_RELEASES_URL\b')) '归档工具更新：只打开 Re-Filing 的发布页'
-            Check (($updCode -match 'ATTACHLINK_REFILING_RELEASES_URL\s+As\s+String\s*=\s*"https://github\.com/YehOlt/Re-Filing/releases"') -and ($updCode -match 'ATTACHLINK_UPDATE_RELEASES_URL\s+As\s+String\s*=\s*"https://github\.com/jasonisbrave/attachlink/releases"')) '两个发布页地址'
+            Check (($updCode -match 'ATTACHLINK_HELP_FILE_NAME\s+As\s+String\s*=\s*"AttachLinkHelp\.html"')) '帮助手册文件名约定：AttachLinkHelp.html'
+            $helpBody = [string](Get-ProcBody $updCode 'AttachLinkUpdate_OpenHelp')
+            $helpPathBody = [string](Get-ProcBody $updCode 'AttachLinkUpdate_HelpPath')
+            Check (($helpPathBody -match 'ThisWorkbook\.Path') -and ($helpPathBody -match 'Microsoft\\AddIns') -and ($helpPathBody -match 'Program Files') -and ($helpPathBody -match 'FileExists')) '帮助路径解析：xlam 同目录 → 用户库目录 → 机器级部署目录（均实测文件存在）'
+            Check (($helpBody -match 'AttachLinkHelp_Show\b') -and ($helpBody -notmatch 'OpenUrl|IsExcelElevated|rundll32|WScript')) '使用帮助：走 Excel 内弹框 AttachLinkHelp_Show，不再开浏览器'
+            Check ($helpBody -notmatch 'http://|https://|URLDownloadToFile|WinHttp|XMLHTTP') '使用帮助：离线手册，不访问网络、不下载'
+            $helpFile = Join-Path $repo 'help\AttachLinkHelp.html'
+            Check (Test-Path $helpFile) '离线帮助手册源文件存在：help\AttachLinkHelp.html'
+            if (Test-Path $helpFile) {
+                $hf = Read-Text $helpFile
+                Check (($hf -match 'AttachLink') -and ($hf -match 'Re-Filing') -and ($hf -match '插入附件链接') -and ($hf -match '引用选定单元格') -and ($hf -match '扫描链接') -and ($hf -match '强制重指') -and ($hf -match '离线')) '帮助手册内容覆盖 AttachLink 与 Re-Filing 的主要功能与离线说明'
+            }
+            $distHelp = Join-Path $repo 'dist\AttachLinkHelp.html'
+            $helpSame = $false
+            if ((Test-Path $helpFile) -and (Test-Path $distHelp)) {
+                $helpSame = ([Convert]::ToBase64String([IO.File]::ReadAllBytes($helpFile)) -eq [Convert]::ToBase64String([IO.File]::ReadAllBytes($distHelp)))
+            }
+            Check $helpSame 'dist\AttachLinkHelp.html 已由构建复制且与源文件一致'
+            Check (($updCode -match 'ATTACHLINK_UPDATE_RELEASES_URL\s+As\s+String\s*=\s*"https://github\.com/jasonisbrave/attachlink/releases"') -and ($updCode -notmatch 'gitcode\.com|ATTACHLINK_REFILING_RELEASES_URL')) '发布页地址指向 GitHub，归档工具发布页常量已移除'
             Check ($updCode -notmatch 'URLDownloadToFile|WinHttp|MSXML|XMLHTTP|InternetOpen|SaveToFile|Download') 'AttachLinkUpdate 里没有任何下载代码（归档工具不替用户下载）'
             # 与安装器一侧逐字对表：副本路径、参数名（两边各改各的 = 功能区按钮启动不了安装器）
             $pyActions = Join-Path $repo 'packaging\setup_actions.py'
@@ -557,7 +573,13 @@ try {
     $v = $xl.Run('AttachLinkCellRef_ListenerWorks')
     Check ($v -eq $true) "AttachLinkCellRef_ListenerWorks 返回 True：监听类在产物里能创建并绑定（实际 $v）"
     $v = $xl.Run('AttachLinkUpdate_SelfTest')
-    Check ($v -eq $true) "AttachLinkUpdate_SelfTest 返回 True：更新入口的两个地址、副本路径与计划自洽（实际 $v）"
+    Check ($v -eq $true) "AttachLinkUpdate_SelfTest 返回 True：发布页地址、副本路径与计划自洽（实际 $v）"
+    $parseHelp = [string]$xl.Run('AttachLinkHelp_ParseSelfTest', (Join-Path $repo 'dist\AttachLinkHelp.html'))
+    Check ($parseHelp -like 'OK *') "AttachLinkHelp_ParseSelfTest：帮助 HTML 能拆出主题（实际 $parseHelp）"
+    $helpCount = [int]$xl.Run('AttachLinkHelp_Count')
+    $helpTitle0 = [string]$xl.Run('AttachLinkHelp_Title', 0)
+    $helpText0 = [string]$xl.Run('AttachLinkHelp_Text', 0)
+    Check (($helpCount -ge 20) -and ($helpTitle0.Length -gt 0) -and ($helpText0 -match 'AttachLink')) "AttachLinkHelp：拆出 $helpCount 个主题，首主题含 AttachLink 正文"
 
     # O-01（2026-12-09）：判定函数四格真值表 + 提权判断 / 剪贴板（不真提权，靠纯函数覆盖四格）
     $plans = @(
@@ -576,6 +598,9 @@ try {
     Check ((-not $elevThrew) -and ($elev -is [bool])) "AttachLinkUpdate_IsExcelElevated 在隐藏实例里返回 Boolean 且不抛错（实际 $elev）"
     $planNow = [string]$xl.Run('AttachLinkUpdate_Plan')
     Check ($planNow -in @('installer', 'notice', 'web')) "AttachLinkUpdate_Plan 返回三值之一（实际 $planNow）"
+    $helpPath = [string]$xl.Run('AttachLinkUpdate_HelpPath')
+    $distHelpPath = Join-Path $repo 'dist\AttachLinkHelp.html'
+    Check ((Test-Path $distHelpPath) -and ($helpPath -ieq $distHelpPath)) "AttachLinkUpdate_HelpPath 优先返回加载项同目录的离线手册（实际 $helpPath）"
     # 剪贴板函数：先看本会话能不能打开剪贴板（隐藏桌面 / 被别的程序占着时会失败，错误码 5 = 拒绝访问）
     $holdType = 'AttachLinkProbe.ClipHold' -as [type]
     if ($null -eq $holdType) {
@@ -632,6 +657,10 @@ try {
         $addinWb = $xl.Workbooks.Item('AttachLink.xlam')
         $ct = $addinWb.VBProject.VBComponents.Item('AttachLinkPickListener').Type
         Check ($ct -eq 2) "产物里 AttachLinkPickListener 是类模块（Type = $ct）"
+        $formType = $addinWb.VBProject.VBComponents.Item('frmAttachLinkHelp').Type
+        Check ($formType -eq 3) "产物里 frmAttachLinkHelp 是 UserForm（Type = $formType）"
+        $helpMod = $addinWb.VBProject.VBComponents.Item('AttachLinkHelp').CodeModule
+        Check ($helpMod.CountOfLines -gt 50) '产物里 AttachLinkHelp 模块在位'
     } catch {
         Write-Host ("    提示：未能读取产物的 VBA 工程（" + $_.Exception.Message.Split("`n")[0] + "），类模块类型由 build\build.ps1 的自检负责")
     }
@@ -657,6 +686,7 @@ try {
         $c1 = [int]$xl.Run($mUpd + 'AttachLinkUpdate_TestWebNoticeClipWrites')
         Check (($w0 -eq 0) -and ($c0 -eq 0)) "提权提示：点「否」不碰剪贴板（实际写入 $c0 次）"
         Check (($w1 -eq 1) -and ($c1 -eq 1)) "提权提示：点「是」只写一次（累计写入 $c1 次）"
+        $null = $xl.Run($mUpd + 'AttachLinkUpdate_TestResetWebNoticeClipWrites')
         $null = $xl.Run($mUpd + 'AttachLinkUpdate_TestResetWebNoticeClipWrites')
     }
 

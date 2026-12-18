@@ -344,8 +344,10 @@ try {
     # 安装包与机器级目录（内容一致 → machine.version ok）
     New-Item -ItemType Directory -Force -Path "$payloadDir\dist", "$payloadDir\scripts", $machineDir | Out-Null
     [IO.File]::WriteAllText("$payloadDir\dist\AttachLink.xlam", 'dummy-xlam-v1', [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText("$payloadDir\dist\AttachLinkHelp.html", 'dummy-help-v1', [Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllText("$payloadDir\scripts\watchdog.ps1", 'dummy-wd-v1', [Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllText("$machineDir\AttachLink.xlam", 'dummy-xlam-v1', [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText("$machineDir\AttachLinkHelp.html", 'dummy-help-v1', [Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllText("$machineDir\watchdog.ps1", 'dummy-wd-v1', [Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllText("$machineDir\AttachLink.WatchdogLauncher.exe", 'dummy-launcher', [Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllText("$machineDir\watchdog.conf", "ParentAllowlist=sjp7.exe`r`n", [Text.UTF8Encoding]::new($false))

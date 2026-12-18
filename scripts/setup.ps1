@@ -7,15 +7,18 @@
 # =====================================================================
 param(
     [switch]$Uninstall,
-    [switch]$NonInteractive   # GUI/静默调用：所有交互点改为直接判定（Excel 在跑=失败退出；缺 dist=失败退出）
+    [switch]$NonInteractive,  # GUI/静默调用：所有交互点改为直接判定（Excel 在跑=失败退出；缺 dist=失败退出）
+    [string]$OperationId = '' # 调用方（安装器）传入的 operation_id；用于把机器级卸载日志关联到同一次操作
 )
 
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
 $root     = Split-Path -Parent $PSScriptRoot
+$psExe    = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $buildDir = Join-Path $root 'build'
 $distXlam = Join-Path $root 'dist\AttachLink.xlam'
+$distHelp = Join-Path $root 'dist\AttachLinkHelp.html'
 $preXlam  = Join-Path $env:APPDATA 'Microsoft\AddIns\AttachLink.xlam'
 
 function Get-BlockingExcelProcesses {
@@ -86,20 +89,20 @@ if (-not $Uninstall) {
     }
 
     # ---- 2. 确保构建产物存在（分发包应自带；缺失则现场构建）----
-    if (Test-Path $distXlam) {
+    if ((Test-Path $distXlam) -and (Test-Path $distHelp)) {
         Write-Host ''
-        Write-Host '>> 已找到安装包 dist\AttachLink.xlam'
+        Write-Host '>> 已找到安装包 dist\AttachLink.xlam 与 dist\AttachLinkHelp.html'
     } else {
         Write-Host ''
-        Write-Host '>> 未找到 dist\AttachLink.xlam，分发包可能不完整。'
+        Write-Host '>> 未找到 dist\AttachLink.xlam 或 dist\AttachLinkHelp.html，分发包可能不完整。'
         if ($NonInteractive) { exit 3 }
         Write-Host '   正常分发应自带预构建安装包；现场构建会临时开启「VBA 工程访问权限」，仅适合开发环境。'
         $ans = (Read-Host '   输入 B 强制从源码构建后继续；直接回车退出安装').Trim().ToUpper()
         if ($ans -ne 'B') {
-            Write-Host '已退出安装。请向分发人索取包含 dist\AttachLink.xlam 的完整文件夹。'
+            Write-Host '已退出安装。请向分发人索取包含 dist\AttachLink.xlam 与 dist\AttachLinkHelp.html 的完整文件夹。'
             exit 1
         }
-        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $buildDir 'build.ps1')
+        & $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $buildDir 'build.ps1')
         if ($LASTEXITCODE -ne 0) {
             throw '构建失败：请确认文件夹完整（含 src 与 build 目录）且本机已安装桌面版 Excel。'
         }
@@ -108,7 +111,7 @@ if (-not $Uninstall) {
     # ---- 3. 安装 ----
     Write-Host ''
     Write-Host '>> 正在安装：复制文件 -> 加入受信任位置 -> 注册启用加载项...'
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $buildDir 'install.ps1')
+    & $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $buildDir 'install.ps1')
     if ($LASTEXITCODE -ne 0) { throw '安装失败，请把上方错误信息反馈给分发人。' }
 
     Write-Host ''
@@ -123,7 +126,7 @@ if (-not $Uninstall) {
     Write-Host '     build\install-elevated.ps1（管理员 PowerShell 中执行：'
     Write-Host '     powershell -ExecutionPolicy Bypass -File build\install-elevated.ps1）'
     Write-Host '  -------------------------------------------------'
-    Write-Host '  详细用法见文件夹中的 README.md'
+    Write-Host '  详细用法见功能区「使用帮助」里的离线帮助手册，或文件夹中的 README.md'
     Write-Host '==================================================='
 }
 else {
@@ -153,7 +156,7 @@ else {
 
     Write-Host ''
     Write-Host '>> 正在一键卸载 AttachLink（用户级 + 机器级看门狗）...'
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $buildDir 'install.ps1') -Uninstall
+    & $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $buildDir 'install.ps1') -Uninstall
     $userExit = $LASTEXITCODE
     $userLevelOpenFail = $false   # 仅「加载项列表登记未清净」（exit 9 的既有契约）
     $userResidue = $false         # 用户级按事实核验发现的任何其它残留（exit 10）
@@ -198,20 +201,51 @@ else {
         $elevatedScript = Join-Path $buildDir 'install-elevated.ps1'
         $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         if ($isAdmin) {
-            & powershell -NoProfile -ExecutionPolicy Bypass -File $elevatedScript -Uninstall
+            & $psExe -NoProfile -ExecutionPolicy Bypass -File $elevatedScript -Uninstall -OperationId $OperationId
             if ($LASTEXITCODE -ne 0) { Write-Host "机器级卸载退出码 $LASTEXITCODE，以下按实际状态核验。"; $machineFailed = $true }
         }
         else {
             Write-Host '检测到机器级看门狗部署（计划任务/Program Files/HKLM 信任位置），'
             Write-Host '即将弹出授权（UAC）以一并卸载，请在弹窗中点「是」...'
-            try {
-                # 单一参数行 + -File（提权传参坑：多元素拼接对含特殊字符命令静默失效）
-                $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden `
-                    -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Uninstall' -f $elevatedScript)
-                if ($p.ExitCode -ne 0) { Write-Host "提权卸载进程退出码 $($p.ExitCode)，以下按实际状态核验。"; $machineFailed = $true }
-            } catch {
-                Write-Host 'UAC 被取消或启动失败：机器级看门狗未卸载。'
+            $runElevated = Join-Path $root 'run-elevated.ps1'
+            if (-not (Test-Path -LiteralPath $runElevated -PathType Leaf)) {
+                $runElevated = Join-Path $root 'packaging\run-elevated.ps1'
+            }
+            if (-not (Test-Path -LiteralPath $runElevated -PathType Leaf)) {
+                Write-Host '未找到提权桥 run-elevated.ps1，机器级看门狗未卸载。请用完整安装包重新运行，或在管理员 PowerShell 执行 build\install-elevated.ps1 -Uninstall。'
                 $machineFailed = $true
+            } else {
+                $opId = $OperationId
+                if (-not $opId) { $opId = 'uninst-' + (Get-Date -Format 'yyyyMMddHHmmss') + '-' + $PID }
+                if ($opId -notmatch '^[A-Za-z0-9_-]{1,80}$') { $opId = 'uninst-' + (Get-Date -Format 'yyyyMMddHHmmss') + '-' + $PID }
+                $reqDir = Join-Path $env:TEMP ('AttachLinkReq-' + [guid]::NewGuid().ToString('N'))
+                New-Item -ItemType Directory -Force -Path $reqDir | Out-Null
+                $reqPath = Join-Path $reqDir 'request.json'
+                $verText = ''
+                try {
+                    $vf = Join-Path $root 'VERSION.txt'
+                    if (Test-Path -LiteralPath $vf) { $verText = (Get-Content -Raw -Encoding UTF8 -LiteralPath $vf).Trim() }
+                } catch {}
+                try {
+                    $reqObj = [ordered]@{
+                        schema = 1; operation = 'UninstallMachine'; operation_id = $opId
+                        package_version = $verText; payload_dir = $root
+                        requesting_user_sid = ''
+                        files = @()
+                        created_at = [int]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+                    }
+                    $reqObj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $reqPath -Encoding UTF8
+                    & $psExe -NoProfile -ExecutionPolicy Bypass -File $runElevated -Operation UninstallMachine -RequestPath $reqPath -OperationId $opId
+                    if ($LASTEXITCODE -ne 0) {
+                        Write-Host "提权卸载进程退出码 $LASTEXITCODE，以下按实际状态核验。"
+                        $machineFailed = $true
+                    }
+                } catch {
+                    Write-Host ('提权卸载启动失败：' + $_.Exception.Message)
+                    $machineFailed = $true
+                } finally {
+                    Remove-Item -LiteralPath $reqDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
             }
         }
         # 事实核验（不依赖提权窗口输出，直接查残留）

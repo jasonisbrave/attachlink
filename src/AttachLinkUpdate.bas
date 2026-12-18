@@ -1,10 +1,12 @@
 Attribute VB_Name = "AttachLinkUpdate"
-' AttachLink「更新」组（功能区最右一块）—— 2026-12-08 新增（2.0，第八轮）
+' AttachLink「关于」组（功能区最右一块）—— 2026-12-08 新增（2.0，第八轮）；2026-12-15 改名「关于」并调整入口
 ' 两个按钮都不占用 Excel：
 '   · 检查更新：本机有安装器副本（%LOCALAPPDATA%\Programs\AttachLink\AttachLinkSetup.exe）时，异步启动它并带上
-'     /ribbon-check-update 参数——安装器窗口打开后自己联网检查并显示结果；没有副本时改为打开发布页。
-'   · 归档工具更新：只打开 Re-Filing 的发布页，不判断版本、不下载（它由合作者维护，线上版本与打包进安装器的版本不一定可比）。
-'   · Excel 以管理员（提权）身份运行时（鼎信诺拉起的 Excel 就是）：不直接开浏览器（它也会以管理员权限打开、
+'     /ribbon-check-update 参数——安装器窗口打开后自己联网检查并显示结果（清单与安装包优先直连 GitCode，
+'     失败后兜底 GitHub）；没有副本时改为打开发布页（GitHub）。
+'   · 使用帮助：弹出随安装部署的离线帮助手册（在 Excel 内用 UserForm 显示，不启动浏览器、不联网；
+'     管理员身份运行的 Excel 也能用）。
+'   · Excel 以管理员（提权）身份运行时（鼎信诺拉起的 Excel 就是）：检查更新不直接开浏览器（它也会以管理员权限打开、
 '     没有任何提示），改为对话框给出发布页地址；要不要把地址放进剪贴板（会替换原来的内容）先问用户，
 '     点「否」不碰剪贴板（2026-12-09 oracle O-01 / G2-R3，与 1.7 同一取舍；IsUserAnAdmin 查不出来时
 '     按「非提权」处理，不拦住正常路径）。
@@ -17,10 +19,12 @@ Attribute VB_Name = "AttachLinkUpdate"
 '   状态栏还是本模块写的那一句时，才把它交还 Excel。定时只存活几秒；AttachLinkUpdate_Shutdown 随时可取消（回归脚本收尾时调用）。
 Option Explicit
 
-' 发布页（清单地址、验签、比版本都在安装器里做，功能区这一侧只负责把安装器或发布页打开）
+' 发布页（GitHub；清单与安装包优先直连 GitCode、失败后兜底 GitHub，验签、比版本都在安装器里做，功能区这一侧只负责把安装器或发布页打开）
 Public Const ATTACHLINK_UPDATE_RELEASES_URL As String = "https://github.com/jasonisbrave/attachlink/releases"
-' 归档工具（Re-Filing，合作者维护）的发布页
-Public Const ATTACHLINK_REFILING_RELEASES_URL As String = "https://github.com/YehOlt/Re-Filing/releases"
+' 随安装部署的离线帮助手册文件名（与 xlam 同目录；用户级在 %APPDATA%\Microsoft\AddIns，机器级在
+' C:\Program Files\AttachLink）。内容含 AttachLink 与 Re-Filing 全部功能说明，不联网也能打开。
+Public Const ATTACHLINK_HELP_FILE_NAME As String = "AttachLinkHelp.html"
+Private Const PROGRAM_FILES_DIR As String = "\AttachLink"
 
 ' 与 packaging\setup_actions.py 的约定：安装成功后安装器把自己复制到这里；卸载时删除
 Private Const INSTALLER_DIR As String = "\Programs\AttachLink"
@@ -140,21 +144,40 @@ Fail:
            "可以到发布页查看新版本：" & vbCrLf & ATTACHLINK_UPDATE_RELEASES_URL, vbExclamation, TITLE
 End Sub
 
-'「归档工具更新」：只打开发布页，不判断版本、不下载；Excel 提权时不直接开浏览器（同上）
-Public Sub AttachLinkUpdate_OpenRefiling()
+' 离线帮助手册的完整路径（找不到返回空串）：优先找加载项同目录，其次用户级库目录、机器级部署目录。
+' 用 FileExists 实测文件存在，避免把不存在的候选交给启动器。
+Public Function AttachLinkUpdate_HelpPath() As String
+    Dim wbDir As String, p As String, i As Long
+    Dim cands(0 To 4) As String
+    On Error Resume Next
+    AttachLinkUpdate_HelpPath = ""
+    wbDir = ""
+    wbDir = ThisWorkbook.Path
+    If Len(wbDir) > 0 Then cands(0) = wbDir & "\" & ATTACHLINK_HELP_FILE_NAME
+    cands(1) = Environ$("APPDATA") & "\Microsoft\AddIns\" & ATTACHLINK_HELP_FILE_NAME
+    cands(2) = Environ$("ProgramW6432") & PROGRAM_FILES_DIR & "\" & ATTACHLINK_HELP_FILE_NAME
+    cands(3) = Environ$("ProgramFiles") & PROGRAM_FILES_DIR & "\" & ATTACHLINK_HELP_FILE_NAME
+    cands(4) = "C:\Program Files" & PROGRAM_FILES_DIR & "\" & ATTACHLINK_HELP_FILE_NAME
+    For i = 0 To 4
+        p = cands(i)
+        If Len(p) > 1 And Left$(p, 1) <> "\" Then
+            If FileExists(p) Then
+                AttachLinkUpdate_HelpPath = p
+                Exit Function
+            End If
+        End If
+    Next i
+End Function
+
+'「使用帮助」：弹出随安装部署的离线帮助手册（在 Excel 内用 UserForm 显示，不启动浏览器、不联网；
+' 管理员身份运行的 Excel 也能正常打开）。
+Public Sub AttachLinkUpdate_OpenHelp()
     On Error GoTo Fail
-    If AttachLinkUpdate_DecidePlan(False, AttachLinkUpdate_IsExcelElevated()) = ATTACHLINK_UPDATE_PLAN_NOTICE Then
-        AttachLinkUpdate_ElevatedWebNotice ATTACHLINK_REFILING_RELEASES_URL
-        AttachLinkUpdate_Note "Excel 正以管理员身份运行，没有直接打开发布页；发布页地址见弹出的提示"
-        Exit Sub
-    End If
-    If Not AttachLinkUpdate_OpenUrl(ATTACHLINK_REFILING_RELEASES_URL) Then
-        MsgBox "没能打开归档工具的发布页，请手动访问：" & vbCrLf & ATTACHLINK_REFILING_RELEASES_URL, vbExclamation, TITLE
-    End If
+    AttachLinkHelp_Show
     Exit Sub
 Fail:
-    MsgBox "打开发布页时出错：" & Err.Description & vbCrLf & vbCrLf & _
-           "请手动访问：" & vbCrLf & ATTACHLINK_REFILING_RELEASES_URL, vbExclamation, TITLE
+    MsgBox "打开帮助手册时出错：" & Err.Description & vbCrLf & vbCrLf & _
+           "请重新运行安装器的「一键安装」。", vbExclamation, TITLE
 End Sub
 
 '用系统默认浏览器打开网址（异步，立即返回；成功启动返回 True）
@@ -290,7 +313,7 @@ Public Function AttachLinkUpdate_SelfTest() As Boolean
     AttachLinkUpdate_SelfTest = False
     plan = AttachLinkUpdate_Plan()
     AttachLinkUpdate_SelfTest = (Len(ATTACHLINK_UPDATE_RELEASES_URL) > 0) _
-        And (Len(ATTACHLINK_REFILING_RELEASES_URL) > 0) _
+        And (Len(ATTACHLINK_HELP_FILE_NAME) > 0) _
         And (InStr(1, AttachLinkUpdate_InstallerPath(), "\" & INSTALLER_NAME, vbTextCompare) > 0) _
         And ((plan = ATTACHLINK_UPDATE_PLAN_INSTALLER) Or (plan = ATTACHLINK_UPDATE_PLAN_WEB) Or (plan = ATTACHLINK_UPDATE_PLAN_NOTICE)) _
         And ((plan = ATTACHLINK_UPDATE_PLAN_INSTALLER) = AttachLinkUpdate_HasInstaller()) _

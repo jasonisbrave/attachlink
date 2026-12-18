@@ -1,0 +1,892 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AttachLink 2.0 离线帮助手册</title>
+<style>
+  :root{
+    --navy:#1f4e79; --navy2:#2e6da4; --line:#c9d3de; --line2:#e4eaf0;
+    --bg:#f0f3f7; --paper:#ffffff; --txt:#1f2329; --dim:#5b6572; --dim2:#7d8794;
+    --blue:#1f5fa8; --blue-bg:#eaf2fb; --warn:#8a5300; --warn-bg:#fff5e3;
+    --fail:#a12622; --fail-bg:#fdecea; --ok:#1c6b42; --ok-bg:#eaf6ee;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0; background:var(--bg); color:var(--txt);
+    font:14px/1.75 "Microsoft YaHei","Segoe UI",Tahoma,sans-serif;
+  }
+  .app{display:flex; flex-direction:column; min-height:100vh}
+  header.top{
+    background:linear-gradient(#2a6296,#1f4e79); color:#fff; padding:10px 16px;
+    display:flex; align-items:center; gap:14px; flex-wrap:wrap;
+    border-bottom:1px solid #143a5c;
+  }
+  .brand{display:flex; align-items:baseline; gap:10px; margin-right:auto}
+  .brand .name{font-size:18px; font-weight:700; letter-spacing:.5px}
+  .brand .sub{font-size:12px; opacity:.85}
+  .top input[type=search]{
+    width:250px; max-width:42vw; padding:6px 10px; border:1px solid #a9c0d6;
+    border-radius:4px; background:#fff; color:#1f2329; font-size:13px;
+  }
+  .top button{
+    background:#f4f8fc; color:#1f4e79; border:1px solid #a9c0d6; border-radius:4px;
+    padding:5px 10px; font-size:12.5px; cursor:pointer;
+  }
+  .top button:hover{background:#fff}
+  .body{display:flex; flex:1; min-height:0}
+  nav.side{
+    width:270px; flex:0 0 270px; background:#f8fafc; border-right:1px solid var(--line);
+    overflow:auto; padding:12px 8px 24px;
+  }
+  nav.side h2{
+    font-size:12px; color:var(--dim2); font-weight:600; margin:14px 10px 6px;
+    letter-spacing:.5px; text-transform:none;
+  }
+  nav.side h2:first-child{margin-top:2px}
+  nav.side a{
+    display:block; color:#26364a; text-decoration:none; padding:5px 10px 5px 18px;
+    border-radius:3px; font-size:13px; line-height:1.45;
+  }
+  nav.side a:hover{background:#e7eef6; text-decoration:underline}
+  nav.side a.active{background:var(--blue); color:#fff}
+  nav.side .group-title{font-weight:600; color:#2c3e50}
+  main.content{
+    flex:1; min-width:0; overflow:auto; padding:18px 28px 48px; background:var(--paper);
+  }
+  .topic{display:none; max-width:900px}
+  .topic.active{display:block}
+  .crumb{font-size:12px; color:var(--dim2); margin-bottom:4px}
+  h1{font-size:22px; line-height:1.35; margin:0 0 12px; padding-bottom:8px; border-bottom:2px solid var(--navy2); color:#17395c}
+  h2{font-size:16px; margin:20px 0 8px; color:#17395c}
+  h3{font-size:14px; margin:14px 0 6px; color:#26364a}
+  p{margin:6px 0 10px}
+  ul,ol{margin:6px 0 12px; padding-left:24px}
+  li{margin:4px 0}
+  code,.mono{font-family:Consolas,"Cascadia Mono","Courier New",monospace; font-size:12.8px; background:#f3f5f8; padding:1px 5px; border-radius:3px}
+  pre{background:#f6f8fa; border:1px solid var(--line2); border-left:3px solid var(--navy2); padding:10px 12px; overflow:auto; font-size:12.6px; line-height:1.55}
+  table{border-collapse:collapse; width:100%; margin:8px 0 14px; font-size:13px}
+  th,td{border:1px solid var(--line); padding:7px 9px; vertical-align:top; text-align:left}
+  th{background:#eef3f8; color:#17395c; font-weight:600}
+  tr:nth-child(even) td{background:#fafbfd}
+  .note,.warn,.tip{
+    border-left:4px solid var(--navy2); background:#f2f7fc; padding:8px 12px; margin:10px 0;
+    border-radius:0 3px 3px 0;
+  }
+  .warn{border-left-color:#d98b00; background:var(--warn-bg); color:#5f3a00}
+  .tip{border-left-color:#2b8a57; background:var(--ok-bg); color:#164b30}
+  .badge{display:inline-block; font-size:11.5px; padding:1px 7px; border-radius:3px; background:var(--blue-bg); color:var(--blue); margin-right:4px}
+  .kbd{display:inline-block; border:1px solid #aab4c0; border-bottom-width:2px; border-radius:3px; padding:0 5px; font-size:12px; background:#f7f9fb; font-family:Consolas,monospace}
+  .navbtns{display:flex; justify-content:space-between; margin-top:28px; padding-top:12px; border-top:1px solid var(--line2)}
+  .navbtns button{background:#f4f8fc; color:#1f4e79; border:1px solid #a9c0d6; border-radius:4px; padding:6px 12px; cursor:pointer}
+  .navbtns button:disabled{opacity:.4; cursor:default}
+  .search-results{margin:8px 0 14px; padding:8px 10px; background:#fff8e6; border:1px solid #e8d49a; display:none}
+  .search-results a{display:block; padding:3px 0; color:#1f5fa8; text-decoration:none; font-size:13px}
+  .search-results a:hover{text-decoration:underline}
+  .search-results b{background:#ffe58a; font-weight:600}
+  .two-col{display:grid; grid-template-columns:1fr 1fr; gap:14px}
+  @media (max-width:900px){
+    nav.side{width:220px; flex-basis:220px}
+    main.content{padding:14px 16px 40px}
+    .two-col{grid-template-columns:1fr}
+  }
+  @media print{
+    header.top,nav.side,.navbtns,.search-results{display:none!important}
+    .body{display:block}
+    main.content{overflow:visible; padding:0}
+    .topic{display:block!important; max-width:none; page-break-after:always}
+    .topic:last-child{page-break-after:auto}
+    body{background:#fff}
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="brand">
+      <span class="name">AttachLink 2.0 帮助手册</span>
+      <span class="sub">离线版 · 含 AttachLink 与 Re-Filing</span>
+    </div>
+    <input id="searchBox" type="search" placeholder="搜索帮助内容，例如：底稿引用 / 归档 / 看门狗">
+    <button id="toggleNav" type="button">显示/隐藏目录</button>
+    <button type="button" onclick="window.print()">打印</button>
+  </header>
+  <div class="body">
+    <nav class="side" id="sideNav">
+      <div id="searchResults" class="search-results"></div>
+      <h2>入门</h2>
+      <a href="#overview" data-target="overview" class="group-title">1. 欢迎与分工</a>
+      <a href="#quickstart" data-target="quickstart">2. 快速开始</a>
+      <a href="#install" data-target="install">3. 安装与部署</a>
+      <a href="#upgrade" data-target="upgrade">4. 升级、卸载与换线</a>
+
+      <h2>AttachLink 功能区</h2>
+      <a href="#ribbon" data-target="ribbon" class="group-title">5. 功能区总览</a>
+      <a href="#insert-files" data-target="insert-files">6. 插入附件链接</a>
+      <a href="#insert-folder" data-target="insert-folder">7. 附件（文件夹）链接</a>
+      <a href="#crossref" data-target="crossref">8. 底稿引用</a>
+      <a href="#rename" data-target="rename">9. 重命名链接显示名</a>
+      <a href="#cellref" data-target="cellref">10. 引用选定单元格</a>
+      <a href="#update-group" data-target="update-group">11. 关于：检查更新与使用帮助</a>
+
+      <h2>链接行为与限制</h2>
+      <a href="#link-behavior" data-target="link-behavior">12. 链接地址与保存归一化</a>
+      <a href="#onedrive" data-target="onedrive">13. OneDrive 与网页路径</a>
+      <a href="#limits" data-target="limits">14. 2.0 已知限制</a>
+
+      <h2>Re-Filing 归档工具</h2>
+      <a href="#refiling-overview" data-target="refiling-overview" class="group-title">15. Re-Filing 是什么</a>
+      <a href="#refiling-start" data-target="refiling-start">16. 启动与主界面</a>
+      <a href="#refiling-flow" data-target="refiling-flow">17. 归档操作流程</a>
+      <a href="#refiling-status" data-target="refiling-status">18. 扫描状态与处置</a>
+      <a href="#refiling-advanced" data-target="refiling-advanced">19. 预览、改名与强制重指</a>
+      <a href="#refiling-limits" data-target="refiling-limits">20. Re-Filing 注意事项</a>
+
+      <h2>排障与附录</h2>
+      <a href="#troubleshooting" data-target="troubleshooting">21. 常见问题与排障</a>
+      <a href="#healthcheck" data-target="healthcheck">22. 健康检查与日志</a>
+      <a href="#kernel" data-target="kernel">23. 鼎信诺与看门狗</a>
+      <a href="#files" data-target="files">24. 文件位置与退出码</a>
+      <a href="#about" data-target="about">25. 版本与反馈</a>
+    </nav>
+
+    <main class="content" id="content">
+      <div class="crumb" id="crumb"></div>
+
+      <section class="topic" id="overview">
+        <h1>1. 欢迎与分工</h1>
+        <p>AttachLink 是 Excel 加载项（<code>.xlam</code>），用于在审计底稿中建立指向源文件、源文件夹和其他底稿的超链接，也支持把另一份工作簿里的单元格内容引用到底稿中。</p>
+        <h2>两个程序的分工</h2>
+        <table>
+          <tr><th>程序</th><th>角色</th><th>做什么</th></tr>
+          <tr><td><b>AttachLink 2.0</b></td><td>编制端</td><td>只负责写链接、改显示名、引用单元格；<b>不复制文件、不创建附件文件夹、不启动归档</b></td></tr>
+          <tr><td><b>Re-Filing</b></td><td>归档端</td><td>扫描底稿里的普通超链接，把附件复制到同级 <code>附件</code> 文件夹，把链接改写为相对地址并留痕</td></tr>
+        </table>
+        <div class="note">两者只通过「普通超链接」和同级 <code>附件\</code> 目录约定衔接。AttachLink 不查找、不启动 Re-Filing；归档时由用户自己打开 Re-Filing。</div>
+        <h2>加载项与底稿</h2>
+        <ul>
+          <li>AttachLink 是「Excel 加载项」，不注册 COM；底稿文件保持无宏。</li>
+          <li>AttachLink 与鼎信诺的 COM 加载项、底稿内嵌宏可以共存。</li>
+          <li>插入的是普通超链接，不是公式；接收方不装加载项也能点击普通链接。</li>
+        </ul>
+      </section>
+
+      <section class="topic" id="quickstart">
+        <h1>2. 快速开始：从编制到归档</h1>
+        <h2>第一步：编制期（AttachLink）</h2>
+        <ol>
+          <li>先把底稿保存到本地磁盘或局域网共享目录（引用单元格等操作要求底稿已保存）。</li>
+          <li>选中要放链接的单元格，在顶部功能区「AttachLink」选项卡点「附件链接」，或按 <span class="kbd">Ctrl</span>+<span class="kbd">Shift</span>+<span class="kbd">K</span>。</li>
+          <li>可多选源文件，AttachLink 会按选区逐格写入链接；不复制文件、不建「附件」文件夹。</li>
+          <li>文件夹使用「附件（文件夹）链接」；其它底稿使用「底稿引用」；需要业务名称时使用「重命名」。</li>
+          <li>要把另一份工作簿的单元格内容显示到底稿里，使用「拾取单元格」+「插入引用」。</li>
+        </ol>
+        <div class="warn">编制期的底稿不是自包含的：链接指向源文件原位置。源文件移动、改名或断网后链接可能失效；只有 Re-Filing 归档后才进入自包含状态。</div>
+        <h2>第二步：归档期（Re-Filing）</h2>
+        <ol>
+          <li>保存并关闭实际归档目录里正在编辑的底稿。</li>
+          <li>打开 Re-Filing（双击安装器「下载 Re-Filing 最新版」时选定文件夹里的程序），把归档目录填进文件夹栏。</li>
+          <li>点「扫描链接」，核对清单；处理断链或待处理行后，勾选要归集的链接并执行归集。</li>
+          <li>链接指向的文件/文件夹会复制到同级 <code>附件\</code>，底稿里的链接改写为 <code>附件\&lt;名称&gt;</code> 相对地址，操作记录写入 <code>附件\_history\</code>。</li>
+          <li>把整个项目目录（底稿 + 附件）移到其它位置试开链接，确认自包含。</li>
+        </ol>
+      </section>
+
+      <section class="topic" id="install">
+        <h1>3. 安装与部署</h1>
+        <h2>运行环境</h2>
+        <ul>
+          <li>Windows + 桌面版 Microsoft Excel（支持 Excel 2010+ 兼容代码路径，主要验收环境为 Microsoft Excel 桌面版）。</li>
+          <li>安装脚本要求 Windows PowerShell 5.1+。</li>
+          <li>WPS 表格不属于 2.0 支持与验收范围：WPS 没有自定义功能区，2.0 取消右键菜单后只剩快捷键 <span class="kbd">Ctrl</span>+<span class="kbd">Shift</span>+<span class="kbd">K</span>，且未验收。</li>
+        </ul>
+        <h2>使用安装器「一键安装」（推荐）</h2>
+        <ol>
+          <li>关闭全部 Excel（含鼎信诺拉起的 Excel）与有可见文档窗口的 WPS。</li>
+          <li>运行 <code>AttachLinkSetup.exe</code>，点「一键安装」。在鼎信诺环境使用时，需要以当前登录账户的管理员身份通过 UAC 授权。</li>
+          <li>安装器依次完成：只读安装前检查、用户级加载项安装、机器级看门狗部署、自动健康检查、装完核对。需要归档时，在安装器主界面点「下载 Re-Filing 最新版」并选一个文件夹（不随包分发）。</li>
+          <li>彻底重启 Excel，顶部标签行末尾应出现「AttachLink」选项卡。</li>
+        </ol>
+        <h2>两级部署说明</h2>
+        <table>
+          <tr><th>层级</th><th>位置与组成</th><th>覆盖场景</th></tr>
+          <tr>
+            <td>用户级</td>
+            <td><code>%APPDATA%\Microsoft\AddIns\AttachLink.xlam</code>、<code>AttachLinkHelp.html</code>；HKCU OPEN 登记、HKCU 受信任位置</td>
+            <td>日常手动打开的 Excel</td>
+          </tr>
+          <tr>
+            <td>机器级</td>
+            <td><code>C:\Program Files\AttachLink\</code> 下的 xlam、<code>watchdog.ps1</code>、<code>AttachLink.WatchdogLauncher.exe</code>、<code>AttachLink.Watchdog.exe</code>、<code>AttachLinkHelp.html</code>；HKLM 受信任位置；登录计划任务</td>
+            <td>鼎信诺等以管理员身份拉起的 Excel</td>
+          </tr>
+        </table>
+        <p>机器级计划任务以最高权限直接启动无窗口的 <code>C:\Program Files\AttachLink\AttachLink.WatchdogLauncher.exe</code>，由它启动并监管同目录的 .NET 看门狗 <code>AttachLink.Watchdog.exe</code>（缺少该 exe 时回退到 PowerShell 5.1 + <code>watchdog.ps1</code>）。</p>
+        <h2>只安装加载项 / 脚本入口</h2>
+        <pre># 仅用户级加载项（不含机器级鼎信诺部署）
+powershell -ExecutionPolicy Bypass -File build\install.ps1
+
+# 仅用户级安装编排入口
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
+
+# 管理员 PowerShell：部署鼎信诺机器级看门狗
+powershell -ExecutionPolicy Bypass -File build\install-elevated.ps1</pre>
+        <div class="note">安装器与加载项当前未做 Authenticode 签名，Windows 或安全软件可能提示。只使用从官方发布页取得的文件；不要将「一键安装」与第二个安装器进程同时运行。</div>
+        <h2>Re-Filing 在哪里</h2>
+        <p>安装包<b>不再内嵌</b> Re-Filing。需要归档时，在安装器主界面点「下载 Re-Filing 最新版」：安装器取 <code>YehOlt/Re-Filing</code> 的更新清单，核对大小与 SHA-256 后下载到你自选的文件夹，并把位置记在 <code>%LOCALAPPDATA%\Programs\AttachLink\refiling.json</code>（下次对话框从该文件夹开始）。它不安装到固定目录、不建开始菜单快捷方式，卸载 AttachLink 也不会动你选的文件夹；从旧版升级或卸载时，安装器只清理旧版固定目录 <code>%LOCALAPPDATA%\Programs\AttachLink\Re-Filing\</code> 和开始菜单「AttachLink 归档（Re-Filing）」快捷方式。下载失败不影响加载项安装结论，只在结果里单列。</p>
+      </section>
+
+      <section class="topic" id="upgrade">
+        <h1>4. 升级、卸载与换线</h1>
+        <h2>覆盖升级</h2>
+        <ul>
+          <li>先关闭 Excel、鼎信诺与 WPS，再运行新版本安装器点「一键安装」。</li>
+          <li>已做机器级部署的机器，必须让 Program Files 中的 xlam、看门狗脚本与用户级副本一起更新；只更新用户级会让鼎信诺继续运行旧副本。</li>
+          <li>安装前检查会识别任何旧版本留下的内容并按旧版清理；装完核对结果写入结果正文和 <code>%TEMP%\AttachLinkSetup.log</code>。</li>
+          <li>从 2.0 早期版本升级时，旧版 .NET 看门狗可执行文件会被安装脚本删除。</li>
+        </ul>
+        <h2>卸载</h2>
+        <ul>
+          <li>使用原安装器的「一键卸载」，或安装器副本里的卸载入口；脚本方式可用 <code>scripts\setup.ps1 -Uninstall</code>。</li>
+          <li>卸载会清理用户级加载项、受信任位置、OPEN / Add-in Manager 登记、机器级看门狗、计划任务、安装器副本，并清理旧版固定目录 <code>%LOCALAPPDATA%\Programs\AttachLink\Re-Filing\</code> 与旧开始菜单快捷方式；下载到你自己所选文件夹的 Re-Filing 不在卸载管理范围内（不要时整夹删除）。</li>
+          <li>卸载不会删除底稿、源附件和已写入底稿的超链接；只是没有加载项后不能再用插入、拾取和重命名入口。</li>
+          <li>卸载前若 Excel 正在运行或加载项文件被占用，卸载会停下来提示先关闭。</li>
+        </ul>
+        <h2>两条产品线：2.0 线与 1.x 线</h2>
+        <p>AttachLink 有 2.0（轻量编制端）和 1.x（保留附件清单、体检、断链修复等）两条产品线，更新清单互不相认。</p>
+        <table>
+          <tr><th>换线方向</th><th>做法</th></tr>
+          <tr><td>1.6 ～ 1.7.2 → 2.0</td><td>直接运行 2.0 安装器的「一键安装」，不必先卸载</td></tr>
+          <tr><td>2.0 → 1.7.2 及以后</td><td>直接运行 1.x 安装器的「一键安装」，它会清理 2.0 留下的 Re-Filing 目录与快捷方式</td></tr>
+          <tr><td>回到 v1.7.0 及更早</td><td>先用当前版本「一键卸载」，再运行旧版安装器</td></tr>
+          <tr><td>v1.5.1 及更早 → 2.0</td><td>2.0「一键安装」可直接覆盖；旧版坏配置会自动清掉</td></tr>
+        </table>
+        <p>通过「检查更新」看到「换线提示：」时，说明点「一键更新」会把本机换成本安装器所属产品线的版本，而不是原线升级。</p>
+      </section>
+
+      <section class="topic" id="ribbon">
+        <h1>5. 功能区总览</h1>
+        <p>所有功能集中在顶部功能区「AttachLink」选项卡，共三组：<b>附件链接</b>、<b>引用</b>、<b>关于</b>。选项卡追加在标签行末尾（装了鼎信诺时排在鼎信诺各选项卡之后）。</p>
+        <table>
+          <tr><th>组</th><th>按钮</th><th>作用</th></tr>
+          <tr><td>附件链接</td><td>附件链接、附件（文件夹）链接、重命名</td><td>插入文件/文件夹/底稿链接、改显示名</td></tr>
+          <tr><td>引用</td><td>底稿引用、拾取单元格、打开源工作簿、插入引用</td><td>跨工作簿引用单元格内容，右侧两行实时预览</td></tr>
+          <tr><td>关于</td><td>检查更新、使用帮助</td><td>检查新版本、弹框打开本离线手册</td></tr>
+        </table>
+        <h2>按钮可用性</h2>
+        <ul>
+          <li>没有打开任何工作簿时，「附件链接」与「引用」两组按钮置灰；「关于」组两个按钮始终可用。</li>
+          <li>其余情况按钮可点，底稿未保存、选区不是单元格等原因由点击后的提示说明。</li>
+          <li>窗口较窄时最右边的「关于」组先折叠成带下拉箭头按钮，点开仍可用；最大化窗口可展开。</li>
+        </ul>
+        <h2>快捷键与按键提示</h2>
+        <table>
+          <tr><th>操作</th><th>按键</th></tr>
+          <tr><td>插入附件链接</td><td><span class="kbd">Ctrl</span>+<span class="kbd">Shift</span>+<span class="kbd">K</span></td></tr>
+          <tr><td>选项卡按键提示</td><td><span class="kbd">Alt</span>+<span class="kbd">K</span></td></tr>
+          <tr><td>附件链接 / 附件（文件夹）链接 / 底稿引用 / 重命名</td><td>A / F / R / N</td></tr>
+          <tr><td>拾取单元格 / 打开源工作簿 / 插入引用</td><td>P / O / I</td></tr>
+          <tr><td>检查更新 / 使用帮助</td><td>U / H</td></tr>
+        </table>
+      </section>
+
+      <section class="topic" id="insert-files">
+        <h1>6. 插入附件链接</h1>
+        <p>把选中的文件以普通超链接写入底稿单元格，<b>只写链接、不复制文件</b>。快捷键 <span class="kbd">Ctrl</span>+<span class="kbd">Shift</span>+<span class="kbd">K</span>。</p>
+        <h2>操作步骤</h2>
+        <ol>
+          <li>先保存当前底稿，选中要写入的单元格。</li>
+          <li>点「附件链接」或按快捷键。</li>
+          <li>在文件对话框中选一个或多个文件并确认。</li>
+        </ol>
+        <h2>多选文件的排布规则</h2>
+        <ul>
+          <li>选区够用：选中多少格就按行优先使用多少格，一格一链。</li>
+          <li>选区不够：默认向下续排。
+            <ul>
+              <li>多列连续选区：从选区下方开始，按原选区列宽逐行续排。</li>
+              <li>单格、单列或不连续选区：从末格的下一行开始，在末格所在列向下续排。</li>
+            </ul>
+          </li>
+          <li>续排会跳过已有内容的单元格与合并格，最多补 200 格；仍不够时剩余文件不写入并在汇总中说明。</li>
+          <li>自动续排只选空格，不会为容纳剩余附件覆盖已有内容；预先选中的目标格原有超链接会被新链接替换。</li>
+          <li>受保护工作表等单条写入失败不会中断整批，结果会列出失败项。</li>
+        </ul>
+        <h2>显示名与限制</h2>
+        <ul>
+          <li>默认显示名为原文件名；可用「重命名」只改显示文本。</li>
+          <li>一格最多一个超链接。文件名或文件夹名含 <code>#</code> 时拒绝建立，因为 Excel 会截断链接地址。</li>
+          <li>网页路径底稿（SharePoint / OneDrive 网页版）可插入，链接写成源文件的本地绝对路径。</li>
+          <li>插入汇总只在第一次成功插入时弹出，之后静默插入；失败和「失败」类提醒仍会弹出。</li>
+        </ul>
+      </section>
+
+      <section class="topic" id="insert-folder">
+        <h1>7. 附件（文件夹）链接</h1>
+        <p>在当前单元格写入一个指向<b>原文件夹</b>的链接，点击后打开资源管理器；不会复制整个文件夹，也不会为夹内文件逐一建链接。</p>
+        <ul>
+          <li>先在底稿中选中目标单元格，点「附件（文件夹）链接」，选择文件夹。</li>
+          <li>磁盘根目录不能作为文件夹引用；源文件夹已经位于当前底稿「附件」目录内时无需再引用。</li>
+          <li>归档时 Re-Filing 会把文件夹链接指向的目录整包（含子目录）复制进「附件」。</li>
+          <li>文件夹归档后不再跟踪外部变化；源夹内容变化后需要换内容时，以 Re-Filing 的「强制重指」等方式处理。</li>
+          <li>与插入附件链接一样，只写链接不复制；网页路径底稿也可用，链接写本地绝对路径。</li>
+        </ul>
+      </section>
+
+      <section class="topic" id="crossref">
+        <h1>8. 底稿引用</h1>
+        <p>引用另一份底稿并直接跳到指定工作表，写入的是普通超链接，<b>不复制目标底稿</b>。</p>
+        <h2>操作步骤</h2>
+        <ol>
+          <li>保存当前底稿，选中要写入的单元格。</li>
+          <li>点「底稿引用」，选择目标底稿文件（<code>.xlsx</code> / <code>.xls</code> / <code>.xlsm</code> 等）。</li>
+          <li>在列表中选择工作表并确认。</li>
+        </ol>
+        <h2>结果与规则</h2>
+        <ul>
+          <li>链接地址指向原底稿，子地址指向所选工作表的 A1；默认显示名为「底稿名-工作表名」。</li>
+          <li>不能引用当前底稿自身；文件名含 <code>#</code> 的目标会被拒绝。</li>
+          <li>目标底稿已经在同一 Excel 中打开时直接使用，不会关闭它，也不会丢弃未保存修改。</li>
+          <li>能确认是同一本的别名（8.3 短文件名、正斜杠写法）同样直接使用；无法确认的映射盘 / UNC 别名按同名冲突拒绝，不打开也不关闭已打开工作簿。</li>
+          <li>目标底稿未打开时以只读方式临时打开，用完关闭，不保存期间的修改。</li>
+          <li>同名但路径不同的工作簿已打开时，不打开目标并提示先处理同名冲突；若同名工作簿与当前底稿相同（路径写法认不出自己时）会提示不能引用当前底稿自身。</li>
+          <li>Re-Filing 会把它识别为「目标底稿 · 不复制」，交付时目标底稿是否随件需人工保证。</li>
+        </ul>
+      </section>
+
+      <section class="topic" id="rename">
+        <h1>9. 重命名链接显示名</h1>
+        <p>只修改链接单元格里的显示文字，不改变链接指向，也不改名磁盘文件。</p>
+        <ul>
+          <li>选中一个或多个链接单元格，点「重命名」。</li>
+          <li>多选时按行序逐个弹窗；留空或取消会停止后续操作，已经完成的修改保留。</li>
+          <li>只处理普通文件链接；网页地址、邮箱地址不在处理范围内。</li>
+          <li>2.0 对所有本地 / 局域网文件链接生效（不再限于「附件」夹内）。</li>
+          <li>重命名后的显示名可以成为归档后的文件名：在 Re-Filing 预览里对该行点「显示名称」。</li>
+        </ul>
+      </section>
+
+      <section class="topic" id="cellref">
+        <h1>10. 引用选定单元格</h1>
+        <p>把「另一份工作簿 → 某张工作表 → 某个单元格」的内容直接显示到底稿单元格里。写入的是<b>内容快照 + 超链接</b>，不随源文件变化，点击可跳回源单元格。</p>
+        <h2>标准操作流程</h2>
+        <ol>
+          <li>在底稿里选中要写入的单元格（可纵向多选），点「拾取单元格」。按钮变成「结束拾取」表示拾取进行中；底稿需先保存。</li>
+          <li>点「打开源工作簿」选择源文件，或直接切换到已经打开的源工作簿。未打开的文件以只读方式打开；浏览窗默认落在当前底稿所在目录。</li>
+          <li>在源工作簿里点一下要引用的格子（可切换工作表后再点）。功能区右侧实时预览两行：
+            <ul>
+              <li><b>内容</b>：源格内容 + 箭头标出「取自哪个源格 → 写到哪个目标格」。</li>
+              <li><b>提示</b>：下一步怎么做，或最近一次写入的结果 / 提醒。</li>
+            </ul>
+          </li>
+          <li>点「插入引用」写入。停在源工作簿里连续点格子、连续点「插入引用」，会依次写进下一个目标格。</li>
+          <li>一批目标格全部写完自动结束拾取并回到底稿、选中目标区域；中途可再点一次「结束拾取」取消。</li>
+        </ol>
+        <h2>写入规则</h2>
+        <ul>
+          <li>显示的是<b>插入时</b>的内容快照；数值、日期连同数字格式照搬；文本按文本写入（前导零不丢）；快照首尾填充空白去掉，中间空格保留，只有空白的格子按空格子处理。</li>
+          <li>单个快照最多 200 个字符；源格是错误值（如 <code>#N/A</code>）时只保留超链接显示文字。</li>
+          <li>单元格本身是普通超链接，点击跳到源工作簿的该表该格；Re-Filing 识别为「目标底稿 · 不复制」。</li>
+          <li>在源工作簿里只写空的目标格；目标格已有内容时，要回到底稿再点一次「插入引用」才会覆盖。</li>
+          <li>点的正好是当前已选中格子时不会直接写：先显示预览并提示「已选中此格，再点「插入引用」」，属于两步确认。</li>
+          <li>源单元格为空、目标单元格有公式或被锁定、源工作簿未保存、底稿或源是网页路径（此功能要求本地路径）时不写入，原因显示在提示行。</li>
+          <li>写入的是内容快照而非公式；源数据变化不会自动刷新。</li>
+        </ul>
+        <h2>打开源工作簿的关闭规则</h2>
+        <ul>
+          <li>原本就打开的源工作簿和目标底稿直接使用，AttachLink 不关闭，未保存修改不会丢。</li>
+          <li>由本功能只读临时打开的副本：未被改动、仍为只读且已保存的，在结束拾取 / 取消时直接关闭不保存；被改过、另存过或打开就带未保存状态的会保留，由你决定是否保存或关闭。</li>
+          <li>干净但暂时关不掉的副本会保留跟踪，下次拾取或退出 Excel 时再试；可能同时有多本，多本提示只说份数。</li>
+          <li>改过的副本保存或另存后，提示改用当前文件名，加载项不再自动关闭它。</li>
+          <li>手动卸载加载项时只做最后一次关闭尝试，之后仍开着的副本不再跟踪；正常退出 Excel 时副本随 Excel 关闭。</li>
+          <li>拾取中只是切换到另一个工作簿不会换源；要改在那里取数，在它的格子上点一下即可。</li>
+        </ul>
+        <div class="note">提示行会在结果后附「仍开着」的短说明；完整原因和处理方法见该行的鼠标悬停提示。</div>
+      </section>
+
+      <section class="topic" id="update-group">
+        <h1>11. 关于：检查更新与使用帮助</h1>
+        <p>功能区最右侧「关于」组包含两个小按钮，都不占用 Excel，可在没有工作簿时使用。</p>
+        <h2>检查更新</h2>
+        <ul>
+          <li>本机有安装器副本（<code>%LOCALAPPDATA%\Programs\AttachLink\AttachLinkSetup.exe</code>）时，异步启动它并带上 <code>/ribbon-check-update</code>，在单独的安装器窗口里检查。</li>
+          <li>没有安装器副本时改为打开 AttachLink 发布页（<code>https://github.com/jasonisbrave/attachlink/releases</code>）。</li>
+          <li>Excel 以管理员身份运行（例如鼎信诺拉起的 Excel）且没有副本时，不直接打开浏览器（浏览器也会跟着提权），改为弹对话框给出发布页地址，并先问是否把地址放进剪贴板；点「否」不碰剪贴板。</li>
+          <li>更新清单与安装包优先直连 GitCode，失败后自动用 GitHub 地址兜底；失败提示会指引到 GitHub 发布页查看和下载。</li>
+          <li>检查期间可继续使用 Excel；有新版本时先保存并关闭 Excel，再运行安装器更新。</li>
+          <li>Re-Filing 是独立程序，更新由它自己的启动检查或它的发布页负责；AttachLink 功能区不再提供归档工具更新入口。</li>
+        </ul>
+        <h2>使用帮助</h2>
+        <ul>
+          <li>在 Excel 内弹出帮助窗口（原生窗体：左侧主题列表、右侧正文、上一主题 / 下一主题 / 关闭），直接显示本离线帮助手册的 25 个主题。</li>
+          <li>不启动浏览器、不联网；管理员身份运行的 Excel（鼎信诺环境）也能正常打开，不会与提权冲突。</li>
+          <li>帮助内容读取自随安装部署的 <code>AttachLinkHelp.html</code>；文件缺失时弹框提示重新运行安装器「一键安装」。</li>
+          <li>也可用浏览器直接打开 HTML 查看图文 / 搜索 / 打印版：<code>%APPDATA%\Microsoft\AddIns\AttachLinkHelp.html</code> 或 <code>C:\Program Files\AttachLink\AttachLinkHelp.html</code>。</li>
+        </ul>
+      </section>
+
+      <section class="topic" id="link-behavior">
+        <h1>12. 链接地址与保存归一化</h1>
+        <ul>
+          <li>刚插入的链接是绝对地址；Excel 在条件允许时保存会把地址改成相对路径（指向源文件当前位置）。</li>
+          <li>保存前归一化只处理「已经指向当前底稿『附件』夹、又被 Excel 改成绝对地址」的链接（搬移底稿后会出现），保存时改回相对地址。</li>
+          <li>网页路径底稿不参与归一化，保持本地绝对地址。</li>
+          <li>保存归一化失败时状态栏会留下提醒文字；极端时序下可能让 Excel 重新打开加载项一次，重启 Excel 即恢复。</li>
+          <li>一个单元格最多一个超链接；目标格已有链接时会被替换。替换失败时旧链接不会自动恢复。</li>
+          <li>对已有内容的目标格，自动续排会跳过；预先选中的目标格会被写入并替换原链接。</li>
+        </ul>
+      </section>
+
+      <section class="topic" id="onedrive">
+        <h1>13. OneDrive 与网页路径</h1>
+        <h2>已同步到本机的文件夹</h2>
+        <p>OneDrive / SharePoint 已同步到本机的文件夹按普通本地路径处理：附件链接、文件夹链接、底稿引用、引用单元格都能用。</p>
+        <h2>按需文件（云占位符）</h2>
+        <ul>
+          <li>按需文件在本机只是占位符，打开时才下载。AttachLink <b>不会替你触发下载</b>。</li>
+          <li>「打开源工作簿」与「底稿引用」遇到未下载文件会直接提示并停止。</li>
+          <li>处理办法：在资源管理器里右键该文件选「始终保留在此设备上」，等同步完成后再操作。</li>
+        </ul>
+        <h2>网页路径底稿</h2>
+        <ul>
+          <li>在桌面 Excel 中打开 SharePoint / OneDrive 网页路径底稿时，插入附件、文件夹引用和底稿引用可用，链接固定写本地绝对路径（不写相对路径，也不写 web 地址）。</li>
+          <li>引用单元格仍要求底稿和源工作簿都是本地路径。</li>
+          <li>2.0 没有断链修复；源文件移动、改名或失去访问权限后链接可能失效，需要手工处理。</li>
+        </ul>
+      </section>
+
+      <section class="topic" id="limits">
+        <h1>14. 2.0 已知限制</h1>
+        <ul>
+          <li>2.0 是轻量编制端：<b>没有</b>附件清单 / 体检、断链修复、附件版本更新、附件删除、归档迁移、源文件台账和 SHA-256 基线；这些能力属于 1.x 线。</li>
+          <li>没有单元格右键菜单，也没有「归档」按钮；归档由独立程序 Re-Filing 完成。</li>
+          <li>选项卡只能追加在标签行最后，不能锚定到鼎信诺「底稿」之后。</li>
+          <li>文件名或相关文件夹名含 <code>#</code> 的链接会被拒绝。</li>
+          <li>批量自动续排最多 200 格，跳过非空格与合并格；单个单元格内容快照最多 200 字符。</li>
+          <li>单元格引用是内容快照，并不自动刷新。</li>
+          <li>源文件移动或断网后链接可能失效；2.0 不提供断链修复。</li>
+          <li>已打开的源 / 目标工作簿不被关闭；无法确认的映射盘 / UNC 别名按同名冲突拒绝。</li>
+          <li>目标文件或已打开工作簿位于断开的网络共享 / 映射盘时，打开前别名核对要等网络超时，期间 Excel 可能没有响应。</li>
+          <li>拾取期间在源工作簿点格子会让 Excel 把 <code>DisplayAlerts</code> / <code>ScreenUpdating</code> 复位为 True；拾取结束就不再触发。</li>
+          <li>可见 Excel 中新开工作簿重跑功能区回调时，Excel 偶发把 <code>ScreenUpdating</code> 复位为 True（只影响刷新，不影响数据）。</li>
+          <li>卸载加载项会清除 <span class="kbd">Ctrl</span>+<span class="kbd">Shift</span>+<span class="kbd">K</span>；若别的加载项也用了这组快捷键需重新打开 Excel。</li>
+          <li>单机单账户部署：不支持多用户 / 终端服务器共用；固定计划任务会被后安装账户覆盖。</li>
+          <li>安装器与 Re-Filing 均未做 Authenticode 签名，安全软件可能提示或拦截。</li>
+          <li>系统盘不是 C: 的机器：脚本固定使用 <code>C:\Program Files\AttachLink</code>，安装器核对可能误报，健康检查全通过则不影响使用。</li>
+        </ul>
+      </section>
+
+      <section class="topic" id="refiling-overview">
+        <h1>15. Re-Filing 是什么</h1>
+        <p>Re-Filing 是独立的归档程序（由合作者 YehOlt 维护，不随 AttachLink 安装包分发，版本以它自己的更新检查为准）。一句话：把「链接」变成「自带文件的链接」，让底稿离开原电脑也能点开。</p>
+        <h2>它做三件事</h2>
+        <table>
+          <tr><th>环节</th><th>做什么</th></tr>
+          <tr><td><b>找</b></td><td>扫描指定文件夹里所有 Office 底稿，列出每一条超链接，判断它指的文件现在还在不在。</td></tr>
+          <tr><td><b>收</b></td><td>把还在的文件复制进底稿文件夹下的 <code>附件\</code>，再把底稿链接改指向这份副本。</td></tr>
+          <tr><td><b>记</b></td><td>把「这条链接原来指哪、现在归档成什么名、内容指纹是多少」写进台账与流水，下次扫描能发现外部文件被改、改名、移动或删除。</td></tr>
+        </table>
+        <div class="note"><b>重要前提</b>：归集是<b>复制</b>，不动原文件。原文件在哪还在哪，程序从不会移动、改名或删除它。</div>
+        <h2>它不做什么</h2>
+        <ul>
+          <li>不负责插入链接或改显示名（那是 AttachLink 的工作）。</li>
+          <li>不把指向底稿的链接复制成附件：底稿内跳转（<code>#</code> 锚点指向自己）与底稿间索引（指向同工作夹另一份 Office 底稿）均标为「不复制」，不归集、不开放勾选，也没有改挂入口。</li>
+          <li>不处理 <code>.xls</code> / <code>.xlsb</code> 等老格式底稿；请先另存为 <code>.xlsx</code>。损坏或加密的 Office 文件标「格式异常 · 已跳过」。</li>
+          <li>只处理所选<b>顶层</b>的 Office 文件；子目录里的底稿标「范围外 · 子目录底稿，不归集」。</li>
+        </ul>
+      </section>
+
+      <section class="topic" id="refiling-start">
+        <h1>16. 启动与界面</h1>
+        <h2>启动方式</h2>
+        <ul>
+          <li>在安装器主界面点「下载 Re-Filing 最新版」，选择一个文件夹；之后双击该文件夹里的 <code>Re-Filing*.exe</code>（下载完成提示里有完整路径）。</li>
+          <li>它不随包分发、没有开始菜单快捷方式，也不安装到固定目录；下载位置记录在 <code>%LOCALAPPDATA%\Programs\AttachLink\refiling.json</code>。</li>
+          <li>AttachLink 不查找、不启动 Re-Filing；两者互不依赖版本。</li>
+          <li>Re-Filing 一次只允许一个实例；已在运行时再打开不会另开，请切换到已打开的窗口。</li>
+          <li>启动时会联网检查新版本，短暂弹出「检查新版本」小窗属正常现象。</li>
+        </ul>
+        <h2>主界面明细表 —— 看结果</h2>
+        <table>
+          <tr><th>列</th><th>含义</th></tr>
+          <tr><td>链接所在位置</td><td>哪个底稿、哪个工作表、哪个单元格。主界面双击该行任意一列可打开修复 / 详情窗。</td></tr>
+          <tr><td>源路径</td><td>台账为这条链接登记的源文件路径。桌面、文档、下载等位置省略 <code>%USERPROFILE%</code> 前缀；<code>%USERPROFILE%\OneDrive\…</code> 显示为 <code>%OneDrive%\…</code>；太长被截断时鼠标停留可看全文。</td></tr>
+          <tr><td>执行情况</td><td>这一行归集后是什么结果，或现在需要做什么（例如「可归集 · 勾选后复制」「已归档 · 外部源文件一致」）。</td></tr>
+          <tr><td>状态</td><td>短标签：可归集 / 已归档 / 断链 / 待同步 / 待校验等。</td></tr>
+        </table>
+        <p>右上角还有统计行（匹配 / 源文件 / 断链 / 待校验 / 局域网 / 已归集）、「只看待处理」筛选和「只看文件夹」筛选（仅当结果里存在文件夹链接时出现，两者互斥）。</p>
+        <h2>链接归集清单窗 —— 做操作</h2>
+        <table>
+          <tr><th>列 / 控件</th><th>用途</th></tr>
+          <tr><td>勾选</td><td>只有程序有把握的行才能勾；同一源路径的几处链接联动勾选，按住 <span class="kbd">Ctrl</span> 点只动这一行。</td></tr>
+          <tr><td>链接所在位置</td><td>双击或右键打开底稿并定位到该链接单元格；清单窗只看不修，修复回主界面。</td></tr>
+          <tr><td>链接显示文字</td><td>底稿里的蓝字；勾它前面的方框 = 用这段文字当附件名。</td></tr>
+          <tr><td>源文件名</td><td>原文件名；勾它前面的方框 = 用原名当附件名。</td></tr>
+          <tr><td>自定义附件名*</td><td>自己输入名字；不带扩展名会自动补原扩展名。</td></tr>
+          <tr><td>统一后附件名</td><td>最终落盘的名字，只读预览。</td></tr>
+          <tr><td>状态 / 附件夹文件名</td><td>状态与主界面状态列一字不差；附件夹文件名显示预计落在 <code>附件\</code> 下的路径。</td></tr>
+        </table>
+        <p>清单窗底部有「归集 / 同步」按钮、「仅看断链」筛选与「已选 N 项」计数；工具条有全选 / 全不选 / 全部展开 / 全部折叠。左上角三个方框（勾选 / 显示文字 / 源文件名）都可点，只有勾选列决定这行要不要处理。</p>
+        <h2>归档历史 —— 查流水与核验</h2>
+        <ul>
+          <li>主界面打开「归档历史」，里面三页：<b>操作记录</b>（人话流水）、<b>操作记录明细</b>（原始记录，双击上一页任一行跳到此处）、<b>hash 核验</b>（流水登记的内容标记与附件实际文件逐个比对）。</li>
+          <li>核验页文件行结果四种：一致 / 不一致（附件被手工替换）/ 缺失（副本不见了）/ 无记录（多半是手工放进附件夹）。</li>
+          <li>文件夹行按整体追踪，不登记内容标记，只回答副本目录「存在 / 缺失」，可展开查看目录内文件（现场读取，不参与 hash 核验）。</li>
+        </ul>
+        <h2>其他工具按钮</h2>
+        <ul>
+          <li>主界面工具栏包含「＋ 选择文件夹」「刷新」「清空」等；扫描前需选定具体项目文件夹。</li>
+          <li>「生成附件目录」会把归档台账写成底稿根目录下的 <code>！附件目录.xlsx</code>（含超链接位置 / 显示名称 / 对应附件 / 操作人 / 修改时间，全部相对路径，整夹拷走后仍可用）；扫描会排除这份清单。</li>
+          <li>「设置」「关于」等按钮以当前版本界面提示为准。</li>
+        </ul>
+      </section>
+
+      <section class="topic" id="refiling-flow">
+        <h1>17. 归档操作流程</h1>
+        <p>顺序固定：先选文件夹并扫描，再决定哪些交给程序批量做，剩下的逐条处理。</p>
+        <h2>第 1 步：选底稿文件夹 · 扫描</h2>
+        <ol>
+          <li>点主界面左上「扫描链接」，选择<b>底稿文件夹</b>（放 xlsx 的那一层，不是它的上级）。</li>
+          <li>桌面、文档、OneDrive 这类同步根或用户主目录本身会被拒绝（范围太大）；放在它们里面的具体项目文件夹（如 <code>OneDrive\项目文件夹\财报底稿</code>）可以。</li>
+          <li>扫描是只读操作，不动任何文件；进度窗显示正在读哪份底稿、解析哪个部件、分析哪条超链接、在哪个路径查找，可随时点「停止检测」中断，停止后不改动任何文件。</li>
+          <li>源文件仅在云上未下载到本机时标「仅在线 · 未核对」；程序只查属性，不主动下载；要归集需先把源文件钉回本机，勾选归集时系统可能自行取回（OneDrive 水化）。</li>
+          <li>疑似位置找完仍有断链时，扫描结束会问一次：全盘找一找 / 指定工作文件夹 / 跳过。按 Esc 或直接关窗都算跳过。</li>
+        </ol>
+        <h2>第 2 步：勾选 → 归集 / 同步</h2>
+        <ol>
+          <li>扫描完成后清单窗自动打开；关掉后可从「处理结果」面板右上角「打开链接清单」再打开。</li>
+          <li>逐行勾选要处理的链接，再点底部「归集 / 同步」。</li>
+          <li>勾一处，同源一起勾：同一源路径的几处链接一起勾上、一起取消；某一处确实不能一起动时（如那份底稿被占用），按住 <span class="kbd">Ctrl</span> 点勾选只改这一行。</li>
+          <li>只处理勾上的行：没勾的待同步链接不动，下次扫描仍在原地。</li>
+          <li>归集完成弹出「处理完成」窗，按「同步外部更新 → 附件改名 → 新归集」三段报数。改名只在勾选并选定新名字时执行；只勾不改名则静默跳过。</li>
+        </ol>
+        <div class="note">「已同步」只代表这次真写进去了：若需要拆共用副本而相关底稿不在本次范围，或源文件此刻读不到，该行留在「待同步」，完成窗另报「N 项未同步，见日志」，下次扫描继续跟进。替换中途失败不会留下半截副本。</div>
+        <h2>第 3 步：回主界面双击逐条</h2>
+        <ol>
+          <li>勾选框是灰的行，程序不替你决定；在主界面明细表双击该行（任意一列均可）处理。</li>
+          <li>文件断链行 → 打开修复窗，从候选里挑或自己选路径，点「应用修复」；候选不对时用「方式二 自选路径」手动指定。</li>
+          <li>文件夹断链行（状态「断链 · 文件夹」）→ 双击打开详情 → 点「强制重指」→ 选目录；文件夹不按内容找回。</li>
+          <li>已归档行 → 打开详情窗，可看三方信息（台账登记、外部现状、附件副本），并可「强制重指」。</li>
+          <li>修复窗 / 详情窗顶部蓝字「底稿名 · 工作表!单元格」单击即可打开底稿并定位到该单元格。</li>
+          <li>详情窗里源文件、源文件夹、附件副本文字本身是链接，单击打开或定位；底栏为「强制重指 / 关闭」。</li>
+        </ol>
+        <div class="warn">归档完成前保持本目录下的底稿关闭；归档后若链接仍是绝对地址，先确认是否真的执行了归集以及归集时底稿是否被占用。</div>
+      </section>
+
+      <section class="topic" id="refiling-status">
+        <h1>18. 扫描状态与处置</h1>
+        <p>下表依据 Re-Filing 0.9.1「状态词典」整理，说明常见「执行情况 / 状态」类别。界面实际文字以当前版本为准。</p>
+        <table>
+          <tr><th>状态 / 执行情况</th><th>含义</th><th>能否勾选与处置</th></tr>
+          <tr><td>可归集 · 勾选后复制（可归集）</td><td>源文件在初始位置存在，链路正常</td><td>能勾；归集后为「已归档 · 外部源文件一致 / 已归档」</td></tr>
+          <tr><td>可归集 · 仅在线 · 未核对（可归集 · 仅在线）</td><td>源文件仅在云上未下载到本地</td><td>能勾；归集时系统可能取回源文件；只查属性、不主动下载，读取失败会如实标未核对</td></tr>
+          <tr><td>可归集 · 勾选后整包复制（文件夹）</td><td>链接指向外部文件夹（不在附件内）</td><td>能勾；整包复制目录（含子目录）进附件</td></tr>
+          <tr><td>已归档 · 外部源文件一致（已归档）</td><td>已归档且外部源内容与台账一致</td><td>不能勾（灰勾）；在主界面双击看详情，外部有变才重新开放勾选</td></tr>
+          <tr><td>外部内容已更新 · 待同步（待同步 / 已改名）</td><td>源文件内容已更新，或同文件夹改名但内容一致</td><td>能勾；归集 / 同步会用外部新版覆盖附件副本或只更新台账源路径</td></tr>
+          <tr><td>外部源文件疑似旧版 · 待确认（疑似旧版）</td><td>外部文件修改时间早于台账登记时间，像被换回旧版</td><td>能勾但归集前逐条弹窗问：保留较新版本 / 用外部覆盖 / 取消归集；选保留则本次不动、重启仍提示</td></tr>
+          <tr><td>断链 · 疑似移动 / 断链 · 候选近似名 / 断链</td><td>源位置无文件；同目录近似名或别处同名等线索</td><td>不能勾；主界面双击打开修复窗核对候选或手动指定路径。后缀不同直接按缺失处理</td></tr>
+          <tr><td>断链 · 文件夹（文件夹）</td><td>文件夹链接指向的目录已不存在</td><td>不能勾；主界面双击详情 → 强制重指选新目录；文件夹不按内容找回</td></tr>
+          <tr><td>断链 · 局域网不可访问</td><td>网络共享打不开（对方关机、断网）</td><td>不能勾；修好共享后重新扫描（首次登记）；已归档的另见下一行</td></tr>
+          <tr><td>局域网无法访问 · 附件副本保留</td><td>已归档源在局域网共享且此刻连不上</td><td>不勾、不算异常也不进待处理；附件副本照旧可用，共享恢复后重扫自动比对</td></tr>
+          <tr><td>外部源文件已删除 · 附件副本保留（外部已删）</td><td>源位置无文件且无线索；附件副本仍可用</td><td>不能勾；主界面双击详情，可按「同一文件夹里时间更新的同后缀文件」等线索选「用这份」或强制重指</td></tr>
+          <tr><td>外部源文件已改名 → 新文件名 · 待同步</td><td>已归档链接在同一文件夹内改名且内容一致</td><td>能勾；同步只更新台账源路径，附件副本不动</td></tr>
+          <tr><td>外部源不在原位置 · 同内容文件疑似移动</td><td>换了文件夹但找到同内容文件</td><td>不能勾；只作线索，在详情窗三段候选中点「用这份」核对</td></tr>
+          <tr><td>异常 · 源文件指向附件夹</td><td>链接直接指向附件里的副本，未登记真源</td><td>不能勾；主界面双击详情 → 强制重指选附件夹以外的真源</td></tr>
+          <tr><td>底稿内跳转 · 不复制 / 底稿间索引 · 不复制</td><td># 锚点指向当前底稿自身，或指向同工作夹另一份 Office 底稿</td><td>不能勾；设计上不复制、不归集、无改挂入口</td></tr>
+          <tr><td>范围外 · 子目录底稿，不归集</td><td>底稿放在所选文件夹的子目录里</td><td>不能勾；移到顶层后重新扫描</td></tr>
+          <tr><td>格式异常 · 已跳过</td><td>不是有效 Office 文件或解析失败</td><td>不能勾；检查文件是否损坏或加密</td></tr>
+          <tr><td>已归档 · 无法跟踪，替换需重指</td><td>文件夹链接归档后的正常状态；文件夹不追踪内容变化</td><td>不能勾；主界面双击详情 → 强制重指选新目录整包替换</td></tr>
+          <tr><td>仅在线 · 未核对 / 未核对（读失败）</td><td>源仅在云上，或权限不足 / 被独占 / 路径过长读不到内容</td><td>不能勾；先钉回本机或处理权限占用后重扫</td></tr>
+        </table>
+        <div class="note">能勾的行不管入口是首次归集还是待同步，归集后都落到「已归档」；灰勾的行归集一个都不碰，保持原状态等你回主界面双击逐条处理。</div>
+      </section>
+
+      <section class="topic" id="refiling-advanced">
+        <h1>19. 附件名、改名与强制重指</h1>
+        <h2>附件名怎么定</h2>
+        <p>这里定的是复制进 <code>附件\</code> 的副本名称，原文件在哪、叫什么都不会动。四种来源，优先级从高到低：</p>
+        <table>
+          <tr><th>想要的名字</th><th>怎么操作</th><th>结果</th></tr>
+          <tr><td>原文件名（默认）</td><td>什么都不勾、不填</td><td>落 <code>附件\原文件名</code></td></tr>
+          <tr><td>底稿里的显示文字</td><td>勾「链接显示文字」前的方框</td><td>用那段蓝字，缺扩展名自动补原扩展名</td></tr>
+          <tr><td>源文件名</td><td>勾「源文件名」前的方框</td><td>用磁盘上的原名，不补不改</td></tr>
+          <tr><td>自己起的名字</td><td>在「自定义附件名*」输入</td><td>没写扩展名就补原扩展名；写了照填</td></tr>
+        </table>
+        <ul>
+          <li>同名冲突：附件里已有同名但来自另一个源时，自动落 <code>原名_1</code>、<code>_2</code>；内容相同若可共用按规则处理，不同源不覆盖并另起名。</li>
+          <li>已归档后改名：在清单窗里选新名再归集，附件副本改名、底稿链接改指，台账归档名同步更新。</li>
+          <li>文件夹行名字不让改：目录名由源目录决定，同源多处必须指向同一个副本；换目录只有「强制重指」一个口子。</li>
+          <li>同一个外部文件夹以前归档成什么名字，以后再归集仍用那个名字；只有从没登记过的同名不同源才按顺序起 <code>_1</code>、<code>_2</code>。</li>
+          <li>几处链接共用一份副本而只有一部分来源变了：没变的仍用旧副本，变动处另复制 <code>原名_1</code> 并改指；若需拆共用副本但相关底稿找不到或打不开，则该处记「未同步」，不覆盖共用副本。</li>
+        </ul>
+        <h2>主界面双击与详情 / 修复窗</h2>
+        <ul>
+          <li>在主界面表格任意一列双击：
+            <ul>
+              <li>文件断链 / 疑似行：打开修复窗；</li>
+              <li>已归档行、文件夹断链行：打开详情窗（可查看三方信息、使用「强制重指」等）。</li>
+            </ul>
+          </li>
+          <li>修复窗候选表按可能性排序（内容一致 → 同名但内容不同 → 名字相近）；鼠标划过可看完整路径；下方「方式二 自选路径」固定在候选表下方，内容再多也可见。</li>
+          <li>详情窗候选分三段：同一文件夹里可能是改名后的源 → 别处找到同内容文件 → 仅时间较新（弱线索）；每段右侧「用这份」，点后进入确认窗。</li>
+          <li>确认窗只列「将要发生」的三项（附件副本、底稿链接、以后追踪）和一条可改路径。</li>
+          <li>同源的其他处直接一并改完，不逐个询问。</li>
+        </ul>
+        <h2>强制重指（换源的唯一入口）</h2>
+        <ul>
+          <li>用于已归档行需要更新源、或文件夹换源、或源指向附件夹等异常场景。</li>
+          <li>文件夹强制重指：对话框定位到原源的上一级目录；选新目录后整包替换，新副本完整落盘后删除旧目录（不留副本），版本号加一，同源几处一起改；完成后提示「共 N 处，已更新 N 处（含 M 处同源链接）」。</li>
+          <li>程序内的选源入口都拒绝指向当前项目的 <code>附件</code> 夹；桌面 / 文档 / OneDrive 里恰巧也叫「附件」的目录不受影响。</li>
+        </ul>
+        <h2>操作记录与状态文件</h2>
+        <ul>
+          <li><code>附件\_history\auditlog.jsonl</code>：流水，每次归集 / 重指 / 改名的记录，按时间只追加。</li>
+          <li><code>附件\_history\link_ledger.json</code>：台账，记每条链接的源路径、内容标记、用哪份附件副本、被哪些位置引用、版本号。</li>
+          <li>这两个文件由 Re-Filing 自己读写；AttachLink 不读不写。<code>_history</code> 是隐藏目录，删掉会丢版本号、外部变动检测与归档历史。</li>
+        </ul>
+      </section>
+
+      <section class="topic" id="refiling-limits">
+        <h1>20. 附件目录结构与 Re-Filing 限制</h1>
+        <h2>附件目录结构</h2>
+        <pre>财报底稿\
+├─ 4101 货币资金.xlsx        ← 底稿，链接被改写指向附件
+├─ 4103 应收票据.xlsx
+└─ 附件\                     ← 归档区，所有副本平铺在这里
+   ├─ 银行对账单.xlsx
+   ├─ 测试用文件夹\          ← 文件夹链接是整包目录
+   └─ _history\              ← 隐藏目录：台账与流水
+      ├─ link_ledger.json
+      └─ auditlog.jsonl</pre>
+        <h2>注意事项</h2>
+        <ul>
+          <li><b>单实例</b>：一次只允许一个 Re-Filing 实例；已在运行时请切换窗口。</li>
+          <li><b>关闭底稿</b>：归档改写要求底稿文件未被占用；归档完成前保持本目录下的底稿关闭。覆盖附件时目标被占用会重试 3 次，仍失败则报错并保持旧副本原样。</li>
+          <li><b>只处理顶层底稿</b>：子目录里的底稿标「范围外 · 子目录底稿，不归集」，需移到顶层再扫。</li>
+          <li><b>文件夹线不追踪</b>：文件夹归档后只显示「已归档 · 无法跟踪，替换需重指」，不比对内容、不查改名移动删除；要换内容只能强制重指。</li>
+          <li><b>底稿引用不归集</b>：底稿内跳转 / 底稿间索引均不复制，交付时目标底稿是否随件需人工保证。</li>
+          <li><b>老格式底稿不归档</b>：<code>.xls</code> / <code>.xlsb</code> 先另存为 <code>.xlsx</code>。</li>
+          <li><b>首次登记找不到文件</b>：只能靠名字找候选，同名为「疑似移动」、同目录同后缀近似名为「候选近似名」，均不可勾选，需在主界面双击确认；候选不跨文件夹找。</li>
+          <li><b>疑似旧版</b>：不自动决定，归集前逐条弹窗由你选择保留 / 覆盖 / 取消。</li>
+          <li><b>权限差异</b>：鼎信诺环境里的 Excel 以管理员身份运行，而从普通桌面直接打开的 Re-Filing 是普通权限；归档前先关闭底稿可避开占用误判与文件锁。真实鼎信诺环境仍需人工验收。</li>
+          <li><b>未签名</b>：Re-Filing 未做 Authenticode 签名，安全软件可能提示；只使用可信来源文件。</li>
+        </ul>
+      </section>
+
+      <section class="topic" id="troubleshooting">
+        <h1>21. 常见问题与排障</h1>
+        <table>
+          <tr><th>现象</th><th>处理</th></tr>
+          <tr><td>普通 Excel 没有「AttachLink」选项卡</td><td>跑健康检查，重点看 <code>user.file</code>、<code>user.open</code>、<code>user.trusted</code>、<code>user.disabled</code>；彻底退出 Excel 后重开</td></tr>
+          <tr><td>鼎信诺里没有「AttachLink」选项卡</td><td>确认使用「一键安装」而非「仅安装加载项」；检查机器级计划任务、HKLM 信任、版本与看门狗日志</td></tr>
+          <tr><td>两级版本不一致</td><td>用新版本安装器重新「一键安装」，不要只替换其中一级</td></tr>
+          <tr><td>找不到 Re-Filing</td><td>在安装器里点「下载 Re-Filing 最新版」记下保存路径（也写在 <code>%LOCALAPPDATA%\Programs\AttachLink\refiling.json</code>）；它不随包、没有开始菜单入口</td></tr>
+          <tr><td>实时预览不跟着点格子变</td><td>只有拾取进行中才刷新：按钮应显示「结束拾取」；不是的话先点「拾取单元格」</td></tr>
+          <tr><td>Re-Filing 提示已在运行</td><td>切到已打开的 Re-Filing 窗口，把目录粘贴进文件夹栏再扫描</td></tr>
+          <tr><td>归档后链接仍是绝对地址</td><td>确认已在 Re-Filing 完成归集，且归档时底稿没被 Excel 占用</td></tr>
+          <tr><td>重命名提示未发现可重命名的文件链接</td><td>只处理普通文件超链接；网页地址、邮箱地址不在范围</td></tr>
+          <tr><td>点「检查更新」提示本机没有安装器副本</td><td>本机用脚本或手动装的；到发布页查看新版本，或用安装器重新一键安装</td></tr>
+          <tr><td>检查更新失败</td><td>常见原因：没联网 / GitCode 与 GitHub 都不可达；清单签名校验失败；本机版本号读不出。稍后重试或到 GitHub 发布页手动下载</td></tr>
+          <tr><td>在鼎信诺（管理员 Excel）点检查更新弹出网址提示框</td><td>预期行为：没有安装器副本时不直接以管理员权限打开浏览器；按提示在普通桌面浏览器打开，或先把地址复制到剪贴板。使用帮助则在 Excel 内弹框显示，不受管理员身份影响</td></tr>
+          <tr><td>文件名含 <code>#</code> 被拒绝</td><td>Excel 会截断链接地址；先重命名文件 / 文件夹再插入</td></tr>
+          <tr><td>OneDrive 按需文件打不开源工作簿</td><td>先在资源管理器右键「始终保留在此设备上」，同步完成后再操作</td></tr>
+          <tr><td>安装结果提示旧版内容仍在</td><td>看 <code>%TEMP%\AttachLinkSetup.log</code> 的「[安装检查]」行，按提示处理后重新一键安装</td></tr>
+        </table>
+      </section>
+
+      <section class="topic" id="healthcheck">
+        <h1>22. 健康检查与日志</h1>
+        <h2>健康检查</h2>
+        <p>只读检查用户级与机器级文件、版本哈希、OPEN 启用登记、受信任位置、禁用项、计划任务配置与看门狗日志心跳；不写注册表、不改文件、不启停任务、不启动 Excel。</p>
+        <ul>
+          <li>图形界面：安装器「更多选项 → 健康检查」。</li>
+          <li>命令行：<code>AttachLinkSetup.exe /healthcheck</code>。</li>
+          <li>源码环境：<code>powershell -NoProfile -ExecutionPolicy Bypass -File scripts\healthcheck.ps1</code>。</li>
+          <li>退出码：0 = 无异常；10 = 发现异常；1 = 检查脚本自身出错。「留意」不改变退出码。</li>
+        </ul>
+        <table>
+          <tr><th>状态</th><th>含义</th></tr>
+          <tr><td>【通过】</td><td>该项检查正常</td></tr>
+          <tr><td>【留意】</td><td>可用但有隐患，例如两级版本不一致、任务账户或触发器异常</td></tr>
+          <tr><td>【异常】</td><td>功能失效，例如文件缺失、OPEN 未启用、受信任位置错误或看门狗无心跳</td></tr>
+          <tr><td>【跳过】</td><td>未部署机器级时相关项跳过；需要鼎信诺时不能忽略这一组</td></tr>
+          <tr><td>【信息】</td><td>日志、OPEN 序列等诊断快照</td></tr>
+        </table>
+        <h2>判读要点</h2>
+        <ul>
+          <li>看门狗活性以<b>日志心跳</b>为准，不能只看任务是否存在或进程名是否出现。</li>
+          <li>计划任务跟踪的是看门狗启动器进程：看门狗运行期间任务状态应为 <code>Running</code>；<code>Ready</code> 表示任务当前没有在运行，需要结合心跳判断。</li>
+          <li>计划任务查询失败会显示「无法确认」，不能把查询失败当成「未部署」或「正常」。</li>
+        </ul>
+        <h2>主要日志</h2>
+        <table>
+          <tr><th>路径</th><th>内容</th></tr>
+          <tr><td><code>%TEMP%\AttachLinkSetup.log</code></td><td>安装、卸载、健康检查与更新结论；<code>[结果]</code>、<code>[安装检查]</code> 行</td></tr>
+          <tr><td><code>%TEMP%\AttachLinkWatchdog.log</code></td><td>看门狗发现、装载、初始化与错误记录</td></tr>
+          <tr><td>安装器「健康检查」</td><td>用户级文件、信任、启用登记、计划任务、心跳和诊断摘要</td></tr>
+        </table>
+        <p>反馈问题时请附 AttachLink 版本、Excel / WPS 版本、启动方式（普通 Excel 或鼎信诺）、健康检查摘要和相关日志时间点；注意遮去底稿名、客户名等敏感信息。</p>
+      </section>
+
+      <section class="topic" id="kernel">
+        <h1>23. 鼎信诺与看门狗</h1>
+        <h2>为什么需要机器级看门狗</h2>
+        <p>鼎信诺等审计软件通过 COM 自动化拉起 Excel 时，Excel 会跳过常见加载项初始化路径；鼎信诺以管理员身份运行时，高完整性 Excel 也不能依赖 HKCU 用户级信任与登记。因此需要一个外部常驻进程（看门狗）在 Excel 外发现可见工作簿窗口后装载 AttachLink 并显式初始化。</p>
+        <h2>机器级部署组成</h2>
+        <ul>
+          <li><code>C:\Program Files\AttachLink\</code> 下的 <code>AttachLink.xlam</code>、<code>watchdog.ps1</code>、<code>AttachLink.WatchdogLauncher.exe</code>、<code>AttachLink.Watchdog.exe</code>、<code>AttachLinkHelp.html</code>。</li>
+          <li>HKLM 受信任位置指向该目录。</li>
+          <li>登录计划任务（当前用户、最高权限）：动作 <code>C:\Program Files\AttachLink\AttachLink.WatchdogLauncher.exe</code>（不带参数；登录触发 + 每 5 分钟重复兜底）。</li>
+        </ul>
+        <h2>看门狗行为约束</h2>
+        <ul>
+          <li>只处理窗口所属进程为 <code>EXCEL.EXE</code> 的 Excel；不附着 WPS。</li>
+          <li>只附着 <code>Application.Visible=True</code> 的会话；后台隐藏实例不装载，变可见后再按规则处理。</li>
+          <li>不处理隐藏文档窗口；xlam 缺失时暂停附着。</li>
+          <li>已装载且在位标记（Cell 命令栏不可见标记控件，Tag 为 <code>AttachLinkCtx</code>）与版本可确认时不重复打开；缓存残留的带标记控件先清理再装载。</li>
+          <li>采用 Office Native OM 附着通道，不依赖 ROT、不注入进程；每次附着后释放对象引用。</li>
+          <li>外部装载后显式调用 <code>AttachLink_Initialize</code>，并核对初始化、在位标记 Tag 与版本三项；缺一项不算成功。</li>
+        </ul>
+        <h2>可选父进程白名单</h2>
+        <p>通过 <code>build\install-elevated.ps1 -WatchdogParentFilter "&lt;进程名&gt;"</code> 配置，默认不过滤。已有 <code>watchdog.conf</code> 在覆盖安装中保留；需清除时用 <code>-ClearWatchdogParentFilter</code>。白名单以 <code>-</code> 开头的无效项（旧版参数缺陷残留）安装时会自动清掉。</p>
+        <p>鼎信诺打开底稿后通常等待约 2～4 秒再检查功能区是否出现；未出现时先跑健康检查。</p>
+      </section>
+
+      <section class="topic" id="files">
+        <h1>24. 文件位置与退出码</h1>
+        <h2>主要文件位置</h2>
+        <table>
+          <tr><th>位置</th><th>内容</th></tr>
+          <tr><td><code>%APPDATA%\Microsoft\AddIns\AttachLink.xlam</code></td><td>用户级加载项</td></tr>
+          <tr><td><code>%APPDATA%\Microsoft\AddIns\AttachLinkHelp.html</code></td><td>用户级离线帮助手册</td></tr>
+          <tr><td><code>%LOCALAPPDATA%\Programs\AttachLink\AttachLinkSetup.exe</code></td><td>安装器副本（「检查更新」使用）</td></tr>
+          <tr><td><code>%LOCALAPPDATA%\Programs\AttachLink\refiling.json</code></td><td>记录「下载 Re-Filing 最新版」时用户所选文件夹；旧固定目录 <code>Re-Filing\</code> 会在升级/卸载时清理</td></tr>
+          <tr><td><code>C:\Program Files\AttachLink\</code></td><td>机器级加载项、看门狗脚本、.NET 启动器与看门狗、帮助手册</td></tr>
+          <tr><td><code>%TEMP%\AttachLinkSetup.log</code></td><td>安装器日志</td></tr>
+          <tr><td><code>%TEMP%\AttachLinkWatchdog.log</code></td><td>看门狗日志</td></tr>
+          <tr><td>项目目录同级 <code>附件\</code></td><td>Re-Filing 归档的附件副本</td></tr>
+          <tr><td>项目目录同级 <code>附件\_history\</code></td><td>Re-Filing 台账 <code>link_ledger.json</code> 与流水 <code>auditlog.jsonl</code></td></tr>
+        </table>
+        <h2>安装器常用静默参数</h2>
+        <pre>AttachLinkSetup.exe /install-all        一键安装
+AttachLinkSetup.exe /install            仅安装加载项
+AttachLinkSetup.exe /deploy-elevated    仅部署鼎信诺环境（维护用）
+AttachLinkSetup.exe /uninstall          一键卸载
+AttachLinkSetup.exe /uninstall-elevated 仅卸载机器级环境（维护用）
+AttachLinkSetup.exe /selfcheck          检查安装器内嵌载荷（退出码 0 = 齐全，3 = 有缺失）
+AttachLinkSetup.exe /healthcheck        只读健康检查</pre>
+        <h2>常见退出码</h2>
+        <table>
+          <tr><th>退出码</th><th>含义</th></tr>
+          <tr><td>0</td><td>成功 / 卸载完成且核验无残留</td></tr>
+          <tr><td>2</td><td>卸载未执行：Excel 正在运行或加载项文件被占用</td></tr>
+          <tr><td>8</td><td>机器级看门狗有残留，或管理员授权被取消</td></tr>
+          <tr><td>9</td><td>仅加载项列表登记未完全清理</td></tr>
+          <tr><td>10</td><td>用户级有残留，或健康检查发现异常</td></tr>
+          <tr><td>12</td><td>使用了其他管理员账户授权，机器级部署未执行</td></tr>
+          <tr><td>13</td><td>计划任务登记后回读不符合预期，鼎信诺环境未部署成功</td></tr>
+        </table>
+      </section>
+
+      <section class="topic" id="about">
+        <h1>25. 版本与反馈</h1>
+        <ul>
+          <li><b>AttachLink 2.0.0</b>（2.0 线，轻量编制版，尚未正式发布）。</li>
+          <li><b>Re-Filing</b>（合作者 YehOlt 维护，独立程序，自带更新检查；不随安装包分发）。</li>
+          <li>本手册为离线文件，随安装部署；内容依据项目 README、FAQ 与 Re-Filing 说明整理。</li>
+          <li>AttachLink 发布页（GitHub）：<code>https://github.com/jasonisbrave/attachlink/releases</code></li>
+          <li>Re-Filing 发布页：<code>https://github.com/YehOlt/Re-Filing/releases</code></li>
+        </ul>
+        <div class="note">若帮助内容与程序实际表现不一致，以当前版本程序与项目 README 为准；反馈问题时请附上版本、操作步骤、健康检查结果和相关日志。</div>
+      </section>
+
+      <div class="navbtns">
+        <button id="prevBtn" type="button">上一主题</button>
+        <button id="nextBtn" type="button">下一主题</button>
+      </div>
+    </main>
+  </div>
+</div>
+
+<script>
+(function(){
+  var topics = Array.prototype.slice.call(document.querySelectorAll('.topic'));
+  var navLinks = Array.prototype.slice.call(document.querySelectorAll('nav.side a[data-target]'));
+  var crumb = document.getElementById('crumb');
+  var searchBox = document.getElementById('searchBox');
+  var searchResults = document.getElementById('searchResults');
+  var sideNav = document.getElementById('sideNav');
+  var currentIndex = 0;
+
+  function titleOf(sec){
+    var h = sec.querySelector('h1');
+    return h ? h.textContent : sec.id;
+  }
+  function show(id){
+    var idx = -1;
+    for(var i=0;i<topics.length;i++){ if(topics[i].id === id){ idx = i; break; } }
+    if(idx < 0){ idx = 0; id = topics[0].id; }
+    currentIndex = idx;
+    topics.forEach(function(t){ t.classList.toggle('active', t.id === id); });
+    navLinks.forEach(function(a){ a.classList.toggle('active', a.getAttribute('data-target') === id); });
+    crumb.textContent = 'AttachLink 2.0 离线帮助  ›  ' + titleOf(topics[idx]);
+    document.getElementById('prevBtn').disabled = (idx === 0);
+    document.getElementById('nextBtn').disabled = (idx === topics.length - 1);
+    document.getElementById('content').scrollTop = 0;
+    try { history.replaceState(null, '', '#' + id); } catch(e){ location.hash = id; }
+  }
+  navLinks.forEach(function(a){
+    a.addEventListener('click', function(ev){ ev.preventDefault(); show(a.getAttribute('data-target')); });
+  });
+  document.getElementById('prevBtn').addEventListener('click', function(){ if(currentIndex > 0) show(topics[currentIndex-1].id); });
+  document.getElementById('nextBtn').addEventListener('click', function(){ if(currentIndex < topics.length-1) show(topics[currentIndex+1].id); });
+  document.getElementById('toggleNav').addEventListener('click', function(){
+    sideNav.style.display = (sideNav.style.display === 'none') ? '' : 'none';
+  });
+  window.addEventListener('hashchange', function(){
+    var id = decodeURIComponent((location.hash || '').slice(1));
+    if(id) show(id);
+  });
+
+  // Search: list topics containing the keyword, highlight text snippets
+  function escapeHtml(s){ return s.replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+  function runSearch(){
+    var q = (searchBox.value || '').trim().toLowerCase();
+    searchResults.innerHTML = '';
+    if(!q){ searchResults.style.display = 'none'; return; }
+    var hits = 0;
+    topics.forEach(function(sec){
+      var text = sec.textContent.replace(/\s+/g,' ');
+      var low = text.toLowerCase();
+      var pos = low.indexOf(q);
+      if(pos >= 0){
+        hits++;
+        var a = document.createElement('a');
+        a.href = '#' + sec.id;
+        var start = Math.max(0, pos - 24);
+        var snippet = (start > 0 ? '…' : '') + text.slice(start, pos) + '<b>' + text.slice(pos, pos + q.length) + '</b>' + text.slice(pos + q.length, pos + q.length + 36) + '…';
+        a.innerHTML = escapeHtml(titleOf(sec)) + '：' + escapeHtml(snippet).replace(/&lt;b&gt;([\s\S]*?)&lt;\/b&gt;/g, '<b>$1</b>');
+        a.addEventListener('click', function(ev){ ev.preventDefault(); show(sec.id); });
+        searchResults.appendChild(a);
+      }
+    });
+    if(!hits){
+      searchResults.innerHTML = '<div style="color:#7d8794">没有找到匹配内容。</div>';
+    }
+    searchResults.style.display = 'block';
+  }
+  searchBox.addEventListener('input', runSearch);
+  searchBox.addEventListener('keydown', function(ev){
+    if(ev.key === 'Enter'){
+      var first = searchResults.querySelector('a');
+      if(first){ first.click(); }
+    }
+  });
+
+  var initial = decodeURIComponent((location.hash || '').slice(1));
+  show(initial || topics[0].id);
+})();
+</script>
+</body>
+</html>

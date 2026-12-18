@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""attachlink 更新频道核对（发版后用；只读；会联网取 GitHub 上的清单）。
+"""attachlink 更新频道核对（发版后用；只读；会联网取 GitCode / GitHub 上的清单）。
 
 用法：python -X utf8 packaging\\verify_channels.py [--expect 1.x=1.7.1] [--expect 2.0=2.0.0] [--json]
       （平时经 build\\verify-channels.ps1 调用）
 
-两条产品线各核对一遍，取清单走的就是安装器里那段代码（packaging\\setup_update.py：直连 → 加速镜像 → GitHub API 末位候选），
+两条产品线各核对一遍，取清单走的就是安装器里那段代码（packaging\\setup_update.py：GitCode 直连 → GitHub 兜底 → GitHub API 末位候选），
 所以「这里能取到」等于「安装器能取到」：
   1.x 线：GitHub「最新版」里必须有 latest.json，签名可验，属于 1.x 线（channel = 1.x，或早期没有这个字段；
           签过名的 version 主版本号 = 1）。「最新版」不能是 2.0 的版本。
@@ -28,7 +28,7 @@ import setup_update as su  # noqa: E402
 LINES = (("1.x", 1, None), ("2.0", 2, "latest-2.0"))
 # 取清单时用来比较的「当前版本」：取本线里最大的写法，任何本线版本都不会被当成「更新」而触发别的分支
 CURRENT_SENTINEL = {1: "1.999.999", 2: "2.999.999"}
-_KEYS = ("PRODUCT_LINE", "EXPECTED_MAJOR", "CHANNEL_TAG", "MANIFEST_URL", "ENABLE_API_FALLBACK")
+_KEYS = ("PRODUCT_LINE", "EXPECTED_MAJOR", "CHANNEL_TAG", "MANIFEST_URL", "MANIFEST_FALLBACK_URL", "ENABLE_API_FALLBACK")
 
 
 def classify_error(err, line):
@@ -77,11 +77,11 @@ def check_line(line, major, tag, expect=None):
     logs = []
     su.PRODUCT_LINE, su.EXPECTED_MAJOR, su.CHANNEL_TAG = line, major, tag
     su.MANIFEST_URL = su.channel_manifest_url(tag)
+    su.MANIFEST_FALLBACK_URL = su.channel_manifest_url(tag, su.FALLBACK_RELEASE_HOST)
     su.ENABLE_API_FALLBACK = True
-    su._last_good_prefix = ""
     result = {"line": line, "tag": tag or "最新版", "url": su.MANIFEST_URL}
     try:
-        manifest, worked = su.fetch_manifest(current_version=CURRENT_SENTINEL[major], log=logs.append)
+        manifest, source = su.fetch_manifest(current_version=CURRENT_SENTINEL[major], log=logs.append)
     except su.UpdateError as err:
         state, code, hint = classify_error(err, line)
         result.update(state=state, code=code, detail=err.message, hint=hint, logs=logs)
@@ -89,9 +89,8 @@ def check_line(line, major, tag, expect=None):
     finally:
         for k, v in saved.items():
             setattr(su, k, v)
-        su._last_good_prefix = ""
     problems, info = judge(line, major, manifest, expect)
-    info["via"] = "直连（或 GitHub API）" if worked == "" else f"加速镜像 {worked}"
+    info["via"] = source or "直连（GitHub API）"
     result.update(state="通过" if not problems else "不对", code=0 if not problems else 1,
                   problems=problems, info=info, logs=logs)
     return result
@@ -133,7 +132,7 @@ def main(argv=None):
             print(f"--expect 写法应为 1.x=1.7.1 或 2.0=2.0.0（收到 {item!r}）")
             return 3
         expect[item.split("=", 1)[0]] = item.split("=", 1)[1]
-    print("AttachLink 更新频道核对（只读；联网取 GitHub 上的清单，取法与安装器一致）")
+    print("AttachLink 更新频道核对（只读；联网取 GitCode / GitHub 上的清单，取法与安装器一致）")
     results = []
     for line, major, tag in LINES:
         results.append(_print(check_line(line, major, tag, expect.get(line))))

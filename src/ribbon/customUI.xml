@@ -19,10 +19,12 @@
          怎么操作不另设文字块，写在按钮的悬停提示里（底稿引用 / 拾取单元格 / 打开源工作簿 / 插入引用四个按钮）：2026-12-10
          按用户反馈一律压缩——悬停提示的加粗首行（screentip）只说按钮名，详细说明（supertip）一句话讲完最关键的一条。
        组名「引用」与写入按钮不同名：按钮叫「插入引用」，与「插入附件链接」等入口的说法一致；屏幕提示里是完整名称。
-       更新 = 检查更新 / 归档工具更新（上下两个小按钮，低频操作不抢分量）。两个按钮不占用 Excel：检查在单独的安装器窗口里进行
-         （本机没有安装器副本时改为打开发布页），归档工具只打开发布页；没有工作簿时也可用。回调在 AttachLinkUpdate.bas。
+       更新 = 检查更新 / 使用帮助（两个小按钮上下排列，低频操作不抢分量；2026-12-15 按用户要求去掉归档工具更新入口、组名改「关于」）。
+         检查更新不占用 Excel：检查在单独的安装器窗口里进行（本机没有安装器副本时改为打开发布页）；使用帮助在 Excel 内弹框显示
+         离线帮助手册 AttachLinkHelp.html（含 AttachLink 与 Re-Filing 功能说明），不启动浏览器、不联网，管理员身份的 Excel 也能用。
+         没有工作簿时也可用。回调在 AttachLinkUpdate.bas。
      KeyTip：选项卡 K；页内 A 附件链接、F 附件（文件夹）链接、R 底稿引用、N 重命名、P 拾取单元格、O 打开源工作簿、I 插入引用、
-       U 检查更新、G 归档工具更新。
+       U 检查更新、H 使用帮助。
        预览的文字标签没有 KeyTip（labelControl 不支持），不占按键。
      选项卡位置：不写任何定位属性，装载时追加到标签行末尾。原因（2026-12-04 实测）：Office 只对「用 idQ 声明」的选项卡解析
      insertAfterQ / insertBeforeQ，鼎信诺的选项卡用的是普通 id，从 xlam 这一侧无法锚定到它的「底稿」之后；不写定位属性时，
@@ -71,15 +73,15 @@
             <labelControl id="AttachLink.CellRef.Tip" getLabel="AttachLinkRibbon_GetLabel" getScreentip="AttachLinkRibbon_GetScreentip" getSupertip="AttachLinkRibbon_GetSupertip" />
           </box>
         </group>
-        <!-- 更新：两个小按钮上下排列。不等待联网结果（取清单最坏 30 秒，兜底再试 GitHub API 时约 50 秒），检查交给安装器窗口或发布页；没有工作簿时也可用 -->
-        <group id="AttachLink.Group.Update" label="更新">
+        <!-- 关于：两个小按钮上下排列。检查更新不等待联网结果（取清单最坏 30 秒，兜底再试 GitHub API 时约 50 秒），检查交给安装器窗口或发布页；使用帮助在 Excel 内弹框显示离线手册；没有工作簿时也可用 -->
+        <group id="AttachLink.Group.Update" label="关于">
           <button id="AttachLink.Update.Check" label="检查更新" imageMso="Refresh" keytip="U"
                   screentip="检查更新"
                   supertip="联网查看 AttachLink 有没有新版本。查询在单独的安装器窗口里进行，期间可以继续用 Excel；有新版本时按提示更新：先保存并关闭 Excel，再运行安装器。本机没有安装器副本时，改为打开发布页。"
                   getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
-          <button id="AttachLink.Update.Refiling" label="归档工具更新" imageMso="Archive" keytip="G"
-                  screentip="归档工具（Re-Filing）更新"
-                  supertip="打开归档工具 Re-Filing 的发布页，查看并下载新版本。归档工具由合作者维护，请在发布页核对版本说明后再下载；这里不判断它的版本，也不替你下载。"
+          <button id="AttachLink.Update.Help" label="使用帮助" imageMso="Help" keytip="H"
+                  screentip="离线帮助手册"
+                  supertip="在弹框里打开随安装部署的离线帮助手册，查看 AttachLink 与 Re-Filing 各项功能的说明和操作步骤；不启动浏览器、不联网也能用。"
                   getEnabled="AttachLinkRibbon_GetEnabled" onAction="AttachLinkRibbon_OnAction" />
         </group>
       </tab>

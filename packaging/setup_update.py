@@ -2,14 +2,15 @@
 """
 AttachLink 安装器 —— 一键更新（v1.5.0 起）
 更新链路：取发布清单 latest.json（本产品线的清单地址：2.0 线用固定标签 latest-2.0 的通道版本，
-1.x 线用 GitHub Releases「最新版本」稳定地址；可经加速镜像前缀回退，最后还有 GitHub API 资产直连这个末位候选）
+1.x 线用 Releases「最新版本」稳定地址；主地址直连 GitCode，失败后用 GitHub 兜底，最后还有
+GitHub API 资产直连这个末位候选）
 → 核对清单属于本产品线（channel 与签过名的 version 主版本号两道判断，见下方「产品线」一段）
-→ 与当前版本比较 → 下载发布 zip（状态 / 类型 / 魔数 / 大小 / SHA-256 全部校验，逐镜像回退）
+→ 与当前版本比较 → 下载发布 zip（状态 / 类型 / 魔数 / 大小 / SHA-256 全部校验，GitCode 优先、GitHub 兜底）
 → 解压出顶层唯一的 AttachLinkSetup.exe（防 zip-slip，SHA-256 复验）
 → dry_run 到此为止；否则把新安装器拉起并携带 --updated-from / --wait-pid 交接参数，
 由新安装器替换旧 exe 后自行执行安装动作。
 
-信任模型：加速镜像只是通道，不改变内容；完整性以清单里的 SHA-256 为准（镜像与直连取得
+信任模型：GitCode / GitHub 只是通道，不改变内容；完整性以清单里的 SHA-256 为准（两个来源取得
 的字节都必须与清单一致才算通过）。清单本身经 https + 固定主机 + 固定路径前缀白名单约束。
 `--manifest-url` 指向回环地址时进入本地测试模式：允许 http，且放宽清单内下载地址的白名单
 （仅此场景，正常路径的门槛不变）。只用 Python 标准库，不引入第三方包。
@@ -51,20 +52,29 @@ MANIFEST_NAME = "latest.json"
 # 1.x 线的取值：PRODUCT_LINE = "1.x"、EXPECTED_MAJOR = 1、CHANNEL_TAG = None（LEGACY_CHANNEL 不变）
 
 
-def channel_manifest_url(tag):
-    """本产品线的清单地址：tag 为 None 用 GitHub「最新版」的稳定地址；否则用该固定标签（通道版本）下的附件地址。
-    两种地址都以 ALLOWED_DOWNLOAD_PATH_PREFIX 开头，所以加速镜像前缀与地址白名单都不用改。"""
+GITCODE_HOST = "gitcode.com"
+GITHUB_HOST = "github.com"
+PRIMARY_RELEASE_HOST = GITCODE_HOST
+FALLBACK_RELEASE_HOST = GITHUB_HOST
+ALLOWED_DOWNLOAD_HOSTS = (GITCODE_HOST, GITHUB_HOST)
+ALLOWED_DOWNLOAD_HOST = GITHUB_HOST
+
+
+def channel_manifest_url(tag, host=PRIMARY_RELEASE_HOST):
+    """本产品线的清单地址：tag 为 None 用「最新版」的稳定地址；否则用该固定标签（通道版本）下的附件地址。
+    默认主机是 GitCode（主地址）；传入 FALLBACK_RELEASE_HOST 得到 GitHub 兜底地址。"""
     if not tag:
-        return f"https://github.com/{REPO}/releases/latest/download/{MANIFEST_NAME}"
-    return f"https://github.com/{REPO}/releases/download/{tag}/{MANIFEST_NAME}"
+        return f"https://{host}/{REPO}/releases/latest/download/{MANIFEST_NAME}"
+    return f"https://{host}/{REPO}/releases/download/{tag}/{MANIFEST_NAME}"
 
 
 MANIFEST_URL = channel_manifest_url(CHANNEL_TAG)
-MIRROR_PREFIXES = ["https://gh-proxy.com/", "https://ghfast.top/", "https://ghproxy.net/"]
-ALLOWED_DOWNLOAD_HOST = "github.com"
+MANIFEST_FALLBACK_URL = channel_manifest_url(CHANNEL_TAG, FALLBACK_RELEASE_HOST)
 ALLOWED_DOWNLOAD_PATH_PREFIX = f"/{REPO}/releases/download/"
-# GitHub 会把 Release 资产（清单与安装包）302 到下列主机。只有当请求目标确实是本仓库的 Release 资产地址、
-# 或是内置加速镜像时，才允许最终地址落在这些主机上（v1.5.1：此前不在白名单，GitHub 直连取清单一律被拦下）
+GITCODE_ASSET_REDIRECT_SUFFIX = ".gitcode.com"
+# GitCode 的下载地址可能 302 到其子域名；GitHub 会把 Release 资产（清单与安装包）302 到下列主机。
+# 只有当请求目标确实是本仓库的 Release 资产地址时，才允许最终地址落在这些主机上
+# （v1.5.1：此前不在白名单，GitHub 直连取清单一律被拦下）
 GITHUB_ASSET_REDIRECT_HOSTS = {
     "release-assets.githubusercontent.com",
     "objects.githubusercontent.com",
@@ -127,10 +137,6 @@ _SUGGESTIONS = {
     "extract": "建议：重新更新一次；仍失败请到 Releases 页手动下载。",
     "handoff": "建议：手动运行下载目录里的新安装器（路径见日志）。",
 }
-
-# 上一次成功使用的加速前缀（fetch_manifest / download_package 成功后记录，下次优先）
-_last_good_prefix = ""
-
 
 # ---------------- 版本 ----------------
 
@@ -236,31 +242,31 @@ def _resp_fields(resp) -> tuple:
     return status, content_type
 
 
-def _is_github_release_asset_url(url: str) -> bool:
-    """是否本仓库在 GitHub 上的 Release 资产地址：安装包（releases/download/…）或清单（releases/latest/download/…）。"""
+def _is_release_asset_url(url: str, hosts=ALLOWED_DOWNLOAD_HOSTS) -> bool:
+    """是否本仓库在指定主机的 Release 资产地址：安装包（releases/download/…）或清单（releases/latest/download/…）。"""
     try:
         parts = urllib.parse.urlsplit(url)
     except ValueError:
         return False
-    if (parts.scheme or "").lower() != "https" or (parts.hostname or "").lower() != ALLOWED_DOWNLOAD_HOST:
+    if (parts.scheme or "").lower() != "https" or (parts.hostname or "").lower() not in hosts:
         return False
     return (parts.path.startswith(ALLOWED_DOWNLOAD_PATH_PREFIX)
             or parts.path.startswith(f"/{REPO}/releases/latest/download/"))
 
 
-def _mirror_targets_release_asset(requested_url: str) -> bool:
-    """请求地址是否为「内置加速镜像前缀 + 本仓库的 Release 资产地址」。
-    只看请求主机是不是镜像还不够：镜像可以代理任意地址（如 <镜像>https://evil.example/x），
-    那种请求不应获得 GitHub 资产主机的放行。"""
-    for prefix in MIRROR_PREFIXES:
-        if requested_url.startswith(prefix):
-            return _is_github_release_asset_url(requested_url[len(prefix):])
-    return False
+def _is_github_release_asset_url(url: str) -> bool:
+    """是否本仓库在 GitHub 上的 Release 资产地址。"""
+    return _is_release_asset_url(url, (GITHUB_HOST,))
+
+
+def _is_gitcode_release_asset_url(url: str) -> bool:
+    """是否本仓库在 GitCode 上的 Release 资产地址。"""
+    return _is_release_asset_url(url, (GITCODE_HOST,))
 
 
 def _final_url_allowed(final_url: str, requested_url: str, allow_loopback_http: bool) -> bool:
-    """最终地址（urllib 自动跟随重定向之后）白名单：https 且主机 ∈ {github.com, 内置镜像主机, 请求目标主机}；
-    请求目标是本仓库的 Release 资产地址、或「内置镜像 + 本仓库 Release 资产地址」时，额外放行 GitHub 的资产重定向主机；
+    """最终地址（urllib 自动跟随重定向之后）白名单：https 且主机 ∈ {GitCode, GitHub, 请求目标主机}；
+    请求目标是本仓库的 Release 资产地址时，额外放行 GitHub 的资产重定向主机与 GitCode 的子域名；
     本地测试模式（allow_loopback_http）额外放行回环主机的 http/https。除此之外一律不可信。
     只检查最终地址，不逐跳检查中间重定向（内容另有签名与哈希校验兜底）。"""
     try:
@@ -273,22 +279,22 @@ def _final_url_allowed(final_url: str, requested_url: str, allow_loopback_http: 
         return True
     if scheme != "https":
         return False
-    hosts = {ALLOWED_DOWNLOAD_HOST}
-    mirror_hosts = {(urllib.parse.urlsplit(p).hostname or "").lower() for p in MIRROR_PREFIXES}
-    hosts |= mirror_hosts
+    hosts = {GITCODE_HOST, GITHUB_HOST}
     try:
         requested_host = (urllib.parse.urlsplit(requested_url).hostname or "").lower()
     except ValueError:
         requested_host = ""
-    hosts.add(requested_host)                    # 调用方显式指定的前缀主机
-    # GitHub 直连与内置加速镜像都可能把 Release 资产 302 到 GitHub 的资产主机：仅当请求目标确实是
-    # 本仓库的 Release 资产地址、或是「内置镜像 + 本仓库资产地址」时才放行这一跳（别的来源跳到资产主机仍然拒绝）
-    if _is_github_release_asset_url(requested_url) or _mirror_targets_release_asset(requested_url) \
-            or _is_github_api_asset_url(requested_url):      # (iv) 末位候选：GitHub API 资产接口同样 302 到资产主机
+    hosts.add(requested_host)                    # 调用方显式指定的来源主机
+    # 仅当请求目标确实是本仓库的 Release 资产地址时才放行对应的重定向主机（别的来源跳到这些主机仍然拒绝）
+    if _is_github_release_asset_url(requested_url) or _is_github_api_asset_url(requested_url):
         hosts |= GITHUB_ASSET_REDIRECT_HOSTS
     if allow_loopback_http:
         hosts |= _LOOPBACK_HOSTS
-    return host in hosts
+    if host in hosts:
+        return True
+    if _is_gitcode_release_asset_url(requested_url) and host.endswith(GITCODE_ASSET_REDIRECT_SUFFIX):
+        return True
+    return False
 
 
 def _check_final_url(resp, requested_url: str, allow_loopback_http: bool) -> None:
@@ -488,8 +494,8 @@ def validate_manifest(m, relax_url_gate=False):
     else:
         if parts.scheme != "https":
             raise UpdateError("manifest", f"清单 url 必须是 https：{url}")
-        if (parts.hostname or "").lower() != ALLOWED_DOWNLOAD_HOST:
-            raise UpdateError("manifest", f"清单 url 主机必须是 {ALLOWED_DOWNLOAD_HOST}：{url}")
+        if (parts.hostname or "").lower() not in ALLOWED_DOWNLOAD_HOSTS:
+            raise UpdateError("manifest", f"清单 url 主机必须是 {' / '.join(ALLOWED_DOWNLOAD_HOSTS)}：{url}")
         if not parts.path.startswith(ALLOWED_DOWNLOAD_PATH_PREFIX):
             raise UpdateError("manifest", f"清单 url 必须指向发布资产（{ALLOWED_DOWNLOAD_PATH_PREFIX}…）：{url}")
     for key in ("sha256_zip", "sha256_exe"):
@@ -658,19 +664,39 @@ if __name__ == "__main__":
         sys.exit(_rc)
 
 
-def _prefix_candidates(mirror=None):
-    """下载地址前缀候选（去重保序）：调用方指定 > 上次成功 > 内置镜像列表 > 直连"""
+def _source_label(url: str) -> str:
+    """清单来源给用户看的名字：GitCode / GitHub；回环或显式地址返回空串。"""
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+    if host == GITCODE_HOST:
+        return "GitCode"
+    if host == GITHUB_HOST:
+        return "GitHub"
+    return ""
+
+
+def _manifest_source_urls(base: str, relax: bool):
+    """清单来源候选（去重保序）：本地测试只直连；缺省地址 = GitCode 主地址 → GitHub 兜底；显式地址只试它自己。"""
+    if relax or base != MANIFEST_URL:
+        return [base]
+    urls = [MANIFEST_URL]
+    if MANIFEST_FALLBACK_URL and MANIFEST_FALLBACK_URL not in urls:
+        urls.append(MANIFEST_FALLBACK_URL)
+    return urls
+
+
+def _release_source_urls(url: str):
+    """安装包下载来源候选：本仓库的 Release 资产地址按 GitCode 优先、GitHub 兜底；回环/其他地址只直连。"""
+    if _is_loopback_url(url) or not _is_release_asset_url(url):
+        return [url]
     cands = []
-    if mirror:
-        cands.append(mirror)
-    global _last_good_prefix
-    if _last_good_prefix and _last_good_prefix not in cands:
-        cands.append(_last_good_prefix)
-    for p in MIRROR_PREFIXES:
-        if p not in cands:
-            cands.append(p)
-    if "" not in cands:
-        cands.append("")
+    for host in (GITCODE_HOST, GITHUB_HOST):
+        parts = urllib.parse.urlsplit(url)
+        cand = urllib.parse.urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
+        if cand not in cands:
+            cands.append(cand)
     return cands
 
 
@@ -713,31 +739,26 @@ def _parse_manifest_body(body: bytes, relax: bool, current_version=None):
     return m, None
 
 
-def fetch_manifest(mirror=None, log=print, manifest_url=None, current_version=None):
-    """获取并校验本产品线的最新版本清单 latest.json，返回 (清单, 生效的加速前缀)。
-    某个前缀取不到内容（网络错误 / 非 200）或内容非法（非 JSON / 字段校验失败 / 清单异常大 /
-    最终地址未过校验 / 属于别的产品线）都记录原因并换下一个前缀；整轮获取设 30 秒总时限，超时不再尝试剩余前缀（之后还有一次 GitHub API 直连兜底）；
+def fetch_manifest(log=print, manifest_url=None, current_version=None):
+    """获取并校验本产品线的最新版本清单 latest.json，返回 (清单, 来源名)。
+    缺省地址先直连 GitCode，失败后用 GitHub 兜底；某个来源取不到内容（网络错误 / 非 200）或内容非法
+    （非 JSON / 字段校验失败 / 清单异常大 / 最终地址未过校验 / 属于别的产品线）都记录原因并换下一个来源；
+    整轮获取设 30 秒总时限，超时不再尝试剩余来源（之后还有一次 GitHub API 直连兜底）；
     全部失败时——若全部是「取不到内容」抛 UpdateError("network")，否则抛 UpdateError("manifest")，
-    消息里逐条列出试过的地址与原因。
-    current_version 传入时启用「直连复核」：加速镜像（非直连）给出有效签名清单、但其版本不高于
-    当前版本（即「说没有新版本」）时，在总时限内再用 GitHub 直连取一次——镜像缓存了旧清单时
-    也不至于误报「已是最新」；直连不通（国内常见）则沿用镜像结果并在日志注明可能有缓存延迟。"""
-    global _last_good_prefix
+    消息里逐条列出试过的地址与原因。"""
     base = manifest_url or MANIFEST_URL
     relax = _is_loopback_url(base)   # 清单来自回环地址 → 本地测试，放宽清单内下载地址门槛
     errors = []
     saw_bad_content = False
     reasons_404 = 0    # 回 404 的地址数（清单尚未发布时各地址多半是 404，见函数末尾的说明）
-    # 回环地址（本地测试）不能拼加速前缀：公共加速站到不了它，只会逐个超时（最长 8 秒 × 前缀数）——只直连
-    candidates = [""] if relax else _prefix_candidates(mirror)
+    urls = _manifest_source_urls(base, relax)
     start = _monotonic()
-    for prefix in candidates:
+    for url in urls:
         if _monotonic() - start > MANIFEST_TOTAL_TIMEOUT:
-            # 总时限已到：不再尝试剩余前缀（每个前缀最长 8 秒，逐个超时会拖到几分钟）
+            # 总时限已到：不再尝试剩余来源
             errors.append(f"总时限已到（{MANIFEST_TOTAL_TIMEOUT} 秒），不再尝试剩余地址")
             log(f"清单获取总时限已到（{MANIFEST_TOTAL_TIMEOUT} 秒），停止尝试剩余地址")
             break
-        url = prefix + base
         log(f"获取清单：{url}")
         reason = None
         manifest = None
@@ -759,45 +780,16 @@ def fetch_manifest(mirror=None, log=print, manifest_url=None, current_version=No
                 if reason is not None:
                     saw_bad_content = True
         if reason is None:
-            # 直连复核：加速镜像说「没有新版本」时，向权威来源（GitHub 直连）多问一次，
-            # 防止镜像缓存旧清单导致误报「已是最新」。镜像有新版时立即返回（有效签名的新版本
-            # 清单本身就是可用的，不必复核）；回环模式只有直连一个候选，天然不会进这里。
-            do_recheck = bool(prefix and current_version and parse_version(current_version) is not None
-                              and parse_version(manifest.get("version")) is not None
-                              and not is_newer(manifest["version"], current_version))
-            # 总时限是软预算：发起复核前看一眼剩余时间，复核超时取「剩余预算」与 5 秒的较小值（下限 1 秒）
-            remaining = (MANIFEST_TOTAL_TIMEOUT - (_monotonic() - start)) if do_recheck else 0.0
-            if do_recheck and remaining > 0:
-                log("加速镜像返回的清单版本不高于当前版本，用 GitHub 直连复核一次（防镜像缓存旧清单）…")
-                try:
-                    d_status, _dc, d_body = _http_get(base, max(1.0, min(MANIFEST_TIMEOUT, 5.0, remaining)),
-                                                      allow_loopback_http=True,
-                                                      max_bytes=MAX_MANIFEST_BYTES)
-                    d_manifest, d_reason = (None, f"HTTP {d_status}") if d_status != 200 \
-                        else _parse_manifest_body(d_body, relax, current_version)
-                except UpdateError as e:
-                    d_manifest, d_reason = None, e.message
-                if d_manifest is not None and not is_newer(manifest["version"], d_manifest["version"]):
-                    # 直连那份不比镜像旧（通常更新）：以直连为准；清空「上次成功的镜像」记录
-                    # （后续下载仍按「镜像优先、直连兜底」的顺序——镜像通常比直连快）
-                    log("加速镜像可能存在缓存，已用 GitHub 直连复核（以直连结果为准）")
-                    _last_good_prefix = ""
-                    return d_manifest, ""
-                if d_manifest is not None:
-                    log("直连清单的版本低于加速镜像，保留加速镜像结果")
-                else:
-                    log(f"直连复核未成功（{d_reason}），沿用加速镜像结果（经加速镜像取得，可能有缓存延迟）")
-            _last_good_prefix = prefix      # 走到这里说明这个镜像前缀取到了有效清单：下次优先
-            return manifest, prefix
+            return manifest, _source_label(url)
         errors.append(f"{url}：{reason}")
         if _looks_not_published(reason):
             reasons_404 += 1
         log(f"该地址失败，换下一个：{reason}")
-    # ----- (iv) 末位候选【起】：内置地址（直连 + 加速镜像）全部失败后，最后试一次 GitHub API 资产直连。
+    # ----- (iv) 末位候选【起】：GitCode 与 GitHub 都失败后，最后试一次 GitHub API 资产直连。
     # 只对「本产品线的缺省清单地址」启用：回环地址（本地测试）与显式指定的清单地址不走这里。
     api_not_published = False
     if ENABLE_API_FALLBACK and not relax and base == MANIFEST_URL:
-        log("内置地址都失败，最后试一次 GitHub API 直连（api.github.com）…")
+        log("GitCode 与 GitHub 都失败，最后试一次 GitHub API 直连（api.github.com）…")
         try:
             body = _api_fetch_release_asset(CHANNEL_TAG, MANIFEST_NAME, API_FALLBACK_TIMEOUT)
         except UpdateError as e:
@@ -829,7 +821,7 @@ def fetch_manifest(mirror=None, log=print, manifest_url=None, current_version=No
     not_published = (not saw_bad_content) and (api_not_published or reasons_404 >= 2)
     if not_published:
         where = f"「{CHANNEL_TAG}」版本" if CHANNEL_TAG else "「最新版」"
-        message = (f"GitHub 上还没有 {PRODUCT_LINE} 线的更新清单（{where}里找不到 {MANIFEST_NAME}，"
+        message = (f"GitCode / GitHub 上还没有 {PRODUCT_LINE} 线的更新清单（{where}里找不到 {MANIFEST_NAME}，"
                    f"多半是这条产品线的正式版尚未发布）。" + message)
     err = UpdateError(code, message)
     err.not_published = not_published
@@ -843,27 +835,23 @@ def _looks_not_published(reason: str) -> bool:
 
 # ---------------- 下载 ----------------
 
-def download_package(manifest, dest_dir, mirror=None, on_progress=None, log=print):
+def download_package(manifest, dest_dir, on_progress=None, log=print):
     """下载发布 zip 到 dest_dir 并逐项校验（HTTP 200 / 非 text/html / PK 魔数 / 大小 / SHA-256），
-    任一地址不符即删 .part 换下一个前缀，全部失败抛 UpdateError；成功返回 zip 路径。"""
+    任一地址不符即删 .part 换下一个来源（GitCode 优先、GitHub 兜底），全部失败抛 UpdateError；成功返回 zip 路径。"""
     url = manifest["url"]
     version = manifest["version"]
     os.makedirs(dest_dir, exist_ok=True)
     part = os.path.join(dest_dir, f"AttachLink-{version}.zip.part")
     final = os.path.join(dest_dir, f"AttachLink-{version}.zip")
-    # 回环地址（本地测试）不能拼镜像前缀，只直连
-    prefixes = [""] if _is_loopback_url(url) else _prefix_candidates(mirror)
+    sources = _release_source_urls(url)
     reasons = []
     saw_verify_failure = False
-    for prefix in prefixes:
-        full = prefix + url
+    for full in sources:
         log(f"下载：{full}")
         _remove_quiet(part)
         try:
             _download_attempt(full, part, manifest, on_progress)
             os.replace(part, final)
-            global _last_good_prefix
-            _last_good_prefix = prefix
             log(f"下载完成并通过校验：{final}")
             return final
         except UpdateError as e:
@@ -877,11 +865,11 @@ def download_package(manifest, dest_dir, mirror=None, on_progress=None, log=prin
             _remove_quiet(part)
         log(f"该地址失败，换下一个：{reasons[-1]}")
     # ----- (iv) 末位候选【起】：安装包也走一次 GitHub API 资产直连（只对 GitHub 上本仓库的发布附件启用）。
-    # 清单能取到而安装包取不到的情形（内置地址只对大文件超时 / 限速）正需要它。
+    # 清单能取到而安装包取不到的情形（GitCode / GitHub 直连大文件超时或限速）正需要它。
     api_tag_name = _api_tag_name(url) if ENABLE_API_FALLBACK else None
     if api_tag_name:
         tag, name = api_tag_name
-        log("内置下载地址都失败，最后试一次 GitHub API 直连（api.github.com）…")
+        log("GitCode 与 GitHub 下载地址都失败，最后试一次 GitHub API 直连（api.github.com）…")
         _remove_quiet(part)
         try:
             _download_attempt_via_api(tag, name, part, manifest, on_progress)
@@ -1231,7 +1219,7 @@ def _sha256_file(path: str) -> str:
     return hasher.hexdigest()
 
 
-def run_update(dry_run=False, mirror=None, manifest_url=None, action="/install-all",
+def run_update(dry_run=False, manifest_url=None, action="/install-all",
                out=print, progress=None):
     """一键更新主流程，返回给用户看的汇总文本（不抛异常，失败以「失败：…」开头）：
     清单 → 版本比较（已是最新直接返回）→ 下载 → 校验 → 解压 → dry_run 到此为止 → 交接新安装器。"""
@@ -1240,16 +1228,13 @@ def run_update(dry_run=False, mirror=None, manifest_url=None, action="/install-a
     try:
         out("检查更新：正在获取最新版本信息…")
         current = _current_version()
-        manifest, worked = fetch_manifest(mirror=mirror, manifest_url=manifest_url, current_version=current,
+        manifest, source = fetch_manifest(manifest_url=manifest_url, current_version=current,
                                           log=lambda s: out(s))
-        if worked:
-            out(f"获取清单成功（经 {worked or '直连'}）")
+        if source:
+            out(f"获取清单成功（来源：{source}）")
         latest = manifest["version"]
         if parse_version(current) is not None and not is_newer(latest, current):
             msg = f"当前已是最新版本 v{current}"
-            if worked:
-                # 经加速镜像取得（直连不可达/未用）且镜像说没有新版：注明可能有缓存延迟
-                msg += "（据加速镜像，新版本发布后可能有缓存延迟；如刚发布新版，可稍后再查或到 Releases 页面手动下载）"
             out(msg)
             return msg
         if parse_version(current) is None:
@@ -1258,7 +1243,7 @@ def run_update(dry_run=False, mirror=None, manifest_url=None, action="/install-a
             out("当前版本号不可读，无法判断是否有新版本，本次不更新")
             return f"失败：当前版本号不可读（“{current}”），无法判断是否有新版本，本次不更新；请到发布页确认版本后手动安装"
         out(f"发现新版本 v{latest}（当前 v{current}），开始下载…")
-        zip_path = download_package(manifest, tmp_dir, mirror=mirror,
+        zip_path = download_package(manifest, tmp_dir,
                                     on_progress=progress, log=lambda s: out(s))
         out("下载完成且校验通过，正在解压安装器…")
         exe_path = extract_installer(zip_path, manifest, tmp_dir)

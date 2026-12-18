@@ -120,9 +120,11 @@ su.RELEASE_KEY_E = _TEST_E
 # 不启用 (iv) 末位候选），保持这些用例的原有语义。2.0 线的行为在第 9 节用 mock.patch.object 以模块的
 # 真实缺省值验证（那里会临时还原下面这几项替换）。
 _LINE_DEFAULTS = dict(PRODUCT_LINE=su.PRODUCT_LINE, EXPECTED_MAJOR=su.EXPECTED_MAJOR, CHANNEL_TAG=su.CHANNEL_TAG,
-                      MANIFEST_URL=su.MANIFEST_URL, ENABLE_API_FALLBACK=su.ENABLE_API_FALLBACK)
+                      MANIFEST_URL=su.MANIFEST_URL, MANIFEST_FALLBACK_URL=su.MANIFEST_FALLBACK_URL,
+                      ENABLE_API_FALLBACK=su.ENABLE_API_FALLBACK)
 su.PRODUCT_LINE, su.EXPECTED_MAJOR, su.CHANNEL_TAG = "1.x", 1, None
 su.MANIFEST_URL = su.channel_manifest_url(None)
+su.MANIFEST_FALLBACK_URL = su.channel_manifest_url(None, su.FALLBACK_RELEASE_HOST)
 su.ENABLE_API_FALLBACK = False
 
 # ---------------- 1) 版本解析与比较 ----------------
@@ -246,37 +248,34 @@ with mock.patch("urllib.request.urlopen", fake_urlopen({"*": lambda: FakeResp(b"
     expect_update_error(lambda: su._http_get("http://example.com/x", 1, allow_loopback_http=True),
                         "network", "_http_get：放行只限回环主机，外网 http 仍拒绝")
 
-# ---------------- 2b) fetch_manifest：内容非法也换前缀，全失败按原因分类 ----------------
-FP0, FP1, FP2 = su.MIRROR_PREFIXES
+# ---------------- 2b) fetch_manifest：内容非法也换来源，全失败按原因分类 ----------------
+SRC0, SRC1 = su.MANIFEST_URL, su.MANIFEST_FALLBACK_URL
 VALID_MJSON = json.dumps(manifest(version="1.4.9", size_zip=10)).encode("utf-8")   # 测试密钥签名
-su._last_good_prefix = ""
 with mock.patch("urllib.request.urlopen",
-                fake_urlopen({FP0 + su.MANIFEST_URL: FakeResp(b"<html>mirror 404 page</html>", ctype="text/html; charset=utf-8"),
-                              FP1 + su.MANIFEST_URL: FakeResp(VALID_MJSON, ctype="application/json")})):
+                fake_urlopen({SRC0: FakeResp(b"<html>gitcode 404 page</html>", ctype="text/html; charset=utf-8"),
+                              SRC1: FakeResp(VALID_MJSON, ctype="application/json")})):
     m, worked = su.fetch_manifest(log=lambda s: None)
-check(m["version"] == "1.4.9" and worked == FP1,
-      "fetch_manifest：首个前缀 200+网页 → 换前缀成功，生效前缀是第二个")
-check(su._last_good_prefix == FP1, "fetch_manifest：成功后记录上次成功前缀")
+check(m["version"] == "1.4.9" and worked == "GitHub",
+      "fetch_manifest：GitCode 首个来源 200+网页 → 换 GitHub 兜底成功，来源是 GitHub")
+check(SRC0.startswith("https://gitcode.com/") and SRC1.startswith("https://github.com/"),
+      "fetch_manifest：缺省清单来源 = GitCode 主地址 + GitHub 兜底地址")
 
-bad_all = {p + su.MANIFEST_URL: (lambda: FakeResp(b"<html>err</html>", ctype="text/html")) for p in (FP0, FP1, FP2)}
-bad_all[su.MANIFEST_URL] = lambda: FakeResp(b"<html>err</html>", ctype="text/html")
+bad_all = {u: (lambda: FakeResp(b"<html>err</html>", ctype="text/html")) for u in (SRC0, SRC1)}
 try:
     with mock.patch("urllib.request.urlopen", fake_urlopen(bad_all)):
         su.fetch_manifest(log=lambda s: None)
-    check(False, "fetch_manifest：全部前缀内容非法应抛错")
+    check(False, "fetch_manifest：全部来源内容非法应抛错")
 except su.UpdateError as e:
-    check(e.code == "manifest" and "gh-proxy.com" in e.message and "https://github.com" in e.message,
+    check(e.code == "manifest" and "gitcode.com" in e.message and "github.com" in e.message,
           f"fetch_manifest：全部内容非法 → manifest 并逐条列地址（实际 {e.code}）")
 
-net_all = {u: urllib.error.URLError("conn refused") for u in
-           [p + su.MANIFEST_URL for p in (FP0, FP1, FP2)] + [su.MANIFEST_URL]}
+net_all = {u: urllib.error.URLError("conn refused") for u in (SRC0, SRC1)}
 try:
     with mock.patch("urllib.request.urlopen", fake_urlopen(net_all)):
         su.fetch_manifest(log=lambda s: None)
-    check(False, "fetch_manifest：全部前缀网络失败应抛错")
+    check(False, "fetch_manifest：全部来源网络失败应抛错")
 except su.UpdateError as e:
     check(e.code == "network", f"fetch_manifest：全部网络失败 → network（实际 {e.code}）")
-su._last_good_prefix = ""  # 还原，避免影响后续用例的前缀顺序
 
 # ---------------- 2a) NB-2：清单大小上限 64 KB（超过即判 manifest「清单异常大」） ----------------
 loop_base = "http://127.0.0.1:8765/latest.json"
@@ -285,11 +284,10 @@ with mock.patch("urllib.request.urlopen", fake_urlopen({loop_base: lambda: FakeR
     expect_update_error(lambda: su.fetch_manifest(manifest_url=loop_base, log=lambda s: None),
                         "manifest", "fetch_manifest：清单超过 64 KB → manifest「清单异常大」", contains="清单异常大")
 
-# ---------------- 2b2) NB-2：整轮清单获取 30 秒总时限，超时不再请求剩余前缀 ----------------
+# ---------------- 2b2) NB-2：整轮清单获取 30 秒总时限，超时不再请求剩余来源 ----------------
 budget_calls = []
-budget_resp = {p + su.MANIFEST_URL: urllib.error.URLError("slow") for p in (FP0, FP1, FP2)}
-budget_resp[su.MANIFEST_URL] = urllib.error.URLError("slow")
-mono = iter([0.0, 0.0, 999.0])   # start=0.0；第 1 个前缀检查后 0-0 不超时；第 2 次检查 999-0 > 30 → 停止
+budget_resp = {u: urllib.error.URLError("slow") for u in (SRC0, SRC1)}
+mono = iter([0.0, 0.0, 999.0])   # start=0.0；第 1 个来源检查后 0-0 不超时；第 2 次检查 999-0 > 30 → 停止
 try:
     with mock.patch("urllib.request.urlopen", fake_urlopen(budget_resp, budget_calls)), \
          mock.patch.object(su, "_monotonic", lambda: next(mono)):
@@ -297,7 +295,7 @@ try:
     check(False, "fetch_manifest：总时限到后应抛错")
 except su.UpdateError as e:
     check("总时限已到" in e.message, f"fetch_manifest：总时限 → 错误消息说明「总时限已到」（实际 {e.message}）")
-check(len(budget_calls) == 1, f"fetch_manifest：总时限到 → 不再请求剩余前缀（实际请求 {len(budget_calls)} 次）")
+check(len(budget_calls) == 1, f"fetch_manifest：总时限到 → 不再请求剩余来源（实际请求 {len(budget_calls)} 次）")
 
 # ---------------- 2b3) NB-3：最终跳转地址校验（geturl 复查，被降级/跳走 → 拒绝且不读内容） ----------------
 class RedirectResp(FakeResp):
@@ -318,8 +316,8 @@ with mock.patch("urllib.request.urlopen",
                 fake_urlopen({loop_base: lambda: RedirectResp(VALID_MJSON, "https://evil.example.com/x.zip")})):
     expect_update_error(lambda: su.fetch_manifest(manifest_url=loop_base, log=lambda s: None),
                         "manifest", "_check_final_url：白名单外主机 → 拒绝", contains="evil.example.com")
-# 最终地址合法（github.com https）→ 正常通过
-github_final = su.MANIFEST_URL
+# 最终地址合法（GitHub https）→ 正常通过
+github_final = su.MANIFEST_FALLBACK_URL
 with mock.patch("urllib.request.urlopen",
                 fake_urlopen({loop_base: lambda: RedirectResp(VALID_MJSON, github_final)})):
     m, worked = su.fetch_manifest(manifest_url=loop_base, log=lambda s: None)
@@ -328,14 +326,19 @@ check(m["version"] == "1.4.9", "_check_final_url：最终地址 github.com https
 # ---------------- 2b3b) v1.5.1：GitHub 把 Release 资产 302 到资产主机，直连取清单曾被白名单拦下 ----------------
 ASSET_FINAL = "https://release-assets.githubusercontent.com/github-production-release-asset/123/abc?x=1"
 asset_url = f"https://github.com/{su.REPO}/releases/download/v9/AttachLink-9.zip"
+gc_asset_url = f"https://gitcode.com/{su.REPO}/releases/download/v9/AttachLink-9.zip"
 check(su._final_url_allowed(ASSET_FINAL, asset_url, False),
       "_final_url_allowed：本仓库 Release 资产地址 → GitHub 资产主机 放行")
-check(su._final_url_allowed(ASSET_FINAL, su.MANIFEST_URL, False),
-      "_final_url_allowed：清单地址（releases/latest/download）→ GitHub 资产主机 放行")
-check(su._final_url_allowed(ASSET_FINAL, su.MIRROR_PREFIXES[0] + asset_url, False),
-      "_final_url_allowed：内置加速镜像 → GitHub 资产主机 放行")
+check(su._final_url_allowed(ASSET_FINAL, su.MANIFEST_FALLBACK_URL, False),
+      "_final_url_allowed：GitHub 清单地址（releases/latest/download）→ GitHub 资产主机 放行")
 check(su._final_url_allowed("https://objects.githubusercontent.com/github-production-release-asset/1/2", asset_url, False),
       "_final_url_allowed：旧的资产主机同样放行")
+check(su._final_url_allowed("https://cdn.gitcode.com/asset/1", gc_asset_url, False),
+      "_final_url_allowed：GitCode Release 资产 → GitCode 子域名 放行")
+check(su._final_url_allowed("https://gitcode.com/asset/1", gc_asset_url, False),
+      "_final_url_allowed：GitCode Release 资产 → gitcode.com 放行")
+check(not su._final_url_allowed(ASSET_FINAL, gc_asset_url, False),
+      "_final_url_allowed：GitCode 资产跳到 GitHub 资产主机 → 拒绝")
 check(not su._final_url_allowed(ASSET_FINAL, "https://github.com/other/repo/releases/download/v9/a.zip", False),
       "_final_url_allowed：别的仓库的资产地址 → 拒绝")
 check(not su._final_url_allowed(ASSET_FINAL, f"https://github.com/{su.REPO}/raw/main/x.zip", False),
@@ -350,20 +353,20 @@ check(not su._final_url_allowed(ASSET_FINAL, loop_base, True),
       "_final_url_allowed：回环测试清单跳到资产主机 → 拒绝")
 # 走完整取清单链路：GitHub 直连地址被 302 到资产主机 → 能取到内容
 with mock.patch("urllib.request.urlopen",
-                fake_urlopen({su.MANIFEST_URL: lambda: RedirectResp(VALID_MJSON, ASSET_FINAL)})):
+                fake_urlopen({su.MANIFEST_FALLBACK_URL: lambda: RedirectResp(VALID_MJSON, ASSET_FINAL)})):
     try:
-        _status, _ctype, _body = su._http_get(su.MANIFEST_URL, 5, allow_loopback_http=False, max_bytes=su.MAX_MANIFEST_BYTES)
+        _status, _ctype, _body = su._http_get(su.MANIFEST_FALLBACK_URL, 5, allow_loopback_http=False, max_bytes=su.MAX_MANIFEST_BYTES)
         check(_status == 200 and su.verify_manifest_signature(su.json.loads(_body.decode("utf-8"))),
               "_http_get：直连清单被 302 到 GitHub 资产主机 → 取到且验签通过")
     except su.UpdateError as e:
         check(False, f"_http_get：直连清单被 302 到 GitHub 资产主机 → 取到（实际报错：{e.message[:60]}）")
-# 只看「请求主机是不是内置镜像」不够：镜像可以代理任意地址，那不应获得资产主机的放行
-check(not su._final_url_allowed(ASSET_FINAL, su.MIRROR_PREFIXES[0] + "https://evil.example/x", False),
-      "_final_url_allowed：内置镜像代理别的地址 → 不放行资产主机")
-check(not su._final_url_allowed(ASSET_FINAL, su.MIRROR_PREFIXES[0] + "https://github.com/other/repo/releases/download/v9/a.zip", False),
-      "_final_url_allowed：内置镜像代理别的仓库的资产 → 不放行资产主机")
-check(not su._final_url_allowed(ASSET_FINAL, su.MIRROR_PREFIXES[0] + asset_url.replace("https://", "http://"), False),
-      "_final_url_allowed：内置镜像代理 http 形态的资产地址 → 不放行资产主机")
+# 不是 Release 资产路径的请求跳到资产主机仍应拒绝
+check(not su._final_url_allowed(ASSET_FINAL, "https://gitcode.com/evil.example/x", False),
+      "_final_url_allowed：GitCode 非 Release 资产路径 → 不放行资产主机")
+check(not su._final_url_allowed(ASSET_FINAL, "https://github.com/other/repo/releases/download/v9/a.zip", False),
+      "_final_url_allowed：GitHub 代理别的仓库的资产 → 不放行资产主机")
+check(not su._final_url_allowed(ASSET_FINAL, asset_url.replace("https://", "http://"), False),
+      "_final_url_allowed：http 形态的资产地址 → 不放行资产主机")
 for _h in sorted(su.GITHUB_ASSET_REDIRECT_HOSTS):
     check(su._final_url_allowed(f"https://{_h}/github-production-release-asset/1/2", asset_url, False),
           f"_final_url_allowed：资产主机 {_h} 放行")
@@ -504,28 +507,24 @@ with mock.patch.object(su, "TRUST_LEGACY_RELEASE_KEY", False):
     man, reason = su._parse_manifest_body(_body_of(REAL_V151_MANIFEST), False, current_version="1.10.0")
     check(man is None and "旧发布密钥" not in reason, "真实样本：关掉过渡开关 → 恢复「清单签名校验失败」")
 
-# fetch_manifest：字段合法但签名错误 → 弃用该地址并换下一个前缀（本地回环模式同样验签，无旁路）
+# fetch_manifest：字段合法但签名错误 → 弃用该地址并换下一个来源（本地回环模式同样验签，无旁路）
 _SIG_BAD_MJSON = json.dumps(tamper_signed(manifest(version="1.4.9", size_zip=10),
                                           signature=base64.b64encode(b"\x01" * _k).decode())).encode("utf-8")
-su._last_good_prefix = ""
 with mock.patch("urllib.request.urlopen",
-                fake_urlopen({FP0 + su.MANIFEST_URL: lambda: FakeResp(_SIG_BAD_MJSON, ctype="application/json"),
-                              FP1 + su.MANIFEST_URL: lambda: FakeResp(VALID_MJSON, ctype="application/json")})):
+                fake_urlopen({SRC0: lambda: FakeResp(_SIG_BAD_MJSON, ctype="application/json"),
+                              SRC1: lambda: FakeResp(VALID_MJSON, ctype="application/json")})):
     m, worked = su.fetch_manifest(log=lambda s: None)
-check(m["version"] == "1.4.9" and worked == FP1,
-      "fetch_manifest：签名错误 → 弃用该地址并换下一个前缀（字段合法 ≠ 可信）")
-# 全部前缀签名错误 → manifest，消息点名「签名校验」
-all_badsig = {p + su.MANIFEST_URL: (lambda: FakeResp(_SIG_BAD_MJSON, ctype="application/json")) for p in (FP0, FP1, FP2)}
-all_badsig[su.MANIFEST_URL] = lambda: FakeResp(_SIG_BAD_MJSON, ctype="application/json")
-su._last_good_prefix = ""
+check(m["version"] == "1.4.9" and worked == "GitHub",
+      "fetch_manifest：签名错误 → 弃用该地址并换下一个来源（字段合法 ≠ 可信）")
+# 全部来源签名错误 → manifest，消息点名「签名校验」
+all_badsig = {u: (lambda: FakeResp(_SIG_BAD_MJSON, ctype="application/json")) for u in (SRC0, SRC1)}
 try:
     with mock.patch("urllib.request.urlopen", fake_urlopen(all_badsig)):
         su.fetch_manifest(log=lambda s: None)
-    check(False, "fetch_manifest：全部前缀签名错误应抛错")
+    check(False, "fetch_manifest：全部来源签名错误应抛错")
 except su.UpdateError as e:
     check(e.code == "manifest" and "签名校验" in e.message,
           f"fetch_manifest：全部签名错误 → manifest 且消息点名签名（实际 {e.code}）")
-su._last_good_prefix = ""   # 还原，避免影响后续用例的前缀顺序
 
 # --verify-manifest 入口：合法 → 0 + OK；篡改 → 1；文件不存在 → 1（子进程打桩测试公钥，不读真实私钥）
 with tempfile.TemporaryDirectory() as _d:
@@ -567,139 +566,57 @@ class CutResp(FakeResp):
 
 OLD_MJSON = json.dumps(manifest(version="1.4.4", size_zip=10)).encode("utf-8")   # 测试密钥签名
 NEW_MJSON = json.dumps(manifest(version="1.4.9", size_zip=10)).encode("utf-8")
-# 清单：第一个镜像 200 后 TimeoutError 断流 → 第二个来源被请求并成功
-su._last_good_prefix = ""
+# 清单：GitCode 200 后 TimeoutError 断流 → GitHub 兜底来源被请求并成功
 cut_calls = []
 with mock.patch("urllib.request.urlopen",
-                fake_urlopen({FP0 + su.MANIFEST_URL: lambda: CutResp(OLD_MJSON, TimeoutError("模拟中途断流"), ctype="application/json"),
-                              FP1 + su.MANIFEST_URL: lambda: FakeResp(VALID_MJSON, ctype="application/json")},
+                fake_urlopen({SRC0: lambda: CutResp(OLD_MJSON, TimeoutError("模拟中途断流"), ctype="application/json"),
+                              SRC1: lambda: FakeResp(VALID_MJSON, ctype="application/json")},
                              cut_calls)):
     m, worked = su.fetch_manifest(log=lambda s: None)
-check(m["version"] == "1.4.9" and worked == FP1 and len(cut_calls) == 2,
-      f"fetch_manifest：镜像 200 后中途断流 → 换下一个来源成功（实际请求 {len(cut_calls)} 次）")
-su._last_good_prefix = ""
+check(m["version"] == "1.4.9" and worked == "GitHub" and len(cut_calls) == 2,
+      f"fetch_manifest：GitCode 200 后中途断流 → 换 GitHub 兜底成功（实际请求 {len(cut_calls)} 次）")
 # 清单：IncompleteRead 断流 → 同样换下一个来源
-su._last_good_prefix = ""
 cut_calls_ir = []
 with mock.patch("urllib.request.urlopen",
-                fake_urlopen({FP0 + su.MANIFEST_URL: lambda: CutResp(OLD_MJSON, http.client.IncompleteRead(b"partial"), ctype="application/json"),
-                              FP1 + su.MANIFEST_URL: lambda: FakeResp(VALID_MJSON, ctype="application/json")},
+                fake_urlopen({SRC0: lambda: CutResp(OLD_MJSON, http.client.IncompleteRead(b"partial"), ctype="application/json"),
+                              SRC1: lambda: FakeResp(VALID_MJSON, ctype="application/json")},
                              cut_calls_ir)):
     m, worked = su.fetch_manifest(log=lambda s: None)
-check(m["version"] == "1.4.9" and worked == FP1 and len(cut_calls_ir) == 2,
-      f"fetch_manifest：IncompleteRead 断流 → 换下一个来源成功（实际请求 {len(cut_calls_ir)} 次）")
-su._last_good_prefix = ""
+check(m["version"] == "1.4.9" and worked == "GitHub" and len(cut_calls_ir) == 2,
+      f"fetch_manifest：IncompleteRead 断流 → 换 GitHub 兜底成功（实际请求 {len(cut_calls_ir)} 次）")
 
-# ---------------- 2f) B4：加速镜像说「没有新版本」→ 用 GitHub 直连复核一次 ----------------
-# 镜像缓存旧清单（1.4.4 < 当前 1.4.5？不——「不高于当前」即说没有新版）+ 直连有新版本 → 取直连
-su._last_good_prefix = ""
-b4_calls = []
+# ---------------- 2f) 来源顺序：GitCode 优先、GitHub 兜底，不再有镜像缓存复核 ----------------
+# GitCode 返回旧版本（不高于当前）也直接采用，不再额外请求 GitHub 复核
+no_recheck_calls = []
 with mock.patch("urllib.request.urlopen",
-                fake_urlopen({FP0 + su.MANIFEST_URL: lambda: FakeResp(OLD_MJSON, ctype="application/json"),
-                              su.MANIFEST_URL: lambda: FakeResp(NEW_MJSON, ctype="application/json")}, b4_calls)):
+                fake_urlopen({SRC0: lambda: FakeResp(OLD_MJSON, ctype="application/json"),
+                              SRC1: lambda: FakeResp(NEW_MJSON, ctype="application/json")}, no_recheck_calls)):
     m, worked = su.fetch_manifest(current_version="1.4.5", log=lambda s: None)
-check(m["version"] == "1.4.9" and worked == "",
-      "fetch_manifest：镜像清单版本不高于当前 → 直连复核，以直连（有新版本）为准")
-check(b4_calls == [FP0 + su.MANIFEST_URL, su.MANIFEST_URL],
-      f"fetch_manifest：复核恰好多请求一次直连（实际 {b4_calls}）")
-# 镜像旧 + 直连不通（国内常见）→ 沿用镜像结果，日志注明可能有缓存延迟
-su._last_good_prefix = ""
-b4b_calls = []
-b4b_logs = []
+check(m["version"] == "1.4.4" and worked == "GitCode" and len(no_recheck_calls) == 1,
+      "fetch_manifest：GitCode 返回旧版本也直接采用，不再请求 GitHub 复核")
+# GitCode 失败 → GitHub 返回新版本
+fallback_calls = []
 with mock.patch("urllib.request.urlopen",
-                fake_urlopen({FP0 + su.MANIFEST_URL: lambda: FakeResp(OLD_MJSON, ctype="application/json"),
-                              su.MANIFEST_URL: urllib.error.URLError("direct down")}, b4b_calls)):
-    m, worked = su.fetch_manifest(current_version="1.4.5", log=b4b_logs.append)
-check(m["version"] == "1.4.4" and worked == FP0 and len(b4b_calls) == 2,
-      "fetch_manifest：镜像无新版且直连不通 → 沿用镜像清单并保留镜像前缀")
-check(any("缓存" in s for s in b4b_logs), "fetch_manifest：沿用镜像时日志写明可能有缓存延迟")
-# 镜像有新版 → 立即返回，不复核直连
-su._last_good_prefix = ""
-b4c_calls = []
-with mock.patch("urllib.request.urlopen",
-                fake_urlopen({FP0 + su.MANIFEST_URL: lambda: FakeResp(NEW_MJSON, ctype="application/json")}, b4c_calls)):
+                fake_urlopen({SRC0: urllib.error.URLError("gitcode down"),
+                              SRC1: lambda: FakeResp(NEW_MJSON, ctype="application/json")}, fallback_calls)):
     m, worked = su.fetch_manifest(current_version="1.4.5", log=lambda s: None)
-check(m["version"] == "1.4.9" and worked == FP0 and len(b4c_calls) == 1,
-      "fetch_manifest：镜像有新版 → 立即返回，不请求直连")
-# current_version 未传 → 不复核（兼容旧调用方）
-su._last_good_prefix = ""
-b4d_calls = []
+check(m["version"] == "1.4.9" and worked == "GitHub" and len(fallback_calls) == 2,
+      "fetch_manifest：GitCode 失败 → GitHub 兜底并标注来源 GitHub")
+# GitCode 返回别的产品线清单 → 不采用，继续 GitHub 兜底
 with mock.patch("urllib.request.urlopen",
-                fake_urlopen({FP0 + su.MANIFEST_URL: lambda: FakeResp(OLD_MJSON, ctype="application/json")}, b4d_calls)):
+                fake_urlopen({SRC0: lambda: FakeResp(json.dumps(manifest(version="1.4.4", size_zip=10)).encode(), ctype="application/json"),
+                              SRC1: lambda: FakeResp(VALID_MJSON, ctype="application/json")})):
     m, worked = su.fetch_manifest(log=lambda s: None)
-check(m["version"] == "1.4.4" and worked == FP0 and len(b4d_calls) == 1,
-      "fetch_manifest：未传 current_version → 不复核直连")
-# 总时限已到 → 不复核
-su._last_good_prefix = ""
-b4e_calls = []
-mono4 = iter([0.0, 0.0, 999.0])   # start=0；循环检查=0；复核剩余预算=999 → 不再请求直连
-with mock.patch("urllib.request.urlopen",
-                fake_urlopen({FP0 + su.MANIFEST_URL: lambda: FakeResp(OLD_MJSON, ctype="application/json")}, b4e_calls)), \
-     mock.patch.object(su, "_monotonic", lambda: next(mono4)):
-    m, worked = su.fetch_manifest(current_version="1.4.5", log=lambda s: None)
-check(m["version"] == "1.4.4" and worked == FP0 and len(b4e_calls) == 1,
-      "fetch_manifest：总时限已到 → 不再用直连复核")
-# ---- v1.5.1 补强：直连复核的边界（一级 oracle 复核建议）----
-# 组合用例：镜像旧清单 → 直连复核，直连被 302 到 GitHub 资产主机 → 取直连结果，并清空「上次成功的镜像」记录
-# （注意：清空后后续下载仍是镜像优先、直连兜底，并不是直连优先）
-su._last_good_prefix = ""
-b4f_calls = []
-with mock.patch("urllib.request.urlopen",
-                fake_urlopen({FP0 + su.MANIFEST_URL: lambda: FakeResp(OLD_MJSON, ctype="application/json"),
-                              su.MANIFEST_URL: lambda: RedirectResp(NEW_MJSON, ASSET_FINAL)}, b4f_calls)):
-    m, worked = su.fetch_manifest(current_version="1.4.5", log=lambda s: None)
-check(m["version"] == "1.4.9" and worked == "" and su._last_good_prefix == "" and len(b4f_calls) == 2,
-      "fetch_manifest：直连复核被 302 到 GitHub 资产主机 → 取直连结果并清空镜像优先记录")
-# 直连那份反而更旧（两份都验签有效）→ 保留镜像结果，不让「最新版本」被旧清单拉低
-MID_MJSON = json.dumps(manifest(version="1.4.5", size_zip=10)).encode("utf-8")
-su._last_good_prefix = ""
-b4g_logs = []
-with mock.patch("urllib.request.urlopen",
-                fake_urlopen({FP0 + su.MANIFEST_URL: lambda: FakeResp(MID_MJSON, ctype="application/json"),
-                              su.MANIFEST_URL: lambda: FakeResp(OLD_MJSON, ctype="application/json")})):
-    m, worked = su.fetch_manifest(current_version="1.4.5", log=b4g_logs.append)
-check(m["version"] == "1.4.5" and worked == FP0 and su._last_good_prefix == FP0,
-      "fetch_manifest：直连清单比镜像旧 → 保留镜像结果并记录镜像前缀")
-check(any("低于加速镜像" in s for s in b4g_logs), "fetch_manifest：直连更旧时日志如实说明")
-# 复核失败沿用镜像时，也要记录这个成功的镜像前缀（下次优先，不必重试已失败的前缀）
-su._last_good_prefix = ""
-with mock.patch("urllib.request.urlopen",
-                fake_urlopen({FP0 + su.MANIFEST_URL: lambda: FakeResp(OLD_MJSON, ctype="application/json"),
-                              su.MANIFEST_URL: urllib.error.URLError("direct down")})):
-    m, worked = su.fetch_manifest(current_version="1.4.5", log=lambda s: None)
-check(worked == FP0 and su._last_good_prefix == FP0, "fetch_manifest：复核失败沿用镜像 → 记录镜像前缀")
+check(m["version"] == "1.4.4" and worked == "GitCode",
+      "fetch_manifest：首个来源可用时返回对应来源标签（GitCode）")
 
-
-def _fake_get_factory(seen):
-    """替代 _http_get：镜像返回旧清单、直连返回新清单，并记录每次调用拿到的超时值"""
-    def _fake_get(url, timeout, **kw):
-        seen.append(timeout)
-        if url == su.MANIFEST_URL:
-            return 200, "application/json", NEW_MJSON
-        return 200, "application/json", OLD_MJSON
-    return _fake_get
-
-
-# 复核超时受剩余总时限约束：预算充足取 5 秒；临近总时限取「剩余预算」与 1 秒下限的较大者（总时限是软预算）
-seen_t = []
-with mock.patch.object(su, "_http_get", _fake_get_factory(seen_t)):
-    su.fetch_manifest(current_version="1.4.5", log=lambda s: None)
-check(seen_t == [su.MANIFEST_TIMEOUT, 5.0], f"fetch_manifest：预算充足时复核超时为 5 秒（实际 {seen_t}）")
-seen_t = []
-mono_near = iter([0.0, 29.5, 29.5])   # start=0；循环检查=29.5；复核剩余预算=0.5 秒
-with mock.patch.object(su, "_http_get", _fake_get_factory(seen_t)), \
-     mock.patch.object(su, "_monotonic", lambda: next(mono_near)):
-    m, worked = su.fetch_manifest(current_version="1.4.5", log=lambda s: None)
-check(seen_t == [su.MANIFEST_TIMEOUT, 1.0] and m["version"] == "1.4.9",
-      f"fetch_manifest：临近总时限 → 复核超时取 1 秒下限且仍完成复核（实际 {seen_t}）")
-su._last_good_prefix = ""   # 还原，避免影响后续用例的前缀顺序
-
-# ---------------- 4) download_package（哈希不符换前缀；全部不符删 .part 抛 verify） ----------------
+# ---------------- 4) download_package（哈希不符换来源；全部不符删 .part 抛 verify） ----------------
 ZIP_BODY = b"PK\x03\x04" + os.urandom(4096)
 ZIP_SHA = hashlib.sha256(ZIP_BODY).hexdigest()
 BAD_BODY = b"PK\x03\x04" + os.urandom(1024)  # 魔数对、哈希错
-P0, P1, P2 = su.MIRROR_PREFIXES
 GOOD_URL_145 = GOOD_URL
+GC_GOOD_URL = GOOD_URL_145.replace("https://github.com/", "https://gitcode.com/")
+GH_GOOD_URL = GOOD_URL_145
 
 def dl_manifest(url=GOOD_URL_145, body_sha=ZIP_SHA, size=None):
     m = manifest(url=url, sha256_zip=body_sha)
@@ -708,49 +625,40 @@ def dl_manifest(url=GOOD_URL_145, body_sha=ZIP_SHA, size=None):
 
 calls = []
 responses = {
-    P0 + GOOD_URL_145: FakeResp(BAD_BODY, ctype="application/octet-stream"),
-    P1 + GOOD_URL_145: FakeResp(ZIP_BODY, ctype="application/octet-stream"),
+    GC_GOOD_URL: FakeResp(BAD_BODY, ctype="application/octet-stream"),
+    GH_GOOD_URL: FakeResp(ZIP_BODY, ctype="application/octet-stream"),
 }
 with tempfile.TemporaryDirectory() as d:
     with mock.patch("urllib.request.urlopen", fake_urlopen(responses, calls)):
-        su._last_good_prefix = ""  # 清掉别的用例可能留下的记录
         out_path = su.download_package(dl_manifest(), d, log=lambda s: None)
     check(os.path.isfile(out_path) and out_path.endswith("AttachLink-1.4.5.zip"),
-          "download_package：哈希不符换下一个前缀后成功")
+          "download_package：GitCode 哈希不符换 GitHub 兜底后成功")
     check(open(out_path, "rb").read() == ZIP_BODY, "download_package：落盘内容与校验一致")
     check(not any(f.endswith(".part") for f in os.listdir(d)), "download_package：成功后无 .part 残留")
-    check(calls[0] == P0 + GOOD_URL_145 and P1 + GOOD_URL_145 in calls,
-          "download_package：先试第一个镜像再回退第二个")
-    check(su._last_good_prefix == P1, "download_package：记录上次成功的前缀")
-    # 上次成功前缀优先
-    calls2 = []
-    with mock.patch("urllib.request.urlopen", fake_urlopen({P1 + GOOD_URL_145: FakeResp(ZIP_BODY, ctype="application/octet-stream")}, calls2)):
-        su.download_package(dl_manifest(), d, log=lambda s: None)
-    check(calls2[0] == P1 + GOOD_URL_145, "download_package：上次成功的前缀优先重试")
+    check(calls == [GC_GOOD_URL, GH_GOOD_URL],
+          f"download_package：先试 GitCode 再回退 GitHub（实际 {calls}）")
 
 with tempfile.TemporaryDirectory() as d:
-    su._last_good_prefix = ""
-    all_bad = {p + GOOD_URL_145: FakeResp(BAD_BODY, ctype="application/octet-stream") for p in (P0, P1, P2)}
-    all_bad[GOOD_URL_145] = FakeResp(b"<html>proxy error</html>", ctype="text/html")  # 直连返回网页
+    all_bad = {GC_GOOD_URL: FakeResp(BAD_BODY, ctype="application/octet-stream"),
+               GH_GOOD_URL: FakeResp(b"<html>error</html>", ctype="text/html")}
     try:
         with mock.patch("urllib.request.urlopen", fake_urlopen(all_bad)):
             su.download_package(dl_manifest(), d, log=lambda s: None)
-        check(False, "download_package：全部前缀不符应抛 UpdateError")
+        check(False, "download_package：全部来源不符应抛 UpdateError")
     except su.UpdateError as e:
         check(e.code == "verify", f"download_package：全部不符 → verify（实际 {e.code}）")
     check(os.listdir(d) == [], "download_package：全部失败后 .part 已删除、目录干净")
     # 全部是网络类失败 → network
-    net_fail = {u: urllib.error.URLError("conn refused") for u in
-                [p + GOOD_URL_145 for p in (P0, P1, P2)] + [GOOD_URL_145]}
+    net_fail = {u: urllib.error.URLError("conn refused") for u in (GC_GOOD_URL, GH_GOOD_URL)}
     try:
         with mock.patch("urllib.request.urlopen", fake_urlopen(net_fail)):
             su.download_package(dl_manifest(), d, log=lambda s: None)
         check(False, "download_package：全部网络失败应抛 UpdateError")
     except su.UpdateError as e:
         check(e.code == "network", f"download_package：全部网络失败 → network（实际 {e.code}）")
-    # 超大 Content-Length 提前拒绝（其余前缀按网络失败兜底，最终仍归为 verify）
+    # 超大 Content-Length 提前拒绝（另一来源按网络失败兜底，最终仍归为 verify）
     huge_hdr = {"Content-Type": "application/octet-stream", "Content-Length": str(su.MAX_PACKAGE_BYTES + 1)}
-    huge = {P0 + GOOD_URL_145: FakeResp(ZIP_BODY, ctype="application/octet-stream", headers=huge_hdr),
+    huge = {GC_GOOD_URL: FakeResp(ZIP_BODY, ctype="application/octet-stream", headers=huge_hdr),
             "*": urllib.error.URLError("conn refused")}
     try:
         with mock.patch("urllib.request.urlopen", fake_urlopen(huge)):
@@ -759,7 +667,7 @@ with tempfile.TemporaryDirectory() as d:
     except su.UpdateError as e:
         check(e.code == "verify", "download_package：超大 Content-Length → verify")
     # 大小与清单不符
-    wrong_size = {P0 + GOOD_URL_145: FakeResp(ZIP_BODY, ctype="application/octet-stream"),
+    wrong_size = {GC_GOOD_URL: FakeResp(ZIP_BODY, ctype="application/octet-stream"),
                   "*": urllib.error.URLError("conn refused")}
     try:
         with mock.patch("urllib.request.urlopen", fake_urlopen(wrong_size)):
@@ -767,7 +675,7 @@ with tempfile.TemporaryDirectory() as d:
         check(False, "download_package：大小不符应拒绝")
     except su.UpdateError as e:
         check(e.code == "verify" and "大小" in e.message, "download_package：大小不符 → verify")
-    # 回环下载地址（本地测试清单）：只直连、不拼镜像前缀
+    # 回环下载地址（本地测试清单）：只直连
     loop_url = "http://127.0.0.1:8765/AttachLink-1.4.5.zip"
     loop_calls = []
     with mock.patch("urllib.request.urlopen", fake_urlopen({loop_url: FakeResp(ZIP_BODY, ctype="application/octet-stream")}, loop_calls)):
@@ -778,15 +686,13 @@ with tempfile.TemporaryDirectory() as d:
 with tempfile.TemporaryDirectory() as d:
     cut_dl_calls = []
     with mock.patch("urllib.request.urlopen",
-                    fake_urlopen({P0 + GOOD_URL_145: lambda: CutResp(ZIP_BODY, ConnectionResetError("模拟连接重置"), ctype="application/octet-stream"),
-                                  P1 + GOOD_URL_145: lambda: FakeResp(ZIP_BODY, ctype="application/octet-stream")},
+                    fake_urlopen({GC_GOOD_URL: lambda: CutResp(ZIP_BODY, ConnectionResetError("模拟连接重置"), ctype="application/octet-stream"),
+                                  GH_GOOD_URL: lambda: FakeResp(ZIP_BODY, ctype="application/octet-stream")},
                                  cut_dl_calls)):
-        su._last_good_prefix = ""
         out_path = su.download_package(dl_manifest(), d, log=lambda s: None)
     check(os.path.isfile(out_path) and len(cut_dl_calls) == 2,
-          f"download_package：首地址中途断流 → 换下一个来源成功（实际 {len(cut_dl_calls)} 次请求）")
+          f"download_package：GitCode 中途断流 → 换 GitHub 兜底成功（实际 {len(cut_dl_calls)} 次请求）")
     check(not any(f.endswith(".part") for f in os.listdir(d)), "download_package：断流后无 .part 残留")
-su._last_good_prefix = ""
 
 # ---------------- 5) extract_installer ----------------
 EXE_BODY = b"MZ" + os.urandom(2048)
@@ -1095,7 +1001,7 @@ with tempfile.TemporaryDirectory() as d:
          mock.patch.object(su, "_update_tmp_dir", lambda: os.path.join(d, "upd2")), \
          mock.patch("urllib.request.urlopen", always_fail):
         summary = su.run_update(dry_run=True, out=lambda s: None)
-    check(summary.startswith("失败：") and "network" in summary and "github.com/jasonisbrave/attachlink/releases" in summary,
+    check(summary.startswith("失败：") and "network" in summary and "gitcode.com/jasonisbrave/attachlink/releases" in summary,
           "run_update：网络失败 → 「失败：」文本带类别与建议")
     check(not os.path.exists(os.path.join(d, "upd2")), "run_update：失败后临时目录已清理")
     # 交接仅支持发布版：源码运行（无 sys.frozen）时拒绝交接
@@ -1168,9 +1074,12 @@ with tempfile.TemporaryDirectory() as d:
 import contextlib
 
 U20 = "https://github.com/jasonisbrave/attachlink/releases/download/v2.0.1/AttachLink-2.0.1.zip"
+U20_GC = U20.replace("https://github.com/", "https://gitcode.com/")
 U20_0 = "https://github.com/jasonisbrave/attachlink/releases/download/v2.0.0/AttachLink-2.0.0.zip"
 LATEST_20 = su.channel_manifest_url("latest-2.0")
+LATEST_20_GH = su.channel_manifest_url("latest-2.0", su.FALLBACK_RELEASE_HOST)
 LATEST_1X = su.channel_manifest_url(None)
+LATEST_1X_GH = su.channel_manifest_url(None, su.FALLBACK_RELEASE_HOST)
 API_REL_20 = "https://api.github.com/repos/jasonisbrave/attachlink/releases/tags/latest-2.0"
 API_REL_V201 = "https://api.github.com/repos/jasonisbrave/attachlink/releases/tags/v2.0.1"
 API_REL_LATEST = "https://api.github.com/repos/jasonisbrave/attachlink/releases/latest"
@@ -1192,27 +1101,27 @@ def m1x(version="1.7.1", channel="1.x", **over):
     kw.update(over)
     return manifest(**kw)
 
-_LINE_KEYS = ("PRODUCT_LINE", "EXPECTED_MAJOR", "CHANNEL_TAG", "MANIFEST_URL", "ENABLE_API_FALLBACK")
+_LINE_KEYS = ("PRODUCT_LINE", "EXPECTED_MAJOR", "CHANNEL_TAG", "MANIFEST_URL", "MANIFEST_FALLBACK_URL", "ENABLE_API_FALLBACK")
 # 旧用例运行时的配置（1.x 线、末位候选关）；_LINE_DEFAULTS 是源码里的真实缺省值（2.0 线）
-_LINE_BASE = dict(PRODUCT_LINE="1.x", EXPECTED_MAJOR=1, CHANNEL_TAG=None, MANIFEST_URL=LATEST_1X, ENABLE_API_FALLBACK=False)
+_LINE_BASE = dict(PRODUCT_LINE="1.x", EXPECTED_MAJOR=1, CHANNEL_TAG=None, MANIFEST_URL=LATEST_1X,
+                  MANIFEST_FALLBACK_URL=LATEST_1X_GH, ENABLE_API_FALLBACK=False)
 
 @contextlib.contextmanager
 def as_line(line, api=True):
-    """把被测模块临时切到指定产品线：'2.0' = 源码里的真实缺省值；'1.x' = 读 GitHub「最新版」。退出时还原。"""
+    """把被测模块临时切到指定产品线：'2.0' = 源码里的真实缺省值；'1.x' = 读「最新版」。退出时还原。"""
     saved = {k: getattr(su, k) for k in _LINE_KEYS}
     if line == "2.0":
         su.PRODUCT_LINE, su.EXPECTED_MAJOR, su.CHANNEL_TAG = "2.0", 2, "latest-2.0"
     else:
         su.PRODUCT_LINE, su.EXPECTED_MAJOR, su.CHANNEL_TAG = "1.x", 1, None
     su.MANIFEST_URL = su.channel_manifest_url(su.CHANNEL_TAG)
+    su.MANIFEST_FALLBACK_URL = su.channel_manifest_url(su.CHANNEL_TAG, su.FALLBACK_RELEASE_HOST)
     su.ENABLE_API_FALLBACK = api
-    su._last_good_prefix = ""
     try:
         yield
     finally:
         for k, v in saved.items():
             setattr(su, k, v)
-        su._last_good_prefix = ""
 
 def _router(table):
     """替代 _http_get：按 URL 查表（'*' 兜底）。值为一元可调用 → 调用（可返回三元组或抛异常）；
@@ -1238,8 +1147,7 @@ NF = lambda url: (404, "text/html", b"not found")                  # noqa: E731
 DOWN = lambda url: (_ for _ in ()).throw(su.UpdateError("network", f"请求失败：{url}（timed out）"))   # noqa: E731
 
 def _fetch(log=lambda s: None, **kw):
-    """跑 fetch_manifest；每次都从空的「上次成功的镜像」开始，地址顺序固定"""
-    su._last_good_prefix = ""
+    """跑 fetch_manifest；地址顺序固定（GitCode 主地址 → GitHub 兜底）"""
     return su.fetch_manifest(log=log, **kw)
 
 def _fetch_fail(**kw):
@@ -1259,14 +1167,19 @@ check(su_fresh.PRODUCT_LINE == "2.0" and su_fresh.EXPECTED_MAJOR == 2 and su_fre
       and su_fresh.ENABLE_API_FALLBACK is True,
       "频道：源码缺省 = 2.0 线（PRODUCT_LINE / EXPECTED_MAJOR / CHANNEL_TAG / 末位候选开关）")
 check(su_fresh.MANIFEST_URL == LATEST_20 ==
+      "https://gitcode.com/jasonisbrave/attachlink/releases/download/latest-2.0/latest.json",
+      "频道：2.0 线的清单主地址 = GitCode 固定标签 latest-2.0 下的 latest.json")
+check(su_fresh.MANIFEST_FALLBACK_URL ==
       "https://github.com/jasonisbrave/attachlink/releases/download/latest-2.0/latest.json",
-      "频道：2.0 线的清单地址 = 固定标签 latest-2.0 下的 latest.json")
-check(LATEST_1X == "https://github.com/jasonisbrave/attachlink/releases/latest/download/latest.json",
-      "频道：CHANNEL_TAG=None 时清单地址 = GitHub「最新版」（1.x 线继续占着 Latest）")
-check(su_fresh._is_github_release_asset_url(LATEST_20) and su_fresh._is_github_release_asset_url(LATEST_1X)
-      and su_fresh._mirror_targets_release_asset(su_fresh.MIRROR_PREFIXES[0] + LATEST_20)
-      and su_fresh._final_url_allowed("https://release-assets.githubusercontent.com/blob", LATEST_20, False),
-      "频道：新地址仍在 Release 资产白名单内 → 镜像前缀与 302 放行规则都不用改")
+      "频道：2.0 线的清单兜底地址 = GitHub 同路径")
+check(LATEST_1X == "https://gitcode.com/jasonisbrave/attachlink/releases/latest/download/latest.json"
+      and LATEST_1X_GH == "https://github.com/jasonisbrave/attachlink/releases/latest/download/latest.json",
+      "频道：CHANNEL_TAG=None 时清单地址 = GitCode / GitHub「最新版」（1.x 线继续占着 Latest）")
+check(su_fresh._is_gitcode_release_asset_url(LATEST_20) and su_fresh._is_github_release_asset_url(LATEST_20_GH)
+      and su_fresh._is_github_release_asset_url(LATEST_1X_GH)
+      and su_fresh._final_url_allowed("https://release-assets.githubusercontent.com/blob", LATEST_20_GH, False)
+      and su_fresh._final_url_allowed("https://cdn.gitcode.com/blob", LATEST_20, False),
+      "频道：新地址仍在 Release 资产白名单内 → 两个来源的 302 放行规则都生效")
 check("channel" not in su_fresh.manifest_signing_text(m20()) and "channel" not in su.manifest_signing_text(m20()),
       "频道：channel 不参与签名正文（加这个字段不影响老安装器验签）")
 check(su_fresh.validate_manifest(m20()) is None and su_fresh.validate_manifest(m1x()) is None,
@@ -1330,82 +1243,68 @@ with as_line("1.x"):
     man, reason = su._parse_manifest_body(_body_of(REAL_V151_MANIFEST), False, current_version="1.7.1")
     check(man is not None and man["version"] == "1.5.1", "解析清单（1.x 线）：线上 v1.5.1 的真实清单照常可用")
 
-# ---- 9.4 fetch_manifest：镜像路 / 直连复核路都受产品线约束；404 的说法 ----
+# ---- 9.4 fetch_manifest：GitCode 主 / GitHub 兜底都受产品线约束；404 的说法 ----
 with as_line("2.0", api=False):
-    FP = su.MIRROR_PREFIXES
     body_x99 = _body_of(m1x(version="9.9.9"))
-    r = _router({FP[0] + LATEST_20: body_x99,
-                 FP[1] + LATEST_20: lambda url: (_ for _ in ()).throw(su.UpdateError("network", "请求失败：timeout")),
-                 FP[2] + LATEST_20: _body_of(m20())})
+    r = _router({LATEST_20: body_x99, LATEST_20_GH: _body_of(m20())})
     with mock.patch.object(su, "_http_get", r):
         man, worked = _fetch(current_version="2.0.0")
-    check(man["version"] == "2.0.1" and worked == FP[2] and r.calls[0] == FP[0] + LATEST_20,
-          "取清单（2.0 线）：加速镜像给出 1.x 线清单 → 不采用、换下一个地址")
-    check(r.calls[0].startswith(FP[0]) and LATEST_20 in r.calls[0] and r.calls[1].startswith(FP[1]),
-          "取清单（2.0 线）：加速镜像前缀照旧套在 latest-2.0 地址上")
-    # 直连复核：镜像说没有新版本 → 直连拿到 1.x 清单 → 不采用，保留镜像结果
-    logs = []
-    r = _router({FP[0] + LATEST_20: _body_of(m20(version="2.0.0", url=U20_0)), LATEST_20: body_x99})
-    with mock.patch.object(su, "_http_get", r):
-        man, worked = _fetch(current_version="2.0.0", log=logs.append)
-    check(man["version"] == "2.0.0" and worked == FP[0] and LATEST_20 in r.calls,
-          "取清单（2.0 线）：直连复核拿到 1.x 线清单 → 不采用，保留加速镜像的本线清单")
-    check(any("直连复核未成功" in s and "另一条产品线" in s for s in logs),
-          "取清单（2.0 线）：日志说明直连复核拿到的是别的产品线的清单")
-    r = _router({FP[0] + LATEST_20: _body_of(m20(version="2.0.0", url=U20_0)), LATEST_20: _body_of(m20())})
+    check(man["version"] == "2.0.1" and worked == "GitHub" and r.calls == [LATEST_20, LATEST_20_GH],
+          "取清单（2.0 线）：GitCode 给出 1.x 线清单 → 不采用、换 GitHub 兜底成功")
+    check(r.calls[0].startswith("https://gitcode.com/") and r.calls[1].startswith("https://github.com/"),
+          "取清单（2.0 线）：地址依次为 GitCode latest-2.0 与 GitHub 同路径")
+    # GitCode 返回旧版（不高于当前）也直接采用，不再请求 GitHub 复核（没有镜像缓存问题）
+    r = _router({LATEST_20: _body_of(m20(version="2.0.0", url=U20_0)), LATEST_20_GH: _body_of(m20())})
     with mock.patch.object(su, "_http_get", r):
         man, worked = _fetch(current_version="2.0.0")
-    check(man["version"] == "2.0.1" and worked == "", "取清单（2.0 线）：直连复核拿到更新的本线清单 → 以直连为准（原有行为不变）")
+    check(man["version"] == "2.0.0" and worked == "GitCode" and r.calls == [LATEST_20],
+          "取清单（2.0 线）：GitCode 返回旧版也直接采用，不额外请求 GitHub")
     # 全部地址都是别的产品线
     with mock.patch.object(su, "_http_get", _router({"*": body_x99})):
         e = _fetch_fail(current_version="2.0.0")
     check(e is not None and e.code == "manifest" and "另一条产品线" in e.message and "本安装器是 2.0 线" in e.message
           and e.not_published is False and "已是最新" not in e.message,
           "取清单（2.0 线）：所有地址都是 1.x 线清单 → 检查失败（不说「已是最新」）")
-    # 404：全部 404 → 如实说「清单还没有发布」
+    # 404：两个来源都 404 → 如实说「清单还没有发布」
     with mock.patch.object(su, "_http_get", _router({"*": NF})):
         e = _fetch_fail(current_version="2.0.0")
     check(e is not None and e.code == "network" and e.not_published is True
-          and e.message.startswith("GitHub 上还没有 2.0 线的更新清单（「latest-2.0」版本里找不到 latest.json")
-          and "4 个地址返回 404" in e.message and "正式发布后才会出现" in e.message,
+          and e.message.startswith("GitCode / GitHub 上还没有 2.0 线的更新清单（「latest-2.0」版本里找不到 latest.json")
+          and "2 个地址返回 404" in e.message and "正式发布后才会出现" in e.message,
           f"取清单（2.0 线）：全部地址 404 → 说明「清单还没有发布」（实际 {e.message if e else None}）")
-    check(e is not None and e.message.count("HTTP 404") == 4 and "HTTP 404：" not in e.message,
+    check(e is not None and e.message.count("HTTP 404") == 2 and "HTTP 404：" not in e.message,
           "取清单：失败清单每条只写一次地址（「HTTP 状态码：地址」里的地址不重复）")
-    with mock.patch.object(su, "_http_get", _router({FP[0] + LATEST_20: NF, FP[1] + LATEST_20: DOWN,
-                                                     FP[2] + LATEST_20: NF, LATEST_20: NF})):
-        e = _fetch_fail(current_version="2.0.0")
-    check(e is not None and e.not_published is True and "3 个地址返回 404" in e.message and "请求失败" in e.message,
-          "取清单（2.0 线）：3 个 404 + 1 个超时 → 仍判「清单还没有发布」")
-    with mock.patch.object(su, "_http_get", _router({FP[0] + LATEST_20: NF, "*": DOWN})):
+    with mock.patch.object(su, "_http_get", _router({LATEST_20: NF, LATEST_20_GH: DOWN})):
         e = _fetch_fail(current_version="2.0.0")
     check(e is not None and e.not_published is False and "1 个地址返回 404" in e.message
-          and not e.message.startswith("GitHub 上还没有"),
+          and not e.message.startswith("GitCode / GitHub 上还没有"),
           "取清单（2.0 线）：只有 1 个 404 → 只附一句「可能还没有发布」，不下定论")
     with mock.patch.object(su, "_http_get", _router({"*": DOWN})):
         e = _fetch_fail(current_version="2.0.0")
     check(e is not None and e.not_published is False and "404" not in e.message,
           "取清单（2.0 线）：全部超时 → 普通网络失败，不提「没有发布」")
     # _http_get 抛「HTTP 404：地址」的那条路也计入
-    with mock.patch.object(su, "_http_get", _router({FP[0] + LATEST_20: NF, "*": lambda url: (_ for _ in ()).throw(
+    with mock.patch.object(su, "_http_get", _router({"*": lambda url: (_ for _ in ()).throw(
             su.UpdateError("network", f"HTTP 404：{url}"))})):
         e = _fetch_fail(current_version="2.0.0")
-    check(e is not None and e.not_published is True and "4 个地址返回 404" in e.message
+    check(e is not None and e.not_published is True and "2 个地址返回 404" in e.message
           and "HTTP 404：http" not in e.message,
           "取清单：_http_get 抛「HTTP 404：地址」同样计入 404 并去掉重复地址")
 with as_line("1.x", api=False):
-    FP = su.MIRROR_PREFIXES
-    check(su.MANIFEST_URL == LATEST_1X, "取清单（1.x 线）：清单地址回到 GitHub「最新版」")
+    check(su.MANIFEST_URL == LATEST_1X and su.MANIFEST_FALLBACK_URL == LATEST_1X_GH,
+          "取清单（1.x 线）：清单地址 = GitCode「最新版」+ GitHub 兜底")
     body_20 = _body_of(m20(version="9.9.9", url="https://github.com/jasonisbrave/attachlink/releases/download/v9.9.9/AttachLink-9.9.9.zip"))
     with mock.patch.object(su, "_http_get", _router({"*": body_20})):
         e = _fetch_fail(current_version="1.7.1")
     check(e is not None and e.code == "manifest" and "本安装器是 1.x 线" in e.message and "channel=2.0" in e.message,
-          "取清单（1.x 线）：镜像把 Latest 换成 2.0 清单（哪怕声称 v9.9.9）→ 1.x 安装器不采用")
-    with mock.patch.object(su, "_http_get", _router({FP[0] + LATEST_1X: _body_of(m1x(version="1.7.1"))})):
+          "取清单（1.x 线）：来源把 Latest 换成 2.0 清单（哪怕声称 v9.9.9）→ 1.x 安装器不采用")
+    with mock.patch.object(su, "_http_get", _router({LATEST_1X: _body_of(m1x(version="1.7.1"))})):
         man, worked = _fetch(current_version="1.7.1")
-    check(man is not None and man["version"] == "1.7.1", "取清单（1.x 线）：1.x 清单照常取得")
+    check(man is not None and man["version"] == "1.7.1" and worked == "GitCode",
+          "取清单（1.x 线）：1.x 清单照常取得（来源 GitCode）")
     with mock.patch.object(su, "_http_get", _router({"*": NF})):
         e = _fetch_fail(current_version="1.7.1")
-    check(e is not None and e.not_published is True and e.message.startswith("GitHub 上还没有 1.x 线的更新清单（「最新版」"),
+    check(e is not None and e.not_published is True and e.message.startswith("GitCode / GitHub 上还没有 1.x 线的更新清单（「最新版」"),
           "取清单（1.x 线）：全部 404 → 同样如实说明")
 _now = {k: getattr(su, k) for k in _LINE_KEYS}
 check(_now == _LINE_BASE, f"产品线配置：as_line 退出后模块常量已还原（实际 {_now}，应为 {_LINE_BASE}）")
@@ -1423,13 +1322,13 @@ check(summary_x.startswith("失败：") and "另一条产品线" in summary_x an
       f"run_update（2.0 线）：拿到 1.x 线清单 → 「失败：…」不下载、不交接（实际 {summary_x}）")
 
 # ---- 9.6 (iv) GitHub API 资产直连：末位候选 ----
-check(su._api_tag_name(U20) == ("v2.0.1", "AttachLink-2.0.1.zip") and su._api_tag_name(LATEST_20) == ("latest-2.0", "latest.json"),
+check(su._api_tag_name(U20) == ("v2.0.1", "AttachLink-2.0.1.zip") and su._api_tag_name(LATEST_20_GH) == ("latest-2.0", "latest.json"),
       "(iv) 地址解析：本仓库的发布附件 → (标签, 附件名)")
 check(su._api_tag_name("http://127.0.0.1:9/x/AttachLink-2.0.1.zip") is None
-      and su._api_tag_name(su.MIRROR_PREFIXES[0] + U20) is None
+      and su._api_tag_name(U20_GC) is None
       and su._api_tag_name("https://github.com/other/repo/releases/download/v2.0.1/AttachLink-2.0.1.zip") is None
       and su._api_tag_name("") is None,
-      "(iv) 地址解析：回环 / 镜像前缀 / 别的仓库一律不走 API")
+      "(iv) 地址解析：回环 / GitCode / 别的仓库一律不走 API")
 check(su._api_release_url("latest-2.0") == API_REL_20 and su._api_release_url(None) == API_REL_LATEST,
       "(iv) 版本信息地址：固定标签 / 「最新版」")
 check(su._is_github_api_asset_url(API_ASSET)
@@ -1440,7 +1339,7 @@ check(su._is_github_api_asset_url(API_ASSET)
       "(iv) 资产地址白名单：只认 https://api.github.com/repos/<本仓库>/releases/assets/<数字>")
 check(su._final_url_allowed("https://release-assets.githubusercontent.com/x", API_ASSET, False)
       and su._final_url_allowed(API_ASSET, API_ASSET, False)
-      and not su._final_url_allowed("https://release-assets.githubusercontent.com/x", "https://gh-proxy.com/https://evil.example/a", False)
+      and not su._final_url_allowed("https://release-assets.githubusercontent.com/x", "https://gitcode.com/evil.example/a", False)
       and not su._final_url_allowed("https://evil.example/x", API_ASSET, False),
       "(iv) 重定向放行：API 资产接口可以 302 到 GitHub 资产主机；别的来源仍然不行")
 ASSET_JSON = json.dumps({"tag_name": "latest-2.0", "assets": [
@@ -1477,7 +1376,6 @@ with mock.patch("urllib.request.urlopen", fake_urlopen({API_REL_20: lambda: Fake
     expect_update_error(lambda: su._api_fetch_release_asset("latest-2.0", "latest.json", 3), "network",
                         "(iv) 版本下没有这个附件 → 提示可能还没发布", contains="可能还没发布")
 with as_line("2.0"):
-    FP = su.MIRROR_PREFIXES
     order = []
     def _builtin_404(url):
         order.append("builtin")
@@ -1494,9 +1392,9 @@ with as_line("2.0"):
         return _builtin_404(url)
     with mock.patch.object(su, "_api_get_json", _api_ok), mock.patch.object(su, "_http_get", _get_ok):
         man, worked = _fetch(current_version="2.0.0")
-    check(man["version"] == "2.0.1" and worked == "", "(iv) 取清单：内置地址全部 404 → API 直连取得本线清单")
-    check(order == ["builtin"] * 4 + ["api", "asset"],
-          f"(iv) 取清单：API 排在全部内置地址之后、只试一次（实际 {order}）")
+    check(man["version"] == "2.0.1" and worked == "", "(iv) 取清单：GitCode 与 GitHub 都失败 → API 直连取得本线清单")
+    check(order == ["builtin"] * 2 + ["api", "asset"],
+          f"(iv) 取清单：API 排在 GitCode / GitHub 之后、只试一次（实际 {order}）")
     with mock.patch.object(su, "_api_get_json", _api_ok), \
          mock.patch.object(su, "_http_get", _router({API_ASSET: _body_of(m1x(version="9.9.9")), "*": NF})):
         e = _fetch_fail(current_version="2.0.0")
@@ -1508,8 +1406,8 @@ with as_line("2.0"):
     with mock.patch.object(su, "_api_get_json", _api_404), mock.patch.object(su, "_http_get", _router({"*": NF})):
         e = _fetch_fail(current_version="2.0.0")
     check(e is not None and e.not_published is True and "GitHub API 直连：HTTP 404（api.github.com）" in e.message
-          and "5 个地址返回 404" in e.message,
-          f"(iv) 取清单：内置地址与 API 都是 404 → 明确说「清单还没有发布」（实际 {e.message if e else None}）")
+          and "3 个地址返回 404" in e.message,
+          f"(iv) 取清单：GitCode / GitHub 与 API 都是 404 → 明确说「清单还没有发布」（实际 {e.message if e else None}）")
     _never = []
     with mock.patch.object(su, "_api_get_json", lambda url, timeout: _never.append(url) or {"assets": []}), \
          mock.patch.object(su, "_http_get", _router({"*": NF})):
@@ -1524,7 +1422,7 @@ with as_line("2.0", api=False):
     with mock.patch.object(su, "_api_get_json", lambda url, timeout: _never2.append(url) or {"assets": []}), \
          mock.patch.object(su, "_http_get", _router({"*": NF})):
         e_off = _fetch_fail(current_version="2.0.0")
-    check(e_off is not None and not _never2 and e_off.not_published is True and "4 个地址返回 404" in e_off.message,
+    check(e_off is not None and not _never2 and e_off.not_published is True and "2 个地址返回 404" in e_off.message,
           "(iv) 取清单：开关关掉 → 一步 API 都不调（整段可撤）")
 with as_line("1.x"):
     def _api_latest(url, timeout):
@@ -1553,20 +1451,18 @@ with tempfile.TemporaryDirectory() as _d, as_line("2.0"):
             return FakeResp(ZIP_BODY, ctype="application/octet-stream")
         raise urllib.error.URLError("slow")
     with mock.patch("urllib.request.urlopen", _dl_ok):
-        su._last_good_prefix = ""
         out_path = su.download_package(_dl_manifest(), _d, log=lambda s: None)
     check(open(out_path, "rb").read() == ZIP_BODY and os.path.basename(out_path) == "AttachLink-2.0.1.zip",
-          "(iv) 下载：内置地址全失败 → API 直连下载，大小 / SHA-256 照常校验")
+          "(iv) 下载：GitCode 与 GitHub 都失败 → API 直连下载，大小 / SHA-256 照常校验")
     check(len(_ah) == 1 and dict(_ah[0].items()).get("Accept") == "application/octet-stream",
           "(iv) 下载：资产接口请求带 Accept: application/octet-stream")
-    check(_calls[0].startswith(su.MIRROR_PREFIXES[0]) and _calls[3] == U20 and _calls[4] == API_REL_V201
-          and _calls[5] == API_ASSET_ZIP,
-          f"(iv) 下载：顺序 = 3 个镜像 → 直连 → API 版本信息 → API 资产（实际 {len(_calls)} 次请求：{_calls}）")
+    check(_calls[0] == U20_GC and _calls[1] == U20 and _calls[2] == API_REL_V201
+          and _calls[3] == API_ASSET_ZIP,
+          f"(iv) 下载：顺序 = GitCode → GitHub → API 版本信息 → API 资产（实际 {len(_calls)} 次请求：{_calls}）")
     check(not os.path.exists(os.path.join(_d, "AttachLink-2.0.1.zip.part")), "(iv) 下载：成功后不留 .part")
     def _dl_404(request, timeout=None):
         raise urllib.error.HTTPError(request.full_url, 404, "Not Found", None, io.BytesIO(b"nf"))
     with mock.patch("urllib.request.urlopen", _dl_404):
-        su._last_good_prefix = ""
         try:
             su.download_package(_dl_manifest(), _d, log=lambda s: None)
             check(False, "(iv) 下载：API 也失败时应当抛错")
@@ -1596,7 +1492,7 @@ with tempfile.TemporaryDirectory() as _d, as_line("2.0"):
             check(False, "(iv) 下载：回环地址失败时应当抛错")
         except su.UpdateError:
             check(True, "(iv) 下载：回环地址 → 只直连一次")
-    check(_calls_loop == ["http://127.0.0.1:9/AttachLink-2.0.1.zip"], "(iv) 下载：回环地址不拼镜像、不走 API")
+    check(_calls_loop == ["http://127.0.0.1:9/AttachLink-2.0.1.zip"], "(iv) 下载：回环地址不换来源、不走 API")
     with mock.patch.object(su, "ENABLE_API_FALLBACK", False), mock.patch("urllib.request.urlopen", _dl_loop):
         try:
             su.download_package(_dl_manifest(), _d, log=lambda s: None)

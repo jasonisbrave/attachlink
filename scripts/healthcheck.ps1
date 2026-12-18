@@ -306,6 +306,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         $addInsDir = Join-Path $env:APPDATA 'Microsoft\AddIns'
         $userXlam  = Join-Path $addInsDir 'AttachLink.xlam'
         $distXlam  = Join-Path $PayloadDir 'dist\AttachLink.xlam'
+        $distHelp  = Join-Path $PayloadDir 'dist\AttachLinkHelp.html'
         $srcWd     = Join-Path $PayloadDir 'scripts\watchdog.ps1'
 
         # Office 版本：HKCU 优先，HKLM 仅用于识别版本号；$ver 为空 = 未检测到 Office
@@ -546,11 +547,11 @@ if ($MyInvocation.InvocationName -ne '.') {
             }
         }
 
-        # machine.files：部署目录三件齐全（旧版遗留的 watchdog_launcher.vbs 只提示、不算失败）
+        # machine.files：部署目录必需文件齐全（旧版遗留的 watchdog_launcher.vbs 只提示、不算失败）
         if ($skipMachine) {
             Write-Hc 'machine.files' 'skip' $machineSkipMsg
         } else {
-            $needFiles = @('AttachLink.xlam', 'watchdog.ps1', 'AttachLink.WatchdogLauncher.exe')
+            $needFiles = @('AttachLink.xlam', 'AttachLinkHelp.html', 'watchdog.ps1', 'AttachLink.WatchdogLauncher.exe')
             $missingFiles = @($needFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $MachineDir $_)) })
             if ($missingFiles.Count -eq 0) {
                 $legacyNote = ''
@@ -579,6 +580,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         } else {
             $diffs = @(); $compared = 0
             foreach ($pair in @(@((Join-Path $MachineDir 'AttachLink.xlam'), $distXlam, 'AttachLink.xlam'),
+                                @((Join-Path $MachineDir 'AttachLinkHelp.html'), $distHelp, 'AttachLinkHelp.html'),
                                 @((Join-Path $MachineDir 'watchdog.ps1'), $srcWd, 'watchdog.ps1'))) {
                 $pfFile = $pair[0]; $refFile = $pair[1]; $label = $pair[2]
                 if (-not (Test-Path -LiteralPath $pfFile)) { continue }   # 缺失由 machine.files 报告
